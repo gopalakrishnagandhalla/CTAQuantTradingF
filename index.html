@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <script>
+      (function () {
+        var matchesSenderNoise = function (val) {
+          if (!val) return false;
+          if (typeof val === 'string') {
+            return (
+              val.indexOf('Sender: Failed to get initial state') !== -1 ||
+              val.indexOf('sender_getProviderState') !== -1 ||
+              val.indexOf('sender-wallet-providerResult') !== -1
+            );
+          }
+          if (typeof val === 'object') {
+            if (
+              val.type === 'sender-wallet-providerResult' ||
+              val.method === 'sender_getProviderState' ||
+              (val.data && val.data.type === 'sender-wallet-providerResult')
+            ) {
+              return true;
+            }
+            if (typeof val.message === 'string' && matchesSenderNoise(val.message)) {
+              return true;
+            }
+            try {
+              var serialized = JSON.stringify(val);
+              if (serialized && matchesSenderNoise(serialized)) return true;
+            } catch (_e) {}
+          }
+          return false;
+        };
+        var isSenderExtNoise = function (args) {
+          for (var i = 0; i < args.length; i++) {
+            if (matchesSenderNoise(args[i])) return true;
+          }
+          return false;
+        };
+        var origError = console.error;
+        console.error = function () {
+          if (isSenderExtNoise(arguments)) return;
+          return origError.apply(console, arguments);
+        };
+        window.addEventListener(
+          'error',
+          function (event) {
+            if (matchesSenderNoise(event && (event.message || event.error))) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+        window.addEventListener(
+          'unhandledrejection',
+          function (event) {
+            if (matchesSenderNoise(event && event.reason)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+        window.addEventListener(
+          'message',
+          function (event) {
+            var d = event && event.data;
+            if (
+              d &&
+              typeof d === 'object' &&
+              d.type === 'sender-wallet-providerResult' &&
+              d.method === 'sender_getProviderState' &&
+              d.response &&
+              d.response.error === 'No account exist'
+            ) {
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CTAQuantTrading — Multi-Exchange Crypto Futures Intelligence Platform</title>
+    <meta
+      name="description"
+      content="Multi-Exchange Crypto Futures Intelligence Platform. One Platform. Multiple Intelligence Modules. Research-first contract verification, data quality validation, market structure analysis, and deterministic research verification."
+    />
+    <meta property="og:title" content="CTAQuantTrading — Multi-Exchange Crypto Futures Intelligence Platform" />
+    <meta
+      property="og:description"
+      content="One Platform. Multiple Intelligence Modules. Institutional crypto futures research terminal across Binance, Bybit, Bitget, and OKX."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#080E1A] text-slate-100 antialiased selection:bg-teal-500/25 selection:text-teal-200">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

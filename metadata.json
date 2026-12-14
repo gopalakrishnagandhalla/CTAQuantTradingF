@@ -1,0 +1,8 @@
+{
+  "name": "CTAQuantTrading",
+  "description": "Multi-Exchange Crypto Futures Intelligence Platform — One Platform. Multiple Intelligence Modules. Research-first multi-exchange futures discovery, verification, market structure analysis, and deterministic audit tooling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

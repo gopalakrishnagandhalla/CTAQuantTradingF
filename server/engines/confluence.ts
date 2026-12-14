@@ -1,0 +1,199 @@
+import type {
+  CandidateDirection,
+  ConfluenceFactor,
+  ConfluenceResult,
+  DirectionalBias,
+  MarketStructureResult,
+  TechnicalAnalysisResult,
+} from '../../src/types/market.ts';
+
+function buildFactor(params: {
+  id: ConfluenceFactor['id'];
+  label: string;
+  observedValue: string;
+  direction: DirectionalBias | 'UNAVAILABLE';
+  candidateDirection: CandidateDirection;
+  available: boolean;
+  volumeSupportsBoth?: boolean;
+}): ConfluenceFactor {
+  const { id, label, observedValue, direction, candidateDirection, available, volumeSupportsBoth } = params;
+  const bullishAligned = volumeSupportsBoth ? available && direction === 'BULLISH' : direction === 'BULLISH';
+  const bearishAligned = volumeSupportsBoth ? available && direction === 'BULLISH' : direction === 'BEARISH';
+
+  let conflict = false;
+  if (available && candidateDirection === 'LONG' && direction === 'BEARISH') conflict = true;
+  if (available && candidateDirection === 'SHORT' && direction === 'BULLISH' && !volumeSupportsBoth) conflict = true;
+
+  return {
+    id,
+    label,
+    observedValue,
+    direction,
+    bullishAligned,
+    bearishAligned,
+    conflict,
+    available,
+  };
+}
+
+export function evaluateConfluence(
+  technical: TechnicalAnalysisResult | null,
+  structure: MarketStructureResult | null,
+  candidateDirection: CandidateDirection
+): ConfluenceResult {
+  const note =
+    'Explainable 6-factor checklist count only. Confluence count is NOT a probability, win rate, confidence score, or trade approval.';
+
+  if (!technical || !structure) {
+    return {
+      candidateDirection,
+      factors: [],
+      availableFactors: 0,
+      alignedFactors: 0,
+      conflictingFactors: 0,
+      status: 'UNAVAILABLE',
+      note,
+    };
+  }
+
+  // 1. Trend (EMA 20/50/200)
+  const trendFactor = buildFactor({
+    id: 'trend',
+    label: 'Trend (EMA 20/50/200)',
+    observedValue:
+      technical.trend.ema20 !== null && technical.trend.ema50 !== null
+        ? `EMA20=${technical.trend.ema20.toFixed(4)}, EMA50=${technical.trend.ema50.toFixed(4)}`
+        : 'Unavailable',
+    direction: technical.trend.directionalBias === 'BLOCKED' ? 'UNAVAILABLE' : technical.trend.directionalBias,
+    candidateDirection,
+    available: technical.trend.directionalBias !== 'BLOCKED',
+  });
+
+  // 2. Swing Structure
+  const structFactor = buildFactor({
+    id: 'swing_structure',
+    label: 'Swing Structure (HH/HL vs LH/LL)',
+    observedValue: structure.latestEvent
+      ? `${structure.structureBias} (Last: ${structure.latestEvent.direction} ${structure.latestEvent.type})`
+      : structure.structureBias,
+    direction: structure.structureBias,
+    candidateDirection,
+    available: structure.swingPoints.length >= 2,
+  });
+
+  // 3. RSI 14
+  const rsi = technical.momentum.rsi14;
+  let rsiDir: DirectionalBias | 'UNAVAILABLE' = 'UNAVAILABLE';
+  if (rsi !== null) {
+    if (rsi >= 52 && rsi <= 75) rsiDir = 'BULLISH';
+    else if (rsi <= 48 && rsi >= 25) rsiDir = 'BEARISH';
+    else rsiDir = 'NEUTRAL';
+  }
+  const rsiFactor = buildFactor({
+    id: 'rsi',
+    label: 'RSI (14)',
+    observedValue: rsi !== null ? rsi.toFixed(2) : 'Unavailable',
+    direction: rsiDir,
+    candidateDirection,
+    available: rsi !== null,
+  });
+
+  // 4. MACD
+  const macdHist = technical.momentum.macdHistogram;
+  let macdDir: DirectionalBias | 'UNAVAILABLE' = 'UNAVAILABLE';
+  if (macdHist !== null) {
+    if (macdHist > 0) macdDir = 'BULLISH';
+    else if (macdHist < 0) macdDir = 'BEARISH';
+    else macdDir = 'NEUTRAL';
+  }
+  const macdFactor = buildFactor({
+    id: 'macd',
+    label: 'MACD Histogram (12/26/9)',
+    observedValue: macdHist !== null ? macdHist.toFixed(6) : 'Unavailable',
+    direction: macdDir,
+    candidateDirection,
+    available: macdHist !== null,
+  });
+
+  // 5. ADX Direction (+DI vs -DI with ADX >= 18)
+  const { adx14, plusDi14, minusDi14 } = technical.momentum;
+  let adxDir: DirectionalBias | 'UNAVAILABLE' = 'UNAVAILABLE';
+  if (adx14 !== null && plusDi14 !== null && minusDi14 !== null) {
+    if (adx14 >= 18 && plusDi14 > minusDi14) adxDir = 'BULLISH';
+    else if (adx14 >= 18 && minusDi14 > plusDi14) adxDir = 'BEARISH';
+    else adxDir = 'NEUTRAL';
+  }
+  const adxFactor = buildFactor({
+    id: 'adx_direction',
+    label: 'ADX Direction (+DI / -DI)',
+    observedValue:
+      adx14 !== null && plusDi14 !== null && minusDi14 !== null
+        ? `ADX=${adx14.toFixed(1)}, +DI=${plusDi14.toFixed(1)}, -DI=${minusDi14.toFixed(1)}`
+        : 'Unavailable',
+    direction: adxDir,
+    candidateDirection,
+    available: adx14 !== null && plusDi14 !== null && minusDi14 !== null,
+  });
+
+  // 6. Relative Volume (expansion >= 1.15 confirms directional move; contraction conflicts with breakout conviction)
+  const relVol = technical.volume.relativeVolume;
+  let volDir: DirectionalBias | 'UNAVAILABLE' = 'UNAVAILABLE';
+  let volAlignedLong = false;
+  let volAlignedShort = false;
+  let volConflict = false;
+  if (relVol !== null) {
+    if (relVol >= 1.15) {
+      volDir = candidateDirection === 'LONG' ? 'BULLISH' : candidateDirection === 'SHORT' ? 'BEARISH' : 'NEUTRAL';
+      volAlignedLong = true;
+      volAlignedShort = true;
+    } else if (relVol < 0.75) {
+      volDir = 'NEUTRAL';
+      volConflict = candidateDirection !== 'NONE';
+    } else {
+      volDir = 'NEUTRAL';
+    }
+  }
+  const volumeFactor: ConfluenceFactor = {
+    id: 'relative_volume',
+    label: 'Relative Volume (vs 20 SMA)',
+    observedValue: relVol !== null ? `${relVol.toFixed(2)}x (${technical.volume.state})` : 'Unavailable',
+    direction: volDir,
+    bullishAligned: volAlignedLong,
+    bearishAligned: volAlignedShort,
+    conflict: volConflict,
+    available: relVol !== null,
+  };
+
+  const factors = [trendFactor, structFactor, rsiFactor, macdFactor, adxFactor, volumeFactor];
+  const availableFactors = factors.filter((f) => f.available).length;
+  const alignedFactors = factors.filter((f) => {
+    if (!f.available) return false;
+    if (candidateDirection === 'LONG') return f.bullishAligned;
+    if (candidateDirection === 'SHORT') return f.bearishAligned;
+    return false;
+  }).length;
+  const conflictingFactors = factors.filter((f) => f.available && f.conflict).length;
+
+  let status: ConfluenceResult['status'] = 'UNAVAILABLE';
+  if (availableFactors > 0) {
+    if (candidateDirection === 'NONE') {
+      status = 'MIXED';
+    } else if (conflictingFactors > 0) {
+      status = 'CONFLICTING';
+    } else if (alignedFactors >= 4) {
+      status = 'ALIGNED';
+    } else {
+      status = 'MIXED';
+    }
+  }
+
+  return {
+    candidateDirection,
+    factors,
+    availableFactors,
+    alignedFactors,
+    conflictingFactors,
+    status,
+    note,
+  };
+}
