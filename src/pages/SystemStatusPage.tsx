@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Activity, AlertTriangle, Database, Radio, RefreshCw, ShieldCheck } from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge.tsx';
+import { WorkerOperationsPanel } from '../components/WorkerOperationsPanel.tsx';
 import {
   ActionButton,
   CapabilityMatrixTable,
@@ -417,6 +418,8 @@ export const SystemStatusPage: React.FC<SystemStatusPageProps> = ({
               </div>
             </TerminalCard>
           )}
+
+          <WorkerOperationsPanel settings={settings} />
 
           <TerminalCard
             title="Module Readiness & Planned Capabilities"

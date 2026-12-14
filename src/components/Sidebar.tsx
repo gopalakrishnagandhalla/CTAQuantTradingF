@@ -14,6 +14,7 @@ import {
   LayoutDashboard,
   LineChart,
   Radar,
+  Radio,
   Server,
   Settings,
   Star,
@@ -28,6 +29,7 @@ export type NavSectionId =
   | 'instrument-mapping'
   | 'market-data'
   | 'analysis-lab'
+  | 'signal-center'
   | 'scanner'
   | 'multi-exchange'
   | 'watchlist'
@@ -53,6 +55,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'instrument-mapping', label: 'Instrument Mapping', group: 'Intelligence', icon: Database },
   { id: 'market-data', label: 'Market Data', group: 'Intelligence', icon: Activity },
   { id: 'analysis-lab', label: 'Analysis Lab', group: 'Research Workflow', icon: FlaskConical },
+  { id: 'signal-center', label: 'Signal Center', group: 'Research Workflow', icon: Radio },
   { id: 'scanner', label: 'Live Market Scanner', group: 'Research Workflow', icon: Radar },
   { id: 'multi-exchange', label: 'Multi-Exchange Intel', group: 'Research Workflow', icon: GitCompare },
   { id: 'watchlist', label: 'Watchlist', group: 'Research Workflow', icon: Star },

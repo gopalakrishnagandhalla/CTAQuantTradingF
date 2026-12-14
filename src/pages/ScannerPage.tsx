@@ -11,6 +11,7 @@ import {
   SlidersHorizontal,
   Star,
 } from 'lucide-react';
+import { AutomatedUniversePanel } from '../components/AutomatedUniversePanel.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
 import {
   SUPPORTED_EXCHANGES,
@@ -68,7 +69,7 @@ export const ScannerPage: React.FC<ScannerPageProps> = ({
   const [maxAdverseFundingBps, setMaxAdverseFundingBps] = useState(settings.maxAdverseFundingBps);
 
   // View & table filters
-  const [activeTab, setActiveTab] = useState<'ACTIVE' | 'HISTORY'>('ACTIVE');
+  const [activeTab, setActiveTab] = useState<'ACTIVE' | 'AUTO_UNIVERSE' | 'HISTORY'>('ACTIVE');
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'FILTERS_PASSED' | 'BLOCKED' | 'REJECTED'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
@@ -452,6 +453,15 @@ export const ScannerPage: React.FC<ScannerPageProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('AUTO_UNIVERSE')}
+            className={`px-3 py-1.5 rounded cursor-pointer ${
+              activeTab === 'AUTO_UNIVERSE' ? 'bg-teal-600 text-slate-950 font-semibold' : 'text-slate-400 hover:text-slate-100'
+            }`}
+          >
+            Automated Profiles A &amp; B
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('HISTORY')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded cursor-pointer ${
               activeTab === 'HISTORY' ? 'bg-teal-600 text-slate-950 font-semibold' : 'text-slate-400 hover:text-slate-100'
@@ -489,6 +499,15 @@ export const ScannerPage: React.FC<ScannerPageProps> = ({
           </div>
         </div>
       </div>
+
+      {/* AUTOMATED PROFILES A & B VIEW (PHASE D) */}
+      {activeTab === 'AUTO_UNIVERSE' && (
+        <AutomatedUniversePanel
+          settings={settings}
+          onOpenAnalysis={onOpenAnalysis}
+          onCompareAsset={onCompareAsset}
+        />
+      )}
 
       {/* ACTIVE SCAN VIEW */}
       {activeTab === 'ACTIVE' && displayedRun && (

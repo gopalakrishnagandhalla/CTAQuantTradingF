@@ -11,6 +11,7 @@ import type {
   LiquidityAnalysisResult,
   LiquidityConfig,
   MtfConfirmationResult,
+  MultiTargetRiskPlan,
   OhlcvCandle,
   OrderBookSnapshot,
   PrimaryTimeframe,
@@ -24,6 +25,7 @@ import { evaluateFundingConfirmation } from './funding.ts';
 import { computeEmaDirectionalBias, computeEmaSeries } from './indicators.ts';
 import { evaluateLiquidityAndSlippage } from './liquidity.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
+import { validateMultiTargetRiskGeometry } from './riskGeometryEngine.ts';
 import { validateRiskGeometryAndReward } from './riskSetup.ts';
 
 export interface VerifierInputSnapshot {
@@ -54,6 +56,8 @@ export interface VerifierInputSnapshot {
   rawFunding?: FundingSnapshot | null;
   liquidityConfig?: LiquidityConfig;
   fundingConfig?: FundingConfig;
+  /** Optional Phase F multi-target Entry/SL/T1-T2-T3 risk plan for independent verification */
+  riskPlan?: MultiTargetRiskPlan | null;
 }
 
 function isPrimaryTimeframe(tf: string): tf is PrimaryTimeframe {
@@ -145,20 +149,68 @@ export function runIndependentResearchVerification(
     requiredRiskReward: requiredRr,
   });
 
+  const multiGeoValidation =
+    input.riskPlan && hasConsistentCandidate
+      ? validateMultiTargetRiskGeometry(
+          {
+            direction: input.riskPlan.direction,
+            referenceEntry: input.riskPlan.referenceEntry,
+            currentMarketPrice: input.riskPlan.currentMarketPrice,
+            entryZoneLow: input.riskPlan.entryZoneLow,
+            entryZoneHigh: input.riskPlan.entryZoneHigh,
+            invalidationPrice: input.riskPlan.invalidationPrice,
+            stopLossReference: input.riskPlan.stopLossReference,
+            targets: input.riskPlan.targets,
+          },
+          {
+            minRiskReward: requiredRr,
+            maxEntryDeviationPct: input.riskPlan.maxEntryDeviationPct,
+            maxStopDistancePct: input.riskPlan.maxStopDistancePct,
+          }
+        )
+      : null;
+
   let geometryStatus: CheckStatus;
   let geometryDetail: string;
   if (!hasConsistentCandidate && input.setup.direction === 'NONE') {
     geometryStatus = 'UNAVAILABLE';
     geometryDetail = 'No directional candidate present for geometry verification';
-  } else if (geoValidation.geometryStatus === 'PASS') {
+  } else if (geoValidation.geometryStatus !== 'PASS') {
+    geometryStatus = 'FAIL';
+    geometryDetail = geoValidation.reasons[0] ?? 'Invalid entry/stop/target geometry';
+  } else if (input.riskPlan && input.riskPlan.direction !== input.setup.direction) {
+    geometryStatus = 'FAIL';
+    geometryDetail = `Multi-target riskPlan direction (${input.riskPlan.direction}) disagrees with setup direction (${input.setup.direction})`;
+  } else if (multiGeoValidation && !multiGeoValidation.valid) {
+    const failedNonRr =
+      multiGeoValidation.checks.entryZone !== 'PASS' ||
+      multiGeoValidation.checks.entryDeviation !== 'PASS' ||
+      multiGeoValidation.checks.stopGeometry !== 'PASS' ||
+      multiGeoValidation.checks.stopDistance !== 'PASS' ||
+      multiGeoValidation.checks.targetLadder !== 'PASS';
+    if (failedNonRr) {
+      geometryStatus = multiGeoValidation.overallStatus === 'BLOCKED' ? 'BLOCKED' : 'FAIL';
+      geometryDetail =
+        multiGeoValidation.reasons[0] ?? 'Multi-target entry zone / stop / T1-T2-T3 ladder verification failed';
+    } else {
+      geometryStatus = 'PASS';
+      geometryDetail =
+        input.setup.direction === 'LONG'
+          ? `Independently verified LONG ordering: Stop (${stop}) < Entry (${entry}) < T1/T2/T3`
+          : `Independently verified SHORT ordering: T3/T2/T1 < Entry (${entry}) < Stop (${stop})`;
+    }
+  } else if (multiGeoValidation && input.riskPlan) {
+    const tStr = input.riskPlan.targets.map((t) => `${t.level}=${t.price}`).join(', ');
+    geometryStatus = 'PASS';
+    geometryDetail =
+      `Independently verified ${input.setup.direction} Entry Zone [${input.riskPlan.entryZoneLow}-${input.riskPlan.entryZoneHigh}], ` +
+      `SL=${stop} (${multiGeoValidation.recomputedStopDistancePct?.toFixed(2)}%), Dev=${multiGeoValidation.recomputedEntryDeviationPct?.toFixed(3)}%, ${tStr}`;
+  } else {
     geometryStatus = 'PASS';
     geometryDetail =
       input.setup.direction === 'LONG'
         ? `Independently verified LONG ordering: Stop (${stop}) < Entry (${entry}) < Target (${target})`
         : `Independently verified SHORT ordering: Target (${target}) < Entry (${entry}) < Stop (${stop})`;
-  } else {
-    geometryStatus = 'FAIL';
-    geometryDetail = geoValidation.reasons[0] ?? 'Invalid entry/stop/target geometry';
   }
 
   checks.push({
@@ -175,17 +227,21 @@ export function runIndependentResearchVerification(
   let rrDetail = 'Cannot compute risk-reward without valid geometry';
 
   if (geometryStatus === 'PASS' && geoValidation.riskRewardRatio !== null) {
-    const actualRr = geoValidation.riskRewardRatio;
-    const reportedRr = input.setup.riskRewardRatio;
+    const actualRr = multiGeoValidation?.recomputedPrimaryRr ?? geoValidation.riskRewardRatio;
+    const reportedRr = input.riskPlan ? input.riskPlan.riskRewardRatio : input.setup.riskRewardRatio;
     const mismatch =
       reportedRr === null || !Number.isFinite(reportedRr) || Math.abs(actualRr - reportedRr) > 0.05;
 
     if (mismatch) {
       rrStatus = 'FAIL';
       rrDetail = `Risk-reward mismatch: recomputed 1:${actualRr.toFixed(2)} vs reported ${reportedRr !== null ? `1:${reportedRr.toFixed(2)}` : 'null'}`;
-    } else if (geoValidation.riskRewardStatus !== 'PASS') {
+    } else if (
+      geoValidation.riskRewardStatus !== 'PASS' ||
+      (multiGeoValidation && multiGeoValidation.checks.riskReward !== 'PASS')
+    ) {
       rrStatus = 'FAIL';
       rrDetail =
+        multiGeoValidation?.reasons[0] ??
         geoValidation.reasons[0] ??
         `Recomputed RR 1:${actualRr.toFixed(2)} below configured reference 1:${requiredRr.toFixed(2)}`;
     } else {

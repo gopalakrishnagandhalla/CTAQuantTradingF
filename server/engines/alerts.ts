@@ -63,8 +63,56 @@ export function resetAlertsForTests(): void {
   }
 }
 
+export type TelegramTargetKind = 'CHANNEL' | 'GROUP' | 'DIRECT_BOT_CHAT' | 'UNCONFIGURED';
+
+export interface ResolvedTelegramTarget {
+  token: string | null;
+  chatId: string | null;
+  envVar: 'TELEGRAM_CHANNEL_ID' | 'TELEGRAM_CHAT_ID' | null;
+  kind: TelegramTargetKind;
+  maskedTarget: string | null;
+}
+
+function maskChatId(chatId: string): string {
+  if (chatId.startsWith('@')) {
+    if (chatId.length <= 5) return '@****';
+    return `${chatId.slice(0, 3)}${'*'.repeat(Math.max(2, chatId.length - 5))}${chatId.slice(-2)}`;
+  }
+  if (chatId.length <= 4) return '****';
+  return `${chatId.slice(0, 4)}${'*'.repeat(Math.max(2, chatId.length - 6))}${chatId.slice(-2)}`;
+}
+
+export function classifyTelegramTargetId(chatId: string | null): TelegramTargetKind {
+  if (!chatId) return 'UNCONFIGURED';
+  const trimmed = chatId.trim();
+  if (!trimmed) return 'UNCONFIGURED';
+  if (trimmed.startsWith('@') || /^-100\d{5,}$/.test(trimmed)) return 'CHANNEL';
+  if (/^-\d+$/.test(trimmed)) return 'GROUP';
+  return 'DIRECT_BOT_CHAT';
+}
+
+/**
+ * Resolves server-side Telegram credentials, strictly preferring TELEGRAM_CHANNEL_ID
+ * so automated research signals post directly to the user's Telegram Channel rather than a bot DM.
+ */
+export function resolveTelegramTarget(): ResolvedTelegramTarget {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim() || null;
+  const channelId = process.env.TELEGRAM_CHANNEL_ID?.trim() || null;
+  const legacyChatId = process.env.TELEGRAM_CHAT_ID?.trim() || null;
+  const chatId = channelId ?? legacyChatId;
+  const envVar = channelId ? 'TELEGRAM_CHANNEL_ID' : legacyChatId ? 'TELEGRAM_CHAT_ID' : null;
+  return {
+    token,
+    chatId,
+    envVar,
+    kind: classifyTelegramTargetId(chatId),
+    maskedTarget: chatId ? maskChatId(chatId) : null,
+  };
+}
+
 export function isTelegramConfigured(): boolean {
-  return Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim() && process.env.TELEGRAM_CHAT_ID?.trim());
+  const t = resolveTelegramTarget();
+  return Boolean(t.token && t.chatId);
 }
 
 export function getAlertHistory(): AlertRecord[] {
@@ -116,31 +164,26 @@ export function buildResearchOnlyAlertMessage(params: {
   ].join(' | ');
 }
 
-function maskChatId(chatId: string): string {
-  if (chatId.length <= 4) return '****';
-  return `${chatId.slice(0, 2)}${'*'.repeat(Math.max(2, chatId.length - 4))}${chatId.slice(-2)}`;
-}
-
 async function sendTelegramPayload(message: string): Promise<{
   ok: boolean;
   error: string | null;
 }> {
-  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
-  const chatId = process.env.TELEGRAM_CHAT_ID?.trim();
-  if (!token || !chatId) {
+  const target = resolveTelegramTarget();
+  if (!target.token || !target.chatId) {
     return {
       ok: false,
-      error: 'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are configured on the server',
+      error:
+        'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID (or TELEGRAM_CHAT_ID) are configured on the server',
     };
   }
 
   const res = await safeFetchJson<{ ok: boolean; description?: string }>({
     provider: 'telegram',
-    url: `https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`,
+    url: `https://api.telegram.org/bot${encodeURIComponent(target.token)}/sendMessage`,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      chat_id: chatId,
+      chat_id: target.chatId,
       text: message,
       disable_web_page_preview: true,
     }),
@@ -164,50 +207,119 @@ export async function verifyTelegramCredentials(): Promise<{
   verified: boolean;
   botUsername: string | null;
   chatIdMasked: string | null;
+  targetEnvVar: 'TELEGRAM_CHANNEL_ID' | 'TELEGRAM_CHAT_ID' | null;
+  targetKind: TelegramTargetKind;
+  chatTitle: string | null;
+  chatType: string | null;
+  isChannel: boolean;
+  warning: string | null;
   checkedAt: string;
   error: string | null;
 }> {
   const checkedAt = new Date().toISOString();
-  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
-  const chatId = process.env.TELEGRAM_CHAT_ID?.trim();
+  const target = resolveTelegramTarget();
 
-  if (!token || !chatId) {
+  if (!target.token || !target.chatId) {
     return {
       configured: false,
       verified: false,
       botUsername: null,
       chatIdMasked: null,
+      targetEnvVar: target.envVar,
+      targetKind: target.kind,
+      chatTitle: null,
+      chatType: null,
+      isChannel: false,
+      warning: null,
       checkedAt,
-      error: 'Server environment variables TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are not both configured.',
+      error:
+        'Server environment variables TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID (e.g. -100... or @channel) are not both configured.',
     };
   }
 
   const res = await safeFetchJson<{ ok: boolean; result?: { username?: string }; description?: string }>({
     provider: 'telegram',
-    url: `https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`,
+    url: `https://api.telegram.org/bot${encodeURIComponent(target.token)}/getMe`,
     method: 'GET',
     timeoutMs: 7000,
     retries: 1,
   });
 
-  if (res.ok && res.data?.ok) {
+  if (!res.ok || !res.data?.ok) {
+    return {
+      configured: true,
+      verified: false,
+      botUsername: null,
+      chatIdMasked: target.maskedTarget,
+      targetEnvVar: target.envVar,
+      targetKind: target.kind,
+      chatTitle: null,
+      chatType: null,
+      isChannel: false,
+      warning: null,
+      checkedAt,
+      error: redactSensitiveTokens(res.error ?? res.data?.description ?? 'Telegram getMe verification failed'),
+    };
+  }
+
+  const botUsername = res.data.result?.username ?? null;
+
+  // Verify the destination Telegram Channel/Chat via getChat
+  const chatRes = await safeFetchJson<{
+    ok: boolean;
+    result?: { id?: number; type?: string; title?: string; username?: string };
+    description?: string;
+  }>({
+    provider: 'telegram',
+    url: `https://api.telegram.org/bot${encodeURIComponent(target.token)}/getChat?chat_id=${encodeURIComponent(target.chatId)}`,
+    method: 'GET',
+    timeoutMs: 7000,
+    retries: 1,
+  });
+
+  if (!chatRes.ok || !chatRes.data?.ok) {
+    const channelErr = redactSensitiveTokens(
+      chatRes.error ?? chatRes.data?.description ?? 'Telegram channel getChat check failed'
+    );
     return {
       configured: true,
       verified: true,
-      botUsername: res.data.result?.username ?? null,
-      chatIdMasked: maskChatId(chatId),
+      botUsername,
+      chatIdMasked: target.maskedTarget,
+      targetEnvVar: target.envVar,
+      targetKind: target.kind,
+      chatTitle: null,
+      chatType: null,
+      isChannel: target.kind === 'CHANNEL',
+      warning: `Bot token verified, but channel access could not be confirmed (${channelErr}). Ensure the bot is added as an Administrator with "Post Messages" permission in your Telegram Channel.`,
       checkedAt,
       error: null,
     };
   }
 
+  const chatType = chatRes.data.result?.type ?? null;
+  const chatTitle =
+    chatRes.data.result?.title ??
+    (chatRes.data.result?.username ? `@${chatRes.data.result.username}` : null);
+  const isChannel = chatType === 'channel';
+  const warning =
+    chatType === 'private'
+      ? 'Current destination is a private bot DM, not a Telegram Channel. Set TELEGRAM_CHANNEL_ID to your channel (@YourChannel or -100xxxxxxxxxx) and add the bot as Channel Admin with "Post Messages" permission.'
+      : null;
+
   return {
     configured: true,
-    verified: false,
-    botUsername: null,
-    chatIdMasked: maskChatId(chatId),
+    verified: true,
+    botUsername,
+    chatIdMasked: target.maskedTarget,
+    targetEnvVar: target.envVar,
+    targetKind: isChannel ? 'CHANNEL' : target.kind,
+    chatTitle,
+    chatType,
+    isChannel,
+    warning,
     checkedAt,
-    error: redactSensitiveTokens(res.error ?? res.data?.description ?? 'Telegram getMe verification failed'),
+    error: null,
   };
 }
 

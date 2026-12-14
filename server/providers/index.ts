@@ -360,3 +360,71 @@ export async function fetchTickerForExchange(
   }
 }
 
+export async function fetchVenueExecutionSnapshot(
+  exchange: ExchangeId,
+  contract: NormalizedContract
+): Promise<{
+  orderBook: import('../../src/types/market.ts').OrderBookSnapshot | null;
+  funding: import('../../src/types/market.ts').FundingSnapshot | null;
+  ticker: import('../../src/types/market.ts').TickerSnapshot | null;
+  error: string | null;
+}> {
+  const symbol = contract.exchangeSymbol;
+  switch (exchange) {
+    case 'binance': {
+      const [bookRes, fundRes, tickerRes] = await Promise.all([
+        fetchBinanceOrderBook(symbol, contract),
+        fetchBinanceFunding(symbol),
+        fetchBinanceTicker(symbol),
+      ]);
+      const errors = [bookRes.error, fundRes.error, tickerRes.error].filter((e): e is string => Boolean(e));
+      return {
+        orderBook: bookRes.orderBook,
+        funding: fundRes.funding,
+        ticker: tickerRes.ticker,
+        error: errors.length > 0 ? errors.join(' | ') : null,
+      };
+    }
+    case 'bybit': {
+      const [bookRes, bundleRes] = await Promise.all([
+        fetchBybitOrderBook(symbol, contract),
+        fetchBybitTickerBundle(symbol),
+      ]);
+      const errors = [bookRes.error, bundleRes.error].filter((e): e is string => Boolean(e));
+      return {
+        orderBook: bookRes.orderBook,
+        funding: bundleRes.funding,
+        ticker: bundleRes.ticker,
+        error: errors.length > 0 ? errors.join(' | ') : null,
+      };
+    }
+    case 'bitget': {
+      const [bookRes, bundleRes] = await Promise.all([
+        fetchBitgetOrderBook(symbol, contract),
+        fetchBitgetTickerAndFunding(symbol),
+      ]);
+      const errors = [bookRes.error, bundleRes.error].filter((e): e is string => Boolean(e));
+      return {
+        orderBook: bookRes.orderBook,
+        funding: bundleRes.funding,
+        ticker: bundleRes.ticker,
+        error: errors.length > 0 ? errors.join(' | ') : null,
+      };
+    }
+    case 'okx': {
+      const [bookRes, bundleRes] = await Promise.all([
+        fetchOkxOrderBook(symbol, contract),
+        fetchOkxTickerFundingOi(symbol),
+      ]);
+      const errors = [bookRes.error, bundleRes.error].filter((e): e is string => Boolean(e));
+      return {
+        orderBook: bookRes.orderBook,
+        funding: bundleRes.funding,
+        ticker: bundleRes.ticker,
+        error: errors.length > 0 ? errors.join(' | ') : null,
+      };
+    }
+  }
+}
+
+

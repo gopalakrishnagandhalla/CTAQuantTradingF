@@ -1,0 +1,593 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import {
+  SUPPORTED_EXCHANGES,
+  type AutoSignalConfig,
+  type ExchangeId,
+  type PrimaryTimeframe,
+  type ScanIntervalSec,
+  type ScanProfileMode,
+  type SignalAlertEventType,
+  type StoredAutoSignalConfig,
+  type StructureConfirmationMode,
+} from '../../src/types/market.ts';
+
+const VALID_EXCHANGES = new Set<string>(SUPPORTED_EXCHANGES);
+const VALID_INTERVALS = new Set<number>([60, 180, 300, 900]);
+const VALID_PROFILES = new Set<string>(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH']);
+const VALID_PRIMARY_TFS = new Set<string>(['5m', '15m', '1h', '4h', '1d']);
+const VALID_STRUCTURE_MODES = new Set<string>([
+  'BOS_OR_CHOCH',
+  'BOS_ONLY',
+  'RETEST_PREFERRED',
+  'RETEST_REQUIRED',
+]);
+const WATCHLIST_SYMBOL_RE = /^[A-Z0-9]{2,15}$/;
+
+export const ALL_SIGNAL_ALERT_EVENTS: SignalAlertEventType[] = [
+  'NEW_LONG_SIGNAL',
+  'NEW_SHORT_SIGNAL',
+  'ENTRY_TRIGGER_OBSERVED',
+  'TARGET_OBSERVED',
+  'STOP_LOSS_OBSERVED',
+  'SIGNAL_INVALIDATED',
+  'SIGNAL_EXPIRED',
+  'SCANNER_FAILURE',
+  'DATA_QUALITY_FAILURE',
+];
+
+export const DEFAULT_AUTO_SIGNAL_CONFIG: AutoSignalConfig = {
+  scanning: {
+    enabled: false,
+    intervalSec: 60,
+    selectedExchanges: [...SUPPORTED_EXCHANGES],
+    profile: 'BOTH',
+    majorWatchlist: ['BTC', 'ETH', 'XRP', 'SOL', 'BNB'],
+    minMarketCapUsd: 1_000_000,
+    maxMarketCapUsd: 50_000_000,
+    minExchangeListings: 4,
+    primaryTimeframe: '15m',
+    maxAssetsPerScan: 12,
+  },
+  strategy: {
+    emaFast: 20,
+    emaMid: 50,
+    emaSlow: 200,
+    requireEmaSlope: true,
+    rsiMinLong: 45,
+    rsiMaxLong: 70,
+    rsiMinShort: 30,
+    rsiMaxShort: 55,
+    requireMacdAlignment: true,
+    minAdx: 20,
+    minRelativeVolume: 1.0,
+    structureConfirmationMode: 'RETEST_PREFERRED',
+    minConfluenceFactors: 4,
+  },
+  executionQuality: {
+    testNotionalUsdt: 1000,
+    maxSpreadBps: 8,
+    maxSlippageBps: 10,
+    minVisibleDepthUsdt: 10000,
+    maxOrderBookAgeSec: 5,
+    maxAdverseFundingBps: 5,
+  },
+  risk: {
+    minRiskReward: 3,
+    maxEntryDeviationPct: 0.75,
+    maxStopDistancePct: 5.0,
+    signalExpiryMinutes: 240,
+    cooldownMinutes: 60,
+  },
+  notifications: {
+    telegramEnabled: false,
+    duplicateSuppression: true,
+    alertEvents: {
+      NEW_LONG_SIGNAL: true,
+      NEW_SHORT_SIGNAL: true,
+      ENTRY_TRIGGER_OBSERVED: true,
+      TARGET_OBSERVED: true,
+      STOP_LOSS_OBSERVED: true,
+      SIGNAL_INVALIDATED: true,
+      SIGNAL_EXPIRED: true,
+      SCANNER_FAILURE: true,
+      DATA_QUALITY_FAILURE: true,
+    },
+  },
+};
+
+let customConfigDir: string | null = null;
+
+export function setSignalConfigDataDirForTests(dir: string | null): void {
+  customConfigDir = dir;
+}
+
+function getConfigFilePath(): string {
+  const baseDir = path.resolve(customConfigDir ?? path.join(process.cwd(), 'data'));
+  const resolved = path.resolve(baseDir, 'auto-signal-config.json');
+  if (!resolved.startsWith(baseDir + path.sep)) {
+    throw new Error('Invalid signal config storage path');
+  }
+  return resolved;
+}
+
+export function computeAutoSignalConfigHash(config: AutoSignalConfig): string {
+  return crypto.createHash('sha256').update(JSON.stringify(config)).digest('hex').slice(0, 12);
+}
+
+function cloneDefaultConfig(): AutoSignalConfig {
+  return JSON.parse(JSON.stringify(DEFAULT_AUTO_SIGNAL_CONFIG)) as AutoSignalConfig;
+}
+
+function asFiniteNumber(val: unknown): number | null {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function validateAutoSignalConfig(raw: unknown): {
+  valid: boolean;
+  errors: string[];
+  config: AutoSignalConfig;
+} {
+  const errors: string[] = [];
+  const base = cloneDefaultConfig();
+
+  if (!raw || typeof raw !== 'object') {
+    return { valid: false, errors: ['Configuration payload must be a JSON object'], config: base };
+  }
+
+  const input = raw as Partial<Record<keyof AutoSignalConfig, Record<string, unknown>>>;
+
+  // 1. Scanning
+  const sc = input.scanning ?? {};
+  if (sc.enabled !== undefined) {
+    base.scanning.enabled = Boolean(sc.enabled);
+  }
+  if (sc.intervalSec !== undefined) {
+    const iv = asFiniteNumber(sc.intervalSec);
+    if (iv === null || !VALID_INTERVALS.has(iv)) {
+      errors.push('scanning.intervalSec must be one of 60, 180, 300, or 900 seconds');
+    } else {
+      base.scanning.intervalSec = iv as ScanIntervalSec;
+    }
+  }
+  if (sc.selectedExchanges !== undefined) {
+    if (!Array.isArray(sc.selectedExchanges)) {
+      errors.push('scanning.selectedExchanges must be an array');
+    } else {
+      const cleaned = Array.from(
+        new Set(
+          sc.selectedExchanges
+            .map((e) => (typeof e === 'string' ? e.toLowerCase().trim() : ''))
+            .filter((e) => VALID_EXCHANGES.has(e))
+        )
+      ) as ExchangeId[];
+      if (cleaned.length === 0) {
+        errors.push('scanning.selectedExchanges must include at least one supported exchange');
+      } else {
+        base.scanning.selectedExchanges = cleaned;
+      }
+    }
+  }
+  if (sc.profile !== undefined) {
+    if (typeof sc.profile !== 'string' || !VALID_PROFILES.has(sc.profile)) {
+      errors.push('scanning.profile must be MAJOR_COINS, SMALL_CAP_FUTURES, or BOTH');
+    } else {
+      base.scanning.profile = sc.profile as ScanProfileMode;
+    }
+  }
+  if (sc.majorWatchlist !== undefined) {
+    if (!Array.isArray(sc.majorWatchlist)) {
+      errors.push('scanning.majorWatchlist must be an array of coin symbols');
+    } else {
+      const cleaned: string[] = [];
+      for (const item of sc.majorWatchlist) {
+        if (typeof item !== 'string') {
+          errors.push('Each majorWatchlist entry must be a symbol string');
+          continue;
+        }
+        const sym = item.toUpperCase().trim();
+        if (!WATCHLIST_SYMBOL_RE.test(sym)) {
+          errors.push(`Invalid watchlist symbol "${item}" (expected 2-15 alphanumeric characters)`);
+          continue;
+        }
+        if (!cleaned.includes(sym)) cleaned.push(sym);
+      }
+      if (cleaned.length > 40) {
+        errors.push('scanning.majorWatchlist cannot exceed 40 symbols');
+      } else if (cleaned.length === 0 && (base.scanning.profile === 'MAJOR_COINS' || base.scanning.profile === 'BOTH')) {
+        errors.push('scanning.majorWatchlist must contain at least 1 symbol when Major Coins profile is active');
+      } else {
+        base.scanning.majorWatchlist = cleaned;
+      }
+    }
+  }
+  if (sc.minMarketCapUsd !== undefined) {
+    const v = asFiniteNumber(sc.minMarketCapUsd);
+    if (v === null || v < 0 || v > 10_000_000_000_000) {
+      errors.push('scanning.minMarketCapUsd must be between 0 and 10T USD');
+    } else {
+      base.scanning.minMarketCapUsd = v;
+    }
+  }
+  if (sc.maxMarketCapUsd !== undefined) {
+    const v = asFiniteNumber(sc.maxMarketCapUsd);
+    if (v === null || v < 100_000 || v > 10_000_000_000_000) {
+      errors.push('scanning.maxMarketCapUsd must be between 100,000 and 10T USD');
+    } else {
+      base.scanning.maxMarketCapUsd = v;
+    }
+  }
+  if (base.scanning.minMarketCapUsd > base.scanning.maxMarketCapUsd) {
+    errors.push('scanning.minMarketCapUsd cannot exceed scanning.maxMarketCapUsd');
+  }
+  if (sc.minExchangeListings !== undefined) {
+    const v = asFiniteNumber(sc.minExchangeListings);
+    if (v === null || !Number.isInteger(v) || v < 1 || v > 4) {
+      errors.push('scanning.minExchangeListings must be an integer between 1 and 4');
+    } else {
+      base.scanning.minExchangeListings = v;
+    }
+  }
+  if (base.scanning.minExchangeListings > base.scanning.selectedExchanges.length) {
+    errors.push(
+      `scanning.minExchangeListings (${base.scanning.minExchangeListings}) cannot exceed selectedExchanges count (${base.scanning.selectedExchanges.length})`
+    );
+  }
+  if (sc.primaryTimeframe !== undefined) {
+    if (typeof sc.primaryTimeframe !== 'string' || !VALID_PRIMARY_TFS.has(sc.primaryTimeframe)) {
+      errors.push('scanning.primaryTimeframe must be one of 5m, 15m, 1h, 4h, or 1d');
+    } else {
+      base.scanning.primaryTimeframe = sc.primaryTimeframe as PrimaryTimeframe;
+    }
+  }
+  if (sc.maxAssetsPerScan !== undefined) {
+    const v = asFiniteNumber(sc.maxAssetsPerScan);
+    if (v === null || !Number.isInteger(v) || v < 1 || v > 30) {
+      errors.push('scanning.maxAssetsPerScan must be an integer between 1 and 30');
+    } else {
+      base.scanning.maxAssetsPerScan = v;
+    }
+  }
+
+  // 2. Strategy
+  const st = input.strategy ?? {};
+  if (st.emaFast !== undefined) {
+    const v = asFiniteNumber(st.emaFast);
+    if (v === null || !Number.isInteger(v) || v < 5 || v > 100) {
+      errors.push('strategy.emaFast must be an integer between 5 and 100');
+    } else {
+      base.strategy.emaFast = v;
+    }
+  }
+  if (st.emaMid !== undefined) {
+    const v = asFiniteNumber(st.emaMid);
+    if (v === null || !Number.isInteger(v) || v < 10 || v > 200) {
+      errors.push('strategy.emaMid must be an integer between 10 and 200');
+    } else {
+      base.strategy.emaMid = v;
+    }
+  }
+  if (st.emaSlow !== undefined) {
+    const v = asFiniteNumber(st.emaSlow);
+    if (v === null || !Number.isInteger(v) || v < 50 || v > 400) {
+      errors.push('strategy.emaSlow must be an integer between 50 and 400');
+    } else {
+      base.strategy.emaSlow = v;
+    }
+  }
+  if (!(base.strategy.emaFast < base.strategy.emaMid && base.strategy.emaMid < base.strategy.emaSlow)) {
+    errors.push('EMA periods must satisfy emaFast < emaMid < emaSlow');
+  }
+  if (st.requireEmaSlope !== undefined) {
+    base.strategy.requireEmaSlope = Boolean(st.requireEmaSlope);
+  }
+  if (st.rsiMinLong !== undefined) {
+    const v = asFiniteNumber(st.rsiMinLong);
+    if (v === null || v < 20 || v > 70) {
+      errors.push('strategy.rsiMinLong must be between 20 and 70');
+    } else {
+      base.strategy.rsiMinLong = v;
+    }
+  }
+  if (st.rsiMaxLong !== undefined) {
+    const v = asFiniteNumber(st.rsiMaxLong);
+    if (v === null || v < 50 || v > 90) {
+      errors.push('strategy.rsiMaxLong must be between 50 and 90');
+    } else {
+      base.strategy.rsiMaxLong = v;
+    }
+  }
+  if (base.strategy.rsiMinLong >= base.strategy.rsiMaxLong) {
+    errors.push('strategy.rsiMinLong must be strictly less than strategy.rsiMaxLong');
+  }
+  if (st.rsiMinShort !== undefined) {
+    const v = asFiniteNumber(st.rsiMinShort);
+    if (v === null || v < 10 || v > 50) {
+      errors.push('strategy.rsiMinShort must be between 10 and 50');
+    } else {
+      base.strategy.rsiMinShort = v;
+    }
+  }
+  if (st.rsiMaxShort !== undefined) {
+    const v = asFiniteNumber(st.rsiMaxShort);
+    if (v === null || v < 30 || v > 80) {
+      errors.push('strategy.rsiMaxShort must be between 30 and 80');
+    } else {
+      base.strategy.rsiMaxShort = v;
+    }
+  }
+  if (base.strategy.rsiMinShort >= base.strategy.rsiMaxShort) {
+    errors.push('strategy.rsiMinShort must be strictly less than strategy.rsiMaxShort');
+  }
+  if (st.requireMacdAlignment !== undefined) {
+    base.strategy.requireMacdAlignment = Boolean(st.requireMacdAlignment);
+  }
+  if (st.minAdx !== undefined) {
+    const v = asFiniteNumber(st.minAdx);
+    if (v === null || v < 5 || v > 60) {
+      errors.push('strategy.minAdx must be between 5 and 60');
+    } else {
+      base.strategy.minAdx = v;
+    }
+  }
+  if (st.minRelativeVolume !== undefined) {
+    const v = asFiniteNumber(st.minRelativeVolume);
+    if (v === null || v < 0.2 || v > 10) {
+      errors.push('strategy.minRelativeVolume must be between 0.2 and 10');
+    } else {
+      base.strategy.minRelativeVolume = v;
+    }
+  }
+  if (st.structureConfirmationMode !== undefined) {
+    if (typeof st.structureConfirmationMode !== 'string' || !VALID_STRUCTURE_MODES.has(st.structureConfirmationMode)) {
+      errors.push('strategy.structureConfirmationMode must be BOS_OR_CHOCH, BOS_ONLY, RETEST_PREFERRED, or RETEST_REQUIRED');
+    } else {
+      base.strategy.structureConfirmationMode = st.structureConfirmationMode as StructureConfirmationMode;
+    }
+  }
+  if (st.minConfluenceFactors !== undefined) {
+    const v = asFiniteNumber(st.minConfluenceFactors);
+    if (v === null || !Number.isInteger(v) || v < 2 || v > 6) {
+      errors.push('strategy.minConfluenceFactors must be an integer between 2 and 6');
+    } else {
+      base.strategy.minConfluenceFactors = v;
+    }
+  }
+
+  // 3. Execution Quality Research
+  const eq = input.executionQuality ?? {};
+  if (eq.testNotionalUsdt !== undefined) {
+    const v = asFiniteNumber(eq.testNotionalUsdt);
+    if (v === null || v < 10 || v > 1_000_000) {
+      errors.push('executionQuality.testNotionalUsdt must be between 10 and 1,000,000 USDT');
+    } else {
+      base.executionQuality.testNotionalUsdt = v;
+    }
+  }
+  if (eq.maxSpreadBps !== undefined) {
+    const v = asFiniteNumber(eq.maxSpreadBps);
+    if (v === null || v < 0.5 || v > 200) {
+      errors.push('executionQuality.maxSpreadBps must be between 0.5 and 200 bps');
+    } else {
+      base.executionQuality.maxSpreadBps = v;
+    }
+  }
+  if (eq.maxSlippageBps !== undefined) {
+    const v = asFiniteNumber(eq.maxSlippageBps);
+    if (v === null || v < 0.5 || v > 200) {
+      errors.push('executionQuality.maxSlippageBps must be between 0.5 and 200 bps');
+    } else {
+      base.executionQuality.maxSlippageBps = v;
+    }
+  }
+  if (eq.minVisibleDepthUsdt !== undefined) {
+    const v = asFiniteNumber(eq.minVisibleDepthUsdt);
+    if (v === null || v < 100 || v > 10_000_000) {
+      errors.push('executionQuality.minVisibleDepthUsdt must be between 100 and 10,000,000 USDT');
+    } else {
+      base.executionQuality.minVisibleDepthUsdt = v;
+    }
+  }
+  if (eq.maxOrderBookAgeSec !== undefined) {
+    const v = asFiniteNumber(eq.maxOrderBookAgeSec);
+    if (v === null || v < 1 || v > 60) {
+      errors.push('executionQuality.maxOrderBookAgeSec must be between 1 and 60 seconds');
+    } else {
+      base.executionQuality.maxOrderBookAgeSec = v;
+    }
+  }
+  if (eq.maxAdverseFundingBps !== undefined) {
+    const v = asFiniteNumber(eq.maxAdverseFundingBps);
+    if (v === null || v < 0.5 || v > 100) {
+      errors.push('executionQuality.maxAdverseFundingBps must be between 0.5 and 100 bps');
+    } else {
+      base.executionQuality.maxAdverseFundingBps = v;
+    }
+  }
+
+  // 4. Risk
+  const rk = input.risk ?? {};
+  if (rk.minRiskReward !== undefined) {
+    const v = asFiniteNumber(rk.minRiskReward);
+    if (v === null || v < 1 || v > 5) {
+      errors.push('risk.minRiskReward must be between 1 and 5');
+    } else {
+      base.risk.minRiskReward = v;
+    }
+  }
+  if (rk.maxEntryDeviationPct !== undefined) {
+    const v = asFiniteNumber(rk.maxEntryDeviationPct);
+    if (v === null || v < 0.05 || v > 5) {
+      errors.push('risk.maxEntryDeviationPct must be between 0.05% and 5%');
+    } else {
+      base.risk.maxEntryDeviationPct = v;
+    }
+  }
+  if (rk.maxStopDistancePct !== undefined) {
+    const v = asFiniteNumber(rk.maxStopDistancePct);
+    if (v === null || v < 0.2 || v > 20) {
+      errors.push('risk.maxStopDistancePct must be between 0.2% and 20%');
+    } else {
+      base.risk.maxStopDistancePct = v;
+    }
+  }
+  if (rk.signalExpiryMinutes !== undefined) {
+    const v = asFiniteNumber(rk.signalExpiryMinutes);
+    if (v === null || !Number.isInteger(v) || v < 15 || v > 10080) {
+      errors.push('risk.signalExpiryMinutes must be an integer between 15 and 10080 (7 days)');
+    } else {
+      base.risk.signalExpiryMinutes = v;
+    }
+  }
+  if (rk.cooldownMinutes !== undefined) {
+    const v = asFiniteNumber(rk.cooldownMinutes);
+    if (v === null || !Number.isInteger(v) || v < 5 || v > 1440) {
+      errors.push('risk.cooldownMinutes must be an integer between 5 and 1440 minutes');
+    } else {
+      base.risk.cooldownMinutes = v;
+    }
+  }
+
+  // 5. Notifications
+  const nt = input.notifications ?? {};
+  if (nt.telegramEnabled !== undefined) {
+    base.notifications.telegramEnabled = Boolean(nt.telegramEnabled);
+  }
+  if (nt.duplicateSuppression !== undefined) {
+    base.notifications.duplicateSuppression = Boolean(nt.duplicateSuppression);
+  }
+  if (nt.alertEvents && typeof nt.alertEvents === 'object') {
+    const evObj = nt.alertEvents as Record<string, unknown>;
+    for (const key of ALL_SIGNAL_ALERT_EVENTS) {
+      if (evObj[key] !== undefined) {
+        base.notifications.alertEvents[key] = Boolean(evObj[key]);
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    config: base,
+  };
+}
+
+function writeStoredConfig(stored: StoredAutoSignalConfig): void {
+  const filePath = getConfigFilePath();
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(stored, null, 2), 'utf-8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+export function loadAutoSignalConfig(): StoredAutoSignalConfig {
+  try {
+    const filePath = getConfigFilePath();
+    if (fs.existsSync(filePath)) {
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      const parsed = JSON.parse(raw) as Partial<StoredAutoSignalConfig>;
+      if (parsed && parsed.config) {
+        const checked = validateAutoSignalConfig(parsed.config);
+        if (checked.valid) {
+          return {
+            config: checked.config,
+            configVersion: typeof parsed.configVersion === 'number' && parsed.configVersion >= 1 ? parsed.configVersion : 1,
+            configHash: computeAutoSignalConfigHash(checked.config),
+            updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+            storageType: 'SERVER_PERSISTENT',
+            executionEnabled: false,
+            signalApprovedDefault: false,
+          };
+        }
+      }
+    }
+  } catch {
+    // Fall back safely to validated defaults
+  }
+
+  const defaults = cloneDefaultConfig();
+  return {
+    config: defaults,
+    configVersion: 1,
+    configHash: computeAutoSignalConfigHash(defaults),
+    updatedAt: new Date().toISOString(),
+    storageType: 'SERVER_PERSISTENT',
+    executionEnabled: false,
+    signalApprovedDefault: false,
+  };
+}
+
+export function saveAutoSignalConfig(raw: unknown): {
+  ok: boolean;
+  errors: string[];
+  stored?: StoredAutoSignalConfig;
+} {
+  const current = loadAutoSignalConfig();
+  // Merge top-level partial sections with existing stored config so partial updates stay safe
+  const incomingObj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  if (!incomingObj) {
+    return { ok: false, errors: ['Configuration payload must be a JSON object'] };
+  }
+
+  const merged = {
+    scanning: { ...current.config.scanning, ...(typeof incomingObj.scanning === 'object' && incomingObj.scanning ? incomingObj.scanning : {}) },
+    strategy: { ...current.config.strategy, ...(typeof incomingObj.strategy === 'object' && incomingObj.strategy ? incomingObj.strategy : {}) },
+    executionQuality: {
+      ...current.config.executionQuality,
+      ...(typeof incomingObj.executionQuality === 'object' && incomingObj.executionQuality ? incomingObj.executionQuality : {}),
+    },
+    risk: { ...current.config.risk, ...(typeof incomingObj.risk === 'object' && incomingObj.risk ? incomingObj.risk : {}) },
+    notifications: {
+      ...current.config.notifications,
+      ...(typeof incomingObj.notifications === 'object' && incomingObj.notifications ? incomingObj.notifications : {}),
+      alertEvents: {
+        ...current.config.notifications.alertEvents,
+        ...(typeof incomingObj.notifications === 'object' &&
+        incomingObj.notifications &&
+        typeof (incomingObj.notifications as Record<string, unknown>).alertEvents === 'object' &&
+        (incomingObj.notifications as Record<string, unknown>).alertEvents
+          ? ((incomingObj.notifications as Record<string, unknown>).alertEvents as Record<string, unknown>)
+          : {}),
+      },
+    },
+  };
+
+  const validated = validateAutoSignalConfig(merged);
+  if (!validated.valid) {
+    return { ok: false, errors: validated.errors };
+  }
+
+  const stored: StoredAutoSignalConfig = {
+    config: validated.config,
+    configVersion: current.configVersion + 1,
+    configHash: computeAutoSignalConfigHash(validated.config),
+    updatedAt: new Date().toISOString(),
+    storageType: 'SERVER_PERSISTENT',
+    executionEnabled: false,
+    signalApprovedDefault: false,
+  };
+
+  writeStoredConfig(stored);
+  return { ok: true, errors: [], stored };
+}
+
+export function resetAutoSignalConfig(): StoredAutoSignalConfig {
+  const current = loadAutoSignalConfig();
+  const defaults = cloneDefaultConfig();
+  const stored: StoredAutoSignalConfig = {
+    config: defaults,
+    configVersion: current.configVersion + 1,
+    configHash: computeAutoSignalConfigHash(defaults),
+    updatedAt: new Date().toISOString(),
+    storageType: 'SERVER_PERSISTENT',
+    executionEnabled: false,
+    signalApprovedDefault: false,
+  };
+  writeStoredConfig(stored);
+  return stored;
+}

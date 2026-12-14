@@ -4,6 +4,7 @@ import { TopBar } from './components/TopBar.tsx';
 import { AppProvider, useAppState } from './context/AppContext.tsx';
 import { AnalysisLabPage } from './pages/AnalysisLabPage.tsx';
 import { AlertsPage } from './pages/AlertsPage.tsx';
+import { AutomatedSignalCenterPage } from './pages/AutomatedSignalCenterPage.tsx';
 import { BacktestingPage } from './pages/BacktestingPage.tsx';
 import { DiscoveryPage } from './pages/DiscoveryPage.tsx';
 import { FuturesUniversePage } from './pages/FuturesUniversePage.tsx';
@@ -231,6 +232,14 @@ function TerminalShell() {
             />
           )}
 
+          {activeSection === 'signal-center' && (
+            <AutomatedSignalCenterPage
+              settings={settings}
+              onOpenAnalysis={openInAnalysis}
+              onCompareAsset={openInCompare}
+            />
+          )}
+
           {activeSection === 'scanner' && (
             <ScannerPage
               lastRun={lastScannerRun}
@@ -321,6 +330,7 @@ function TerminalShell() {
 
           {activeSection === 'performance' && (
             <PerformancePage
+              apiBaseUrl={settings.apiBaseUrl}
               recentAnalyses={recentAnalyses}
               lastScannerRun={lastScannerRun}
               scannerHistory={scannerHistory}

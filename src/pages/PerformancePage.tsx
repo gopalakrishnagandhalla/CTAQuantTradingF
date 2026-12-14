@@ -1,4 +1,5 @@
 import React, { useMemo } from 'react';
+import { AutomatedSignalPerformancePanel } from '../components/AutomatedSignalPerformancePanel.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
 import type {
   BacktestResult,
@@ -11,6 +12,7 @@ import type {
 import { formatNumber, formatPct, formatUsdCompact } from '../utils/format.ts';
 
 interface PerformancePageProps {
+  apiBaseUrl: string;
   recentAnalyses: FullAnalysisReport[];
   lastScannerRun: ScannerRunResult | null;
   scannerHistory: ScannerRunResult[];
@@ -108,6 +110,7 @@ function aggregateBacktests(
 }
 
 export const PerformancePage: React.FC<PerformancePageProps> = ({
+  apiBaseUrl,
   recentAnalyses,
   lastScannerRun,
   scannerHistory,
@@ -294,7 +297,7 @@ export const PerformancePage: React.FC<PerformancePageProps> = ({
       <div className="bg-[#0C1425] border border-[#1E2E4A] rounded p-4">
         <h1 className="text-lg font-semibold text-slate-100">Performance Analytics (Strictly Segregated Datasets)</h1>
         <p className="text-xs text-slate-400 mt-0.5">
-          Scanner filter statistics, realized paper-trading performance, and historical backtesting results are stored and calculated in three separate panels. Candidate counts are NEVER reported as trading wins.
+          Scanner filter statistics, realized paper-trading performance, historical backtesting results, and automated research signal lifecycle outcomes are stored and calculated in four separate panels. Candidate counts are NEVER reported as trading wins.
         </p>
       </div>
 
@@ -623,6 +626,11 @@ export const PerformancePage: React.FC<PerformancePageProps> = ({
           </>
         )}
       </section>
+
+      {/* ============================================================
+          SECTION D: AUTOMATED RESEARCH SIGNAL LIFECYCLE PERFORMANCE
+          ============================================================ */}
+      <AutomatedSignalPerformancePanel apiBaseUrl={apiBaseUrl} />
     </div>
   );
 };

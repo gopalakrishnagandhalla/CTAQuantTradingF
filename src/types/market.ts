@@ -925,3 +925,849 @@ export interface UserSettings {
   enabledAlertTypes: Record<AlertType, boolean>;
   timezone: string;
 }
+
+/* ============================================================
+ * AUTOMATED RESEARCH SIGNAL ENGINE (PHASE B+: CONFIG & STRATEGY)
+ * ============================================================ */
+
+export type ScanProfileMode = 'MAJOR_COINS' | 'SMALL_CAP_FUTURES' | 'BOTH';
+export type ScanIntervalSec = 60 | 180 | 300 | 900;
+export type StructureConfirmationMode =
+  | 'BOS_OR_CHOCH'
+  | 'BOS_ONLY'
+  | 'RETEST_PREFERRED'
+  | 'RETEST_REQUIRED';
+
+export type SignalAlertEventType =
+  | 'NEW_LONG_SIGNAL'
+  | 'NEW_SHORT_SIGNAL'
+  | 'ENTRY_TRIGGER_OBSERVED'
+  | 'TARGET_OBSERVED'
+  | 'STOP_LOSS_OBSERVED'
+  | 'SIGNAL_INVALIDATED'
+  | 'SIGNAL_EXPIRED'
+  | 'SCANNER_FAILURE'
+  | 'DATA_QUALITY_FAILURE';
+
+export interface AutoSignalScanningConfig {
+  enabled: boolean;
+  intervalSec: ScanIntervalSec;
+  selectedExchanges: ExchangeId[];
+  profile: ScanProfileMode;
+  majorWatchlist: string[];
+  minMarketCapUsd: number;
+  maxMarketCapUsd: number;
+  minExchangeListings: number;
+  primaryTimeframe: PrimaryTimeframe;
+  maxAssetsPerScan: number;
+}
+
+export interface AutoSignalStrategyConfig {
+  emaFast: number;
+  emaMid: number;
+  emaSlow: number;
+  requireEmaSlope: boolean;
+  rsiMinLong: number;
+  rsiMaxLong: number;
+  rsiMinShort: number;
+  rsiMaxShort: number;
+  requireMacdAlignment: boolean;
+  minAdx: number;
+  minRelativeVolume: number;
+  structureConfirmationMode: StructureConfirmationMode;
+  minConfluenceFactors: number;
+}
+
+export interface AutoSignalExecutionQualityConfig {
+  testNotionalUsdt: number;
+  maxSpreadBps: number;
+  maxSlippageBps: number;
+  minVisibleDepthUsdt: number;
+  maxOrderBookAgeSec: number;
+  maxAdverseFundingBps: number;
+}
+
+export interface AutoSignalRiskConfig {
+  minRiskReward: number;
+  maxEntryDeviationPct: number;
+  maxStopDistancePct: number;
+  signalExpiryMinutes: number;
+  cooldownMinutes: number;
+}
+
+export interface AutoSignalNotificationsConfig {
+  telegramEnabled: boolean;
+  duplicateSuppression: boolean;
+  alertEvents: Record<SignalAlertEventType, boolean>;
+}
+
+export interface AutoSignalConfig {
+  scanning: AutoSignalScanningConfig;
+  strategy: AutoSignalStrategyConfig;
+  executionQuality: AutoSignalExecutionQualityConfig;
+  risk: AutoSignalRiskConfig;
+  notifications: AutoSignalNotificationsConfig;
+}
+
+export interface StoredAutoSignalConfig {
+  config: AutoSignalConfig;
+  configVersion: number;
+  configHash: string;
+  updatedAt: string;
+  storageType: 'SERVER_PERSISTENT';
+  executionEnabled: false;
+  signalApprovedDefault: false;
+}
+
+export interface StrategyConditionCheck {
+  index: number;
+  id: string;
+  name: string;
+  status: CheckStatus;
+  observedValue: string;
+  threshold: string;
+  rationale: string;
+}
+
+export interface DirectionalStrategyEvaluation {
+  direction: 'LONG' | 'SHORT';
+  status: CheckStatus;
+  passedCount: number;
+  totalConditions: number;
+  retestObserved: boolean;
+  invalidationLevel: number | null;
+  failedConditions: string[];
+  blockedConditions: string[];
+  conditions: StrategyConditionCheck[];
+}
+
+export interface StrategyEvaluationResult {
+  candidateDirection: CandidateDirection;
+  status: CheckStatus;
+  longEvaluation: DirectionalStrategyEvaluation;
+  shortEvaluation: DirectionalStrategyEvaluation;
+  selectedDirectionReason: string;
+  retestObserved: boolean;
+  invalidationReference: number | null;
+  confluenceStatus: CheckStatus;
+  confluenceAligned: number;
+  minConfluenceRequired: number;
+  blockingReasons: string[];
+  rejectionReasons: string[];
+  configHash: string;
+  configSnapshot: AutoSignalStrategyConfig;
+  evaluatedAt: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+/* ============================================================
+ * PHASE C: BEST-VENUE SELECTOR, STREAMING LAYER & SCAN WORKER
+ * ============================================================ */
+
+export interface VenueQualityCandidate {
+  exchange: ExchangeId;
+  exchangeSymbol: string | null;
+  contractVerified: boolean;
+  eligible: boolean;
+  rank: number | null;
+  status: CheckStatus;
+  spreadBps: number | null;
+  estimatedSlippageBps: number | null;
+  visibleDepthUsdt: number | null;
+  orderBookAgeSec: number | null;
+  fundingRate: number | null;
+  adverseFundingCostBps: number | null;
+  compositePenaltyScore: number | null;
+  rejectionReasons: string[];
+  providerError: string | null;
+  evaluatedAt: string;
+}
+
+export interface BestVenueSelectionResult {
+  canonicalAssetId: string;
+  direction: 'LONG' | 'SHORT';
+  preferredExchange: ExchangeId | null;
+  preferredSymbol: string | null;
+  status: CheckStatus;
+  eligibleVenueCount: number;
+  totalVenuesChecked: number;
+  venues: VenueQualityCandidate[];
+  selectionRationale: string;
+  blockingReasons: string[];
+  evaluatedAt: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export type StreamConnectionState =
+  | 'DISCONNECTED'
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'DEGRADED_REST_FALLBACK'
+  | 'ERROR';
+
+export interface StreamTickerTick {
+  exchange: ExchangeId;
+  canonicalAssetId: string;
+  exchangeSymbol: string;
+  lastPrice: number;
+  bidPrice: number | null;
+  askPrice: number | null;
+  spreadBps: number | null;
+  exchangeTimestamp: number | null;
+  receivedAt: string;
+  transport: 'WEBSOCKET' | 'REST_FALLBACK';
+}
+
+export interface ExchangeStreamHealth {
+  exchange: ExchangeId;
+  endpoint: string;
+  state: StreamConnectionState;
+  transport: 'WEBSOCKET' | 'REST_FALLBACK' | 'NONE';
+  subscribedSymbols: string[];
+  messagesReceived: number;
+  reconnectAttempts: number;
+  lastMessageAt: string | null;
+  lastError: string | null;
+}
+
+export interface MarketStreamStatus {
+  active: boolean;
+  updatedAt: string;
+  exchanges: ExchangeStreamHealth[];
+  liveTicks: StreamTickerTick[];
+}
+
+export type WorkerLifecycleStatus = 'STOPPED' | 'IDLE' | 'RUNNING' | 'PAUSED' | 'ERROR';
+
+export interface WorkerLockInfo {
+  locked: boolean;
+  lockId: string | null;
+  ownerPid: number | null;
+  acquiredAt: string | null;
+  expiresAt: string | null;
+  staleRecoveredCount: number;
+}
+
+export interface WorkerCycleSummary {
+  cycleId: string;
+  trigger: 'SCHEDULED' | 'MANUAL' | 'RECOVERY';
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  status: 'SUCCESS' | 'PARTIAL' | 'FAILED' | 'SKIPPED_LOCKED';
+  configHash: string;
+  intervalSec: number;
+  profile: ScanProfileMode;
+  primaryTimeframe: PrimaryTimeframe;
+  evaluatedAssets: number;
+  preferredVenuesResolved: number;
+  streamingConnectedExchanges: number;
+  discoveryId?: string | null;
+  profileAEligible?: number;
+  profileBEligible?: number;
+  pipelineRunId?: string | null;
+  qualifiedCandidates?: number;
+  errors: string[];
+  notes: string[];
+}
+
+export interface WorkerDeploymentLimitation {
+  environment: 'CONTAINER_EPHEMERAL';
+  guarantees24x7: false;
+  scaleToZeroRisk: true;
+  ephemeralDiskRisk: true;
+  summary: string;
+  recommendedProductionArchitecture: string[];
+}
+
+export interface WorkerStatusSnapshot {
+  status: WorkerLifecycleStatus;
+  desiredRunning: boolean;
+  schedulerActive: boolean;
+  intervalSec: ScanIntervalSec;
+  configHash: string;
+  pid: number;
+  startedAt: string | null;
+  lastHeartbeatAt: string;
+  lastCycleAt: string | null;
+  nextScheduledAt: string | null;
+  totalCyclesRun: number;
+  totalCyclesSkippedLocked: number;
+  totalCyclesFailed: number;
+  recoveredOnStartup: boolean;
+  recoveryNotes: string[];
+  lock: WorkerLockInfo;
+  recentCycles: WorkerCycleSummary[];
+  streamStatus: MarketStreamStatus;
+  deploymentLimitation: WorkerDeploymentLimitation;
+  executionEnabled: false;
+  signalApprovedDefault: false;
+}
+
+/* ============================================================
+ * PHASE D: AUTOMATED PROFILE A & B CANDIDATE ORCHESTRATOR
+ * ============================================================ */
+
+export type CandidateProfileTag = 'MAJOR_COINS' | 'SMALL_CAP_FUTURES';
+
+export interface AutomatedCandidateDescriptor {
+  canonicalAssetId: string;
+  assetName: string;
+  profiles: CandidateProfileTag[];
+  eligible: boolean;
+  marketCapUsd: number | null;
+  volume24hUsd: number | null;
+  currentPrice: number | null;
+  priceChange24hPct: number | null;
+  mappingOutcome: MappingOutcome;
+  verifiedExchangeCount: number;
+  requiredExchangeCount: number;
+  verifiedExchanges: ExchangeId[];
+  exchangeSymbols: Partial<Record<ExchangeId, string>>;
+  category: string;
+  rejectionReasons: string[];
+  evaluatedAt: string;
+}
+
+export interface ProfileASummary {
+  active: boolean;
+  watchlist: string[];
+  requestedCount: number;
+  eligibleCount: number;
+  rejectedCount: number;
+}
+
+export interface ProfileBSummary {
+  active: boolean;
+  discoveredCount: number;
+  excludedCategoryCount: number;
+  mcapEligibleCount: number;
+  mappingEligibleCount: number;
+  eligibleCount: number;
+  rejectedCount: number;
+}
+
+export interface AutomatedCandidateUniverseResult {
+  discoveryId: string;
+  profile: ScanProfileMode;
+  configHash: string;
+  selectedExchanges: ExchangeId[];
+  minExchangeListings: number;
+  minMarketCapUsd: number;
+  maxMarketCapUsd: number;
+  maxAssetsPerScan: number;
+  profileA: ProfileASummary;
+  profileB: ProfileBSummary;
+  totalEligibleBeforeCap: number;
+  eligibleCandidates: AutomatedCandidateDescriptor[];
+  rejectedCandidates: AutomatedCandidateDescriptor[];
+  excludedSample: Array<{
+    symbol: string;
+    name: string;
+    category: string;
+    reasons: string[];
+  }>;
+  providerErrors: string[];
+  startedAt: string;
+  completedAt: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+/* ============================================================
+ * PHASE E: END-TO-END AUTOMATED SIGNAL PIPELINE
+ * ============================================================ */
+
+export type PipelineCandidateOutcome = 'QUALIFIED_RESEARCH_CANDIDATE' | 'REJECTED' | 'BLOCKED';
+
+export interface PipelineStageCheck {
+  stage: number;
+  id: string;
+  name: string;
+  status: CheckStatus;
+  summary: string;
+}
+
+export interface AutomatedPipelineCandidateResult {
+  canonicalAssetId: string;
+  assetName: string;
+  profiles: CandidateProfileTag[];
+  timeframe: PrimaryTimeframe;
+  analysisExchange: ExchangeId;
+  analysisSymbol: string;
+  preferredExchange: ExchangeId | null;
+  preferredSymbol: string | null;
+  candidateDirection: CandidateDirection;
+  overallOutcome: PipelineCandidateOutcome;
+  stages: PipelineStageCheck[];
+  dataQualityStatus: CheckStatus;
+  strategyStatus: CheckStatus;
+  longConditionsPassed: number;
+  shortConditionsPassed: number;
+  retestObserved: boolean;
+  mtfStatus: MtfConfirmationResult['status'];
+  mtfCheckStatus: CheckStatus;
+  venueSelectionStatus: CheckStatus;
+  eligibleVenueCount: number;
+  liquidityStatus: CheckStatus;
+  fundingStatus: CheckStatus;
+  setupStatus: CheckStatus;
+  confluenceStatus: CheckStatus;
+  confluenceAligned: number;
+  verifierStatus: CheckStatus;
+  verificationId: string;
+  referenceEntry: number | null;
+  stopLossReference: number | null;
+  targetReference: number | null;
+  riskRewardRatio: number | null;
+  spreadBps: number | null;
+  estimatedSlippageBps: number | null;
+  adverseFundingCostBps: number | null;
+  blockingReasons: string[];
+  rejectionReasons: string[];
+  strategyEvaluation: StrategyEvaluationResult;
+  bestVenue: BestVenueSelectionResult | null;
+  riskPlan?: MultiTargetRiskPlan;
+  verification: IndependentVerificationResult;
+  evaluatedAt: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export interface AutomatedPipelineRunResult {
+  pipelineRunId: string;
+  discoveryId: string;
+  profile: ScanProfileMode;
+  timeframe: PrimaryTimeframe;
+  configVersion: number;
+  configHash: string;
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  profileAEligible: number;
+  profileBEligible: number;
+  evaluatedCount: number;
+  qualifiedCount: number;
+  rejectedCount: number;
+  blockedCount: number;
+  noValidSignalNotice: string | null;
+  candidates: AutomatedPipelineCandidateResult[];
+  providerErrors: string[];
+  publication?: SignalPublicationBatchResult;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+/* ============================================================
+ * PHASE F: UPGRADED DETERMINISTIC ENTRY / SL / TARGET 1-2-3 ENGINE
+ * ============================================================ */
+
+export type RiskTargetBasis = 'STRUCTURAL_CONFLUENCE' | 'RISK_MULTIPLE_PROJECTION';
+
+export interface MultiTargetLevel {
+  level: 'T1' | 'T2' | 'T3';
+  label: string;
+  price: number;
+  rrMultiple: number;
+  distancePct: number;
+  basis: RiskTargetBasis;
+  structuralRef: string | null;
+  verified: boolean;
+}
+
+export interface MultiTargetRiskChecks {
+  entryZone: CheckStatus;
+  entryDeviation: CheckStatus;
+  stopGeometry: CheckStatus;
+  stopDistance: CheckStatus;
+  targetLadder: CheckStatus;
+  riskReward: CheckStatus;
+}
+
+export interface MultiTargetRiskPlan {
+  direction: CandidateDirection;
+  status: CheckStatus;
+  validGeometry: boolean;
+  referenceEntry: number | null;
+  currentMarketPrice: number | null;
+  entryZoneLow: number | null;
+  entryZoneHigh: number | null;
+  entryDeviationPct: number | null;
+  maxEntryDeviationPct: number;
+  entryTrigger: string | null;
+  invalidationPrice: number | null;
+  stopLossReference: number | null;
+  stopDistancePrice: number | null;
+  stopDistancePct: number | null;
+  stopDistanceAtr: number | null;
+  maxStopDistancePct: number;
+  targets: MultiTargetLevel[];
+  primaryTargetPrice: number | null;
+  riskRewardRatio: number | null;
+  minRiskReward: number;
+  signalExpiryMinutes: number;
+  expiresAt: string | null;
+  checks: MultiTargetRiskChecks;
+  rationale: string[];
+  invalidationConditions: string[];
+  rejectionReasons: string[];
+  blockingReasons: string[];
+  evaluatedAt: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+/* ============================================================
+ * PHASE G: SIGNAL PUBLICATION STORE & COOLDOWN / DUPLICATE PREVENTION
+ * ============================================================ */
+
+export type SignalLifecycleState =
+  | 'PUBLISHED'
+  | 'PENDING_ENTRY'
+  | 'ACTIVE_MONITORING'
+  | 'TARGET_1_OBSERVED'
+  | 'TARGET_2_OBSERVED'
+  | 'TARGET_3_OBSERVED'
+  | 'STOP_LOSS_OBSERVED'
+  | 'INVALIDATED'
+  | 'EXPIRED'
+  | 'AMBIGUOUS'
+  | 'CLOSED';
+
+export interface SignalStateTransition {
+  fromState: SignalLifecycleState | null;
+  toState: SignalLifecycleState;
+  at: string;
+  reason: string;
+  observedPrice?: number | null;
+  candleTime?: number | null;
+}
+
+export interface PublishedResearchSignal {
+  signalId: string;
+  pipelineRunId: string;
+  verificationId: string;
+  configVersion: number;
+  configHash: string;
+  canonicalAssetId: string;
+  assetName: string;
+  profiles: CandidateProfileTag[];
+  preferredExchange: ExchangeId;
+  preferredSymbol: string;
+  timeframe: PrimaryTimeframe;
+  direction: 'LONG' | 'SHORT';
+  state: SignalLifecycleState;
+  publishedAt: string;
+  expiresAt: string;
+  cooldownUntil: string;
+  updatedAt: string;
+  referenceEntry: number;
+  entryZoneLow: number;
+  entryZoneHigh: number;
+  entryTrigger: string;
+  invalidationPrice: number;
+  stopLossReference: number;
+  stopDistancePct: number;
+  targets: MultiTargetLevel[];
+  primaryTargetPrice: number;
+  riskRewardRatio: number;
+  spreadBps: number | null;
+  estimatedSlippageBps: number | null;
+  adverseFundingCostBps: number | null;
+  mtfStatus: MtfConfirmationResult['status'];
+  confluenceAligned: number;
+  retestObserved: boolean;
+  rationale: string[];
+  invalidationConditions: string[];
+  stateHistory: SignalStateTransition[];
+  entryObservedAt?: string | null;
+  entryObservedPrice?: number | null;
+  lastMonitoredAt?: string | null;
+  lastEvaluatedCandleTime?: number | null;
+  highestObservedPrice?: number | null;
+  lowestObservedPrice?: number | null;
+  targetsObserved?: Array<'T1' | 'T2' | 'T3'>;
+  resolvedOutcome?: SignalResolvedOutcome | null;
+  disclaimer: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export type SignalResolvedOutcome =
+  | 'TARGET_3'
+  | 'TARGET_2_PARTIAL_STOP'
+  | 'TARGET_1_PARTIAL_STOP'
+  | 'STOP_LOSS'
+  | 'INVALIDATED'
+  | 'EXPIRED'
+  | 'AMBIGUOUS'
+  | 'MANUAL_CLOSED';
+
+export type SignalPublicationDecisionOutcome =
+  | 'PUBLISHED'
+  | 'SUPPRESSED_DUPLICATE_ACTIVE'
+  | 'SUPPRESSED_COOLDOWN'
+  | 'SUPPRESSED_OPPOSITE_CONFLICT'
+  | 'REJECTED_NOT_QUALIFIED'
+  | 'NO_VALID_SIGNAL';
+
+export interface SignalPublicationAuditRecord {
+  auditId: string;
+  pipelineRunId: string;
+  recordedAt: string;
+  outcome: SignalPublicationDecisionOutcome;
+  canonicalAssetId: string | null;
+  direction: CandidateDirection;
+  timeframe: PrimaryTimeframe;
+  preferredExchange: ExchangeId | null;
+  signalId: string | null;
+  conflictingSignalId: string | null;
+  cooldownUntil: string | null;
+  reason: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export interface SignalPublicationBatchResult {
+  pipelineRunId: string;
+  processedAt: string;
+  publishedCount: number;
+  suppressedDuplicateCount: number;
+  suppressedCooldownCount: number;
+  suppressedConflictCount: number;
+  rejectedNotQualifiedCount: number;
+  expiredCount: number;
+  publishedSignals: PublishedResearchSignal[];
+  auditRecords: SignalPublicationAuditRecord[];
+  noValidSignalRecord: SignalPublicationAuditRecord | null;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export interface ActiveSignalCooldown {
+  canonicalAssetId: string;
+  timeframe: PrimaryTimeframe;
+  direction: 'LONG' | 'SHORT';
+  signalId: string;
+  cooldownUntil: string;
+  remainingSec: number;
+}
+
+export interface SignalStoreSummary {
+  totalSignals: number;
+  activeSignalsCount: number;
+  expiredSignalsCount: number;
+  closedSignalsCount: number;
+  activeCooldownsCount: number;
+  noValidSignalAuditsCount: number;
+  lastPublishedAt: string | null;
+  storageType: 'SERVER_PERSISTENT';
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+/* ============================================================
+ * PHASE H: 11-STATE SIGNAL LIFECYCLE MONITORING WORKER
+ * ============================================================ */
+
+export interface LifecycleTransitionEvent {
+  signalId: string;
+  canonicalAssetId: string;
+  preferredExchange: ExchangeId;
+  preferredSymbol: string;
+  timeframe: PrimaryTimeframe;
+  direction: 'LONG' | 'SHORT';
+  eventType: SignalAlertEventType;
+  fromState: SignalLifecycleState;
+  toState: SignalLifecycleState;
+  at: string;
+  observedPrice: number | null;
+  candleTime: number | null;
+  reason: string;
+}
+
+export interface SignalLifecycleCheckItem {
+  signalId: string;
+  canonicalAssetId: string;
+  preferredExchange: ExchangeId;
+  preferredSymbol: string;
+  timeframe: PrimaryTimeframe;
+  direction: 'LONG' | 'SHORT';
+  previousState: SignalLifecycleState;
+  newState: SignalLifecycleState;
+  transitioned: boolean;
+  transitionsApplied: number;
+  candlesProcessed: number;
+  events: LifecycleTransitionEvent[];
+  providerError: string | null;
+  checkedAt: string;
+}
+
+export interface LifecycleMonitorRunResult {
+  monitorRunId: string;
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  signalsChecked: number;
+  transitionsCount: number;
+  ambiguousCount: number;
+  expiredCount: number;
+  providerErrors: string[];
+  results: SignalLifecycleCheckItem[];
+  events: LifecycleTransitionEvent[];
+  summary: SignalStoreSummary;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+/* ============================================================
+ * PHASE I: 9-EVENT AUTOMATED SIGNAL TELEGRAM NOTIFIER
+ * ============================================================ */
+
+export type SignalNotificationDeliveryStatus =
+  | 'DELIVERED'
+  | 'LOGGED_TELEGRAM_OFF'
+  | 'SUPPRESSED_DUPLICATE'
+  | 'SKIPPED_EVENT_DISABLED'
+  | 'DISABLED_NO_CREDENTIALS'
+  | 'FAILED';
+
+export interface SignalNotificationRecord {
+  notificationId: string;
+  eventType: SignalAlertEventType;
+  dedupeKey: string;
+  signalId: string | null;
+  canonicalAssetId: string | null;
+  exchange: ExchangeId | null;
+  exchangeSymbol: string | null;
+  timeframe: PrimaryTimeframe | null;
+  direction: 'LONG' | 'SHORT' | null;
+  fromState: SignalLifecycleState | null;
+  toState: SignalLifecycleState | null;
+  message: string;
+  hasChartPhoto?: boolean;
+  targetKind?: 'CHANNEL' | 'GROUP' | 'DIRECT_BOT_CHAT' | 'UNCONFIGURED';
+  deliveryChannel: 'TELEGRAM' | 'INTERNAL_LOG';
+  deliveryStatus: SignalNotificationDeliveryStatus;
+  attempts: number;
+  createdAt: string;
+  lastAttemptAt: string | null;
+  lastError: string | null;
+  isTest: boolean;
+  researchOnly: true;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export interface SignalNotificationsSummary {
+  total: number;
+  delivered: number;
+  loggedTelegramOff: number;
+  suppressedDuplicate: number;
+  skippedEventDisabled: number;
+  disabledNoCredentials: number;
+  failed: number;
+  byEventType: Record<SignalAlertEventType, number>;
+  lastNotificationAt: string | null;
+  storageType: 'SERVER_PERSISTENT';
+}
+
+export interface SignalNotificationsResponse {
+  notifications: SignalNotificationRecord[];
+  summary: SignalNotificationsSummary;
+  telegramConfigured: boolean;
+  telegramTargetKind?: 'CHANNEL' | 'GROUP' | 'DIRECT_BOT_CHAT' | 'UNCONFIGURED';
+  telegramTargetEnvVar?: 'TELEGRAM_CHANNEL_ID' | 'TELEGRAM_CHAT_ID' | null;
+  telegramTargetMasked?: string | null;
+  telegramEnabled: boolean;
+  duplicateSuppression: boolean;
+  alertEvents: Record<SignalAlertEventType, boolean>;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+/* ============================================================
+ * PHASE J: SEGREGATED AUTOMATED SIGNAL PERFORMANCE TRACKING
+ * ============================================================ */
+
+export interface SignalPerformanceGroupRow {
+  key: string;
+  totalPublished: number;
+  triggeredCount: number;
+  activeCount: number;
+  resolvedDecisiveCount: number;
+  target3Count: number;
+  target2PartialStopCount: number;
+  target1PartialStopCount: number;
+  pureStopLossCount: number;
+  ambiguousCount: number;
+  expiredCount: number;
+  invalidatedCount: number;
+  manualClosedCount: number;
+  t1ObservedCount: number;
+  t2ObservedCount: number;
+  t3ObservedCount: number;
+  targetReachedBeforeStopPct: number | null;
+  avgConservativeR: number | null;
+  avgMfeR: number | null;
+  avgMaeR: number | null;
+}
+
+export interface AutomatedSignalPerformanceSummary {
+  totalPublished: number;
+  activeCount: number;
+  preEntryWaitingCount: number;
+  triggeredCount: number;
+  entryTriggerRatePct: number | null;
+  resolvedDecisiveCount: number;
+  target3Count: number;
+  target2PartialStopCount: number;
+  target1PartialStopCount: number;
+  pureStopLossCount: number;
+  ambiguousCount: number;
+  expiredCount: number;
+  invalidatedCount: number;
+  manualClosedCount: number;
+  t1ObservedCount: number;
+  t2ObservedCount: number;
+  t3ObservedCount: number;
+  t1HitRateOfTriggeredPct: number | null;
+  t2HitRateOfTriggeredPct: number | null;
+  t3HitRateOfTriggeredPct: number | null;
+  targetReachedBeforeStopPct: number | null;
+  pureStopLossRatePct: number | null;
+  ambiguousRateOfTriggeredPct: number | null;
+  totalConservativeR: number | null;
+  avgConservativeR: number | null;
+  profitFactorR: number | null;
+  avgPlannedRR: number | null;
+  avgMfeR: number | null;
+  avgMaeR: number | null;
+  avgSpreadBps: number | null;
+  avgSlippageBps: number | null;
+  avgAdverseFundingBps: number | null;
+}
+
+export interface AutomatedSignalPerformanceReport {
+  datasetType: 'AUTOMATED_RESEARCH_SIGNALS_ONLY';
+  segregatedFromPaperAndBacktest: true;
+  methodologyNote: string;
+  computedAt: string;
+  filtersApplied: {
+    profile: CandidateProfileTag | null;
+    direction: 'LONG' | 'SHORT' | null;
+    timeframe: PrimaryTimeframe | null;
+    exchange: ExchangeId | null;
+  };
+  summary: AutomatedSignalPerformanceSummary;
+  byState: Record<SignalLifecycleState, number>;
+  byDirection: SignalPerformanceGroupRow[];
+  byExchange: SignalPerformanceGroupRow[];
+  byTimeframe: SignalPerformanceGroupRow[];
+  byProfile: SignalPerformanceGroupRow[];
+  signal_approved: false;
+  execution_enabled: false;
+}
+

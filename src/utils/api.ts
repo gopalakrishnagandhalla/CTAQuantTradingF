@@ -1,10 +1,17 @@
 import type {
   ActiveCooldownInfo,
+  ActiveSignalCooldown,
   AlertRecord,
   AlertType,
   ApiHealthMetrics,
+  AutomatedCandidateUniverseResult,
+  AutomatedPipelineRunResult,
+  AutomatedSignalPerformanceReport,
+  AutoSignalConfig,
   BacktestConfig,
   BacktestResult,
+  BestVenueSelectionResult,
+  CandidateProfileTag,
   CanonicalInstrumentMap,
   DatabaseHealthReport,
   DeploymentConfigSummary,
@@ -12,17 +19,34 @@ import type {
   ExchangeId,
   FullAnalysisReport,
   HistoricalDatasetSummary,
+  LifecycleMonitorRunResult,
   MarketDataBundle,
+  MarketStreamStatus,
   MultiExchangeComparisonReport,
+  MultiTargetRiskPlan,
   NormalizedContract,
   PaperTrade,
   PaperTradeUnrealizedSnapshot,
   PrimaryTimeframe,
   ProviderFailureEvent,
   ProviderHealthMetric,
+  PublishedResearchSignal,
+  ScanIntervalSec,
+  ScanProfileMode,
   ScannerRunResult,
+  SignalAlertEventType,
+  SignalLifecycleState,
+  SignalNotificationDeliveryStatus,
+  SignalNotificationRecord,
+  SignalNotificationsResponse,
+  SignalPublicationAuditRecord,
+  SignalStoreSummary,
+  StoredAutoSignalConfig,
+  StrategyEvaluationResult,
   Timeframe,
   UserSettings,
+  WorkerCycleSummary,
+  WorkerStatusSnapshot,
 } from '../types/market.ts';
 
 function normalizeBaseUrl(rawBase: string): string {
@@ -331,9 +355,21 @@ export const api = {
       verified: boolean;
       botUsername: string | null;
       chatIdMasked: string | null;
+      targetEnvVar?: 'TELEGRAM_CHANNEL_ID' | 'TELEGRAM_CHAT_ID' | null;
+      targetKind?: 'CHANNEL' | 'GROUP' | 'DIRECT_BOT_CHAT' | 'UNCONFIGURED';
+      chatTitle?: string | null;
+      chatType?: string | null;
+      isChannel?: boolean;
+      warning?: string | null;
       checkedAt: string;
       error: string | null;
     }>(baseUrl, '/alerts/verify-telegram', { method: 'POST' }),
+
+  getSignalChartUrl: (baseUrl: string, signalId: string) =>
+    `${baseUrl.replace(/\/$/, '')}/api/signals/published/${encodeURIComponent(signalId)}/chart.png`,
+
+  getTestChartUrl: (baseUrl: string, direction: 'LONG' | 'SHORT') =>
+    `${baseUrl.replace(/\/$/, '')}/api/signals/notifications/test-chart.png?direction=${direction}`,
 
   dispatchAlert: (
     baseUrl: string,
@@ -364,4 +400,321 @@ export const api = {
     }>(baseUrl, `/alerts/${encodeURIComponent(id)}/retry`, {
       method: 'POST',
     }),
+
+  // Automated Research Signal Engine — Phase B Config & Strategy
+  getSignalConfig: (baseUrl: string) =>
+    apiRequest<StoredAutoSignalConfig>(baseUrl, '/signals/config'),
+
+  saveSignalConfig: (baseUrl: string, config: AutoSignalConfig) =>
+    apiRequest<StoredAutoSignalConfig>(baseUrl, '/signals/config', {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
+
+  resetSignalConfig: (baseUrl: string) =>
+    apiRequest<StoredAutoSignalConfig>(baseUrl, '/signals/config/reset', {
+      method: 'POST',
+    }),
+
+  evaluateSignalStrategy: (
+    baseUrl: string,
+    payload: { exchange: ExchangeId; exchangeSymbol: string; timeframe?: PrimaryTimeframe }
+  ) =>
+    apiRequest<{
+      exchange: ExchangeId;
+      exchangeSymbol: string;
+      canonicalAssetId: string;
+      timeframe: PrimaryTimeframe;
+      configVersion: number;
+      configHash: string;
+      strategy: StrategyEvaluationResult;
+      dataQualityPassed: boolean;
+      mtfStatus: string;
+      liquidityStatus: string;
+      fundingStatus: string;
+      verifierStatus: string;
+      verificationId: string;
+      analyzedAt: string;
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, '/signals/strategy/evaluate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Phase C — Background Scan Worker, Streaming Feeds & Best-Venue Selector
+  getWorkerStatus: (baseUrl: string) =>
+    apiRequest<WorkerStatusSnapshot>(baseUrl, '/worker/status'),
+
+  startWorker: (baseUrl: string, payload?: { intervalSec?: ScanIntervalSec; startStreams?: boolean }) =>
+    apiRequest<WorkerStatusSnapshot>(baseUrl, '/worker/start', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  stopWorker: (baseUrl: string, payload?: { stopStreams?: boolean }) =>
+    apiRequest<WorkerStatusSnapshot>(baseUrl, '/worker/stop', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  triggerWorkerCycle: (baseUrl: string) =>
+    apiRequest<{
+      executed: boolean;
+      skippedLocked: boolean;
+      cycle: WorkerCycleSummary;
+      worker: WorkerStatusSnapshot;
+    }>(baseUrl, '/worker/trigger', {
+      method: 'POST',
+    }),
+
+  startMarketStream: (baseUrl: string, payload?: { exchanges?: ExchangeId[]; canonicalAssets?: string[] }) =>
+    apiRequest<MarketStreamStatus>(baseUrl, '/worker/stream/start', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  stopMarketStream: (baseUrl: string) =>
+    apiRequest<MarketStreamStatus>(baseUrl, '/worker/stream/stop', {
+      method: 'POST',
+    }),
+
+  selectBestVenue: (
+    baseUrl: string,
+    payload: { canonicalAssetId: string; direction: 'LONG' | 'SHORT'; testNotionalUsdt?: number }
+  ) =>
+    apiRequest<BestVenueSelectionResult>(baseUrl, '/market/best-venue', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Phase D — Automated Profile A & B Candidate Discovery Orchestrator
+  getLatestCandidateDiscovery: (baseUrl: string) =>
+    apiRequest<{
+      latest: AutomatedCandidateUniverseResult | null;
+      history: AutomatedCandidateUniverseResult[];
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, '/signals/candidates/latest'),
+
+  discoverAutomatedCandidates: (
+    baseUrl: string,
+    payload?: {
+      profile?: ScanProfileMode;
+      majorWatchlist?: string[];
+      minMarketCapUsd?: number;
+      maxMarketCapUsd?: number;
+      minExchangeListings?: number;
+      maxAssetsPerScan?: number;
+      selectedExchanges?: ExchangeId[];
+      forceRefresh?: boolean;
+    }
+  ) =>
+    apiRequest<AutomatedCandidateUniverseResult>(baseUrl, '/signals/candidates/discover', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  // Phase E — End-to-End Automated Signal Pipeline
+  getLatestPipelineRun: (baseUrl: string) =>
+    apiRequest<{
+      latest: AutomatedPipelineRunResult | null;
+      history: AutomatedPipelineRunResult[];
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, '/signals/pipeline/latest'),
+
+  runAutomatedPipeline: (
+    baseUrl: string,
+    payload?: {
+      profile?: ScanProfileMode;
+      timeframe?: PrimaryTimeframe;
+      maxEvaluations?: number;
+      forceRefresh?: boolean;
+    }
+  ) =>
+    apiRequest<AutomatedPipelineRunResult>(baseUrl, '/signals/pipeline/run', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  // Phase F — Deterministic Multi-Target Entry / SL / T1-T2-T3 Risk Plan Evaluation
+  evaluateMultiTargetRiskPlan: (
+    baseUrl: string,
+    payload: {
+      exchange: ExchangeId;
+      exchangeSymbol: string;
+      timeframe?: PrimaryTimeframe;
+      minRiskReward?: number;
+      maxEntryDeviationPct?: number;
+      maxStopDistancePct?: number;
+      signalExpiryMinutes?: number;
+    }
+  ) =>
+    apiRequest<{
+      exchange: ExchangeId;
+      exchangeSymbol: string;
+      canonicalAssetId: string;
+      timeframe: PrimaryTimeframe;
+      configVersion: number;
+      configHash: string;
+      dataQualityPassed: boolean;
+      riskPlan: MultiTargetRiskPlan;
+      analyzedAt: string;
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, '/signals/risk-plan/evaluate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Phase G — Signal Publication Store, Cooldowns, Expiry & Audit Trail
+  getPublishedSignals: (
+    baseUrl: string,
+    params?: {
+      activeOnly?: boolean;
+      direction?: 'LONG' | 'SHORT';
+      asset?: string;
+      state?: SignalLifecycleState;
+      limit?: number;
+    }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.activeOnly) q.set('activeOnly', 'true');
+    if (params?.direction) q.set('direction', params.direction);
+    if (params?.asset) q.set('asset', params.asset);
+    if (params?.state) q.set('state', params.state);
+    if (params?.limit) q.set('limit', String(params.limit));
+    const suffix = q.toString() ? `?${q.toString()}` : '';
+    return apiRequest<{
+      signals: PublishedResearchSignal[];
+      summary: SignalStoreSummary;
+      activeCooldowns: ActiveSignalCooldown[];
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, `/signals/published${suffix}`);
+  },
+
+  getPublishedSignalDetail: (baseUrl: string, signalId: string) =>
+    apiRequest<{
+      signal: PublishedResearchSignal;
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, `/signals/published/${encodeURIComponent(signalId)}`),
+
+  getSignalPublicationAudit: (
+    baseUrl: string,
+    params?: { outcome?: SignalPublicationAuditRecord['outcome']; limit?: number }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.outcome) q.set('outcome', params.outcome);
+    if (params?.limit) q.set('limit', String(params.limit));
+    const suffix = q.toString() ? `?${q.toString()}` : '';
+    return apiRequest<{
+      records: SignalPublicationAuditRecord[];
+      summary: SignalStoreSummary;
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, `/signals/audit${suffix}`);
+  },
+
+  runSignalExpiryCheck: (baseUrl: string) =>
+    apiRequest<{
+      expiredCount: number;
+      summary: SignalStoreSummary;
+      checkedAt: string;
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, '/signals/expire-check', {
+      method: 'POST',
+    }),
+
+  // Phase H — 11-State Signal Lifecycle Monitor & Manual Close
+  getLatestLifecycleMonitor: (baseUrl: string) =>
+    apiRequest<{
+      latest: LifecycleMonitorRunResult | null;
+      history: LifecycleMonitorRunResult[];
+      summary: SignalStoreSummary;
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, '/signals/lifecycle/latest'),
+
+  runLifecycleMonitor: (baseUrl: string, signalId?: string) =>
+    apiRequest<LifecycleMonitorRunResult>(baseUrl, '/signals/lifecycle/run', {
+      method: 'POST',
+      body: JSON.stringify(signalId ? { signalId } : {}),
+    }),
+
+  closePublishedSignal: (baseUrl: string, signalId: string, reason: string) =>
+    apiRequest<{
+      signal: PublishedResearchSignal;
+      summary: SignalStoreSummary;
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, `/signals/published/${encodeURIComponent(signalId)}/close`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
+  // Phase I — 9-Event Automated Signal Telegram Notifications & Delivery Audit
+  getSignalNotifications: (
+    baseUrl: string,
+    params?: {
+      eventType?: SignalAlertEventType;
+      status?: SignalNotificationDeliveryStatus;
+      signalId?: string;
+      limit?: number;
+    }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.eventType) q.set('eventType', params.eventType);
+    if (params?.status) q.set('status', params.status);
+    if (params?.signalId) q.set('signalId', params.signalId);
+    if (params?.limit) q.set('limit', String(params.limit));
+    const suffix = q.toString() ? `?${q.toString()}` : '';
+    return apiRequest<SignalNotificationsResponse>(baseUrl, `/signals/notifications${suffix}`);
+  },
+
+  sendTestSignalNotification: (
+    baseUrl: string,
+    payload: { eventType: SignalAlertEventType; deliverTelegram: boolean }
+  ) =>
+    apiRequest<{
+      record: SignalNotificationRecord;
+      telegramConfigured: boolean;
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, '/signals/notifications/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  retrySignalNotification: (baseUrl: string, notificationId: string) =>
+    apiRequest<{
+      record: SignalNotificationRecord;
+      telegramConfigured: boolean;
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, `/signals/notifications/${encodeURIComponent(notificationId)}/retry`, {
+      method: 'POST',
+    }),
+
+  // Phase J — Segregated Automated Signal Performance Tracking
+  getSignalPerformance: (
+    baseUrl: string,
+    params?: {
+      profile?: CandidateProfileTag;
+      direction?: 'LONG' | 'SHORT';
+      timeframe?: PrimaryTimeframe;
+      exchange?: ExchangeId;
+    }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.profile) q.set('profile', params.profile);
+    if (params?.direction) q.set('direction', params.direction);
+    if (params?.timeframe) q.set('timeframe', params.timeframe);
+    if (params?.exchange) q.set('exchange', params.exchange);
+    const suffix = q.toString() ? `?${q.toString()}` : '';
+    return apiRequest<AutomatedSignalPerformanceReport>(baseUrl, `/signals/performance${suffix}`);
+  },
 };

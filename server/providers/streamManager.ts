@@ -1,0 +1,533 @@
+import {
+  SUPPORTED_EXCHANGES,
+  type ExchangeId,
+  type ExchangeStreamHealth,
+  type MarketStreamStatus,
+  type StreamTickerTick,
+} from '../../src/types/market.ts';
+import { redactSensitiveTokens } from './http.ts';
+import { fetchTickerForExchange } from './index.ts';
+
+export const EXCHANGE_WS_ENDPOINTS: Record<ExchangeId, string> = {
+  binance: 'wss://fstream.binance.com/ws',
+  bybit: 'wss://stream.bybit.com/v5/public/linear',
+  bitget: 'wss://ws.bitget.com/v2/ws/public',
+  okx: 'wss://ws.okx.com/ws/v5/public',
+};
+
+const ALLOWED_WS_HOSTS = new Set<string>([
+  'fstream.binance.com',
+  'stream.bybit.com',
+  'ws.bitget.com',
+  'ws.okx.com',
+]);
+
+export function validateAllowedWsUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'wss:') {
+    throw new Error(`Blocked non-TLS WebSocket protocol: ${parsed.protocol}`);
+  }
+  if (!ALLOWED_WS_HOSTS.has(parsed.hostname)) {
+    throw new Error(`Blocked unauthorized WebSocket host: ${parsed.hostname}`);
+  }
+  return parsed.toString();
+}
+
+export interface MinimalWebSocket {
+  readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (ev: unknown) => void): void;
+}
+
+export type WebSocketFactory = (url: string) => MinimalWebSocket;
+
+export function toExchangeSymbolForStream(exchange: ExchangeId, canonicalAssetId: string): string {
+  const base = canonicalAssetId.toUpperCase().trim();
+  if (exchange === 'okx') return `${base}-USDT-SWAP`;
+  return `${base}USDT`;
+}
+
+export function extractCanonicalFromStreamSymbol(exchange: ExchangeId, exchangeSymbol: string): string {
+  const upper = exchangeSymbol.toUpperCase().trim();
+  if (exchange === 'okx' && upper.endsWith('-USDT-SWAP')) {
+    return upper.slice(0, -'-USDT-SWAP'.length);
+  }
+  if (upper.endsWith('USDT')) {
+    return upper.slice(0, -'USDT'.length);
+  }
+  return upper;
+}
+
+function parseFinite(val: unknown): number | null {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function computeSpreadBps(bid: number | null, ask: number | null): number | null {
+  if (bid === null || ask === null || bid <= 0 || ask <= 0 || ask < bid) return null;
+  const mid = (bid + ask) / 2;
+  return mid > 0 ? Number((((ask - bid) / mid) * 10_000).toFixed(4)) : null;
+}
+
+/**
+ * Pure parser for official public WebSocket ticker/bookTicker messages from
+ * Binance USD-M, Bybit Linear, Bitget USDT-FUTURES, and OKX SWAP.
+ */
+export function parseExchangeWsMessage(
+  exchange: ExchangeId,
+  rawPayload: string,
+  nowMs = Date.now()
+): StreamTickerTick | null {
+  if (!rawPayload || rawPayload === 'pong' || rawPayload === 'PING') return null;
+
+  let parsed: Record<string, unknown>;
+  try {
+    const obj = JSON.parse(rawPayload);
+    if (!obj || typeof obj !== 'object') return null;
+    parsed = obj as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const receivedAt = new Date(nowMs).toISOString();
+
+  if (exchange === 'binance') {
+    // Binance USD-M bookTicker: { e: 'bookTicker', s: 'BTCUSDT', b: '...', a: '...', T: 1700... }
+    const data = (parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed) as Record<string, unknown>;
+    const sym = typeof data.s === 'string' ? data.s.toUpperCase() : null;
+    const bid = parseFinite(data.b);
+    const ask = parseFinite(data.a);
+    if (!sym || bid === null || ask === null) return null;
+    const mid = Number(((bid + ask) / 2).toFixed(6));
+    const ts = Number.isFinite(Number(data.T ?? data.E)) ? Number(data.T ?? data.E) : null;
+    return {
+      exchange,
+      canonicalAssetId: extractCanonicalFromStreamSymbol(exchange, sym),
+      exchangeSymbol: sym,
+      lastPrice: mid,
+      bidPrice: bid,
+      askPrice: ask,
+      spreadBps: computeSpreadBps(bid, ask),
+      exchangeTimestamp: ts,
+      receivedAt,
+      transport: 'WEBSOCKET',
+    };
+  }
+
+  if (exchange === 'bybit') {
+    // Bybit v5 tickers: { topic: 'tickers.BTCUSDT', ts: 1700..., data: { symbol, lastPrice, bid1Price, ask1Price } }
+    const data = parsed.data && typeof parsed.data === 'object' ? (parsed.data as Record<string, unknown>) : null;
+    if (!data) return null;
+    const sym = typeof data.symbol === 'string' ? data.symbol.toUpperCase() : null;
+    const bid = parseFinite(data.bid1Price);
+    const ask = parseFinite(data.ask1Price);
+    const last = parseFinite(data.lastPrice) ?? (bid !== null && ask !== null ? (bid + ask) / 2 : null);
+    if (!sym || last === null) return null;
+    const ts = Number.isFinite(Number(parsed.ts)) ? Number(parsed.ts) : null;
+    return {
+      exchange,
+      canonicalAssetId: extractCanonicalFromStreamSymbol(exchange, sym),
+      exchangeSymbol: sym,
+      lastPrice: last,
+      bidPrice: bid,
+      askPrice: ask,
+      spreadBps: computeSpreadBps(bid, ask),
+      exchangeTimestamp: ts,
+      receivedAt,
+      transport: 'WEBSOCKET',
+    };
+  }
+
+  if (exchange === 'bitget') {
+    // Bitget v2 public ticker: { arg: { instType: 'USDT-FUTURES', channel: 'ticker', instId: 'BTCUSDT' }, data: [{ instId, lastPr, bidPr, askPr, ts }] }
+    const arr = Array.isArray(parsed.data) ? parsed.data : null;
+    const row = arr && arr[0] && typeof arr[0] === 'object' ? (arr[0] as Record<string, unknown>) : null;
+    if (!row) return null;
+    const sym = typeof row.instId === 'string' ? row.instId.toUpperCase() : null;
+    const bid = parseFinite(row.bidPr);
+    const ask = parseFinite(row.askPr);
+    const last = parseFinite(row.lastPr) ?? (bid !== null && ask !== null ? (bid + ask) / 2 : null);
+    if (!sym || last === null) return null;
+    const ts = Number.isFinite(Number(row.ts)) ? Number(row.ts) : null;
+    return {
+      exchange,
+      canonicalAssetId: extractCanonicalFromStreamSymbol(exchange, sym),
+      exchangeSymbol: sym,
+      lastPrice: last,
+      bidPrice: bid,
+      askPrice: ask,
+      spreadBps: computeSpreadBps(bid, ask),
+      exchangeTimestamp: ts,
+      receivedAt,
+      transport: 'WEBSOCKET',
+    };
+  }
+
+  if (exchange === 'okx') {
+    // OKX v5 tickers: { arg: { channel: 'tickers', instId: 'BTC-USDT-SWAP' }, data: [{ instId, last, bidPx, askPx, ts }] }
+    const arr = Array.isArray(parsed.data) ? parsed.data : null;
+    const row = arr && arr[0] && typeof arr[0] === 'object' ? (arr[0] as Record<string, unknown>) : null;
+    if (!row) return null;
+    const sym = typeof row.instId === 'string' ? row.instId.toUpperCase() : null;
+    const bid = parseFinite(row.bidPx);
+    const ask = parseFinite(row.askPx);
+    const last = parseFinite(row.last) ?? (bid !== null && ask !== null ? (bid + ask) / 2 : null);
+    if (!sym || last === null) return null;
+    const ts = Number.isFinite(Number(row.ts)) ? Number(row.ts) : null;
+    return {
+      exchange,
+      canonicalAssetId: extractCanonicalFromStreamSymbol(exchange, sym),
+      exchangeSymbol: sym,
+      lastPrice: last,
+      bidPrice: bid,
+      askPrice: ask,
+      spreadBps: computeSpreadBps(bid, ask),
+      exchangeTimestamp: ts,
+      receivedAt,
+      transport: 'WEBSOCKET',
+    };
+  }
+
+  return null;
+}
+
+function buildSubscribePayload(exchange: ExchangeId, symbols: string[]): string | null {
+  if (symbols.length === 0) return null;
+  if (exchange === 'binance') {
+    return JSON.stringify({
+      method: 'SUBSCRIBE',
+      params: symbols.map((s) => `${s.toLowerCase()}@bookTicker`),
+      id: 1,
+    });
+  }
+  if (exchange === 'bybit') {
+    return JSON.stringify({
+      op: 'subscribe',
+      args: symbols.map((s) => `tickers.${s}`),
+    });
+  }
+  if (exchange === 'bitget') {
+    return JSON.stringify({
+      op: 'subscribe',
+      args: symbols.map((s) => ({
+        instType: 'USDT-FUTURES',
+        channel: 'ticker',
+        instId: s,
+      })),
+    });
+  }
+  if (exchange === 'okx') {
+    return JSON.stringify({
+      op: 'subscribe',
+      args: symbols.map((s) => ({
+        channel: 'tickers',
+        instId: s,
+      })),
+    });
+  }
+  return null;
+}
+
+function buildPingPayload(exchange: ExchangeId): string | null {
+  if (exchange === 'bybit') return JSON.stringify({ op: 'ping' });
+  if (exchange === 'bitget' || exchange === 'okx') return 'ping';
+  return null;
+}
+
+const MAX_RECONNECT_ATTEMPTS = 3;
+
+export class MarketStreamManager {
+  private active = false;
+  private activeSymbols: string[] = [];
+  private activeExchanges: ExchangeId[] = [];
+  private sockets = new Map<ExchangeId, MinimalWebSocket>();
+  private pingTimers = new Map<ExchangeId, ReturnType<typeof setInterval>>();
+  private reconnectTimers = new Map<ExchangeId, ReturnType<typeof setTimeout>>();
+  private health = new Map<ExchangeId, ExchangeStreamHealth>();
+  private ticks = new Map<string, StreamTickerTick>();
+  private wsFactory: WebSocketFactory;
+
+  constructor(wsFactory?: WebSocketFactory) {
+    this.wsFactory =
+      wsFactory ??
+      ((url: string) => {
+        const WsCtor = globalThis.WebSocket;
+        if (typeof WsCtor !== 'function') {
+          throw new Error('Runtime WebSocket API unavailable');
+        }
+        return new WsCtor(url) as unknown as MinimalWebSocket;
+      });
+    this.initHealthEntries();
+  }
+
+  private initHealthEntries(): void {
+    for (const ex of SUPPORTED_EXCHANGES) {
+      this.health.set(ex, {
+        exchange: ex,
+        endpoint: EXCHANGE_WS_ENDPOINTS[ex],
+        state: 'DISCONNECTED',
+        transport: 'NONE',
+        subscribedSymbols: [],
+        messagesReceived: 0,
+        reconnectAttempts: 0,
+        lastMessageAt: null,
+        lastError: null,
+      });
+    }
+  }
+
+  public setWebSocketFactoryForTests(factory: WebSocketFactory | null): void {
+    this.wsFactory =
+      factory ??
+      ((url: string) => {
+        const WsCtor = globalThis.WebSocket;
+        if (typeof WsCtor !== 'function') {
+          throw new Error('Runtime WebSocket API unavailable');
+        }
+        return new WsCtor(url) as unknown as MinimalWebSocket;
+      });
+  }
+
+  public start(params: { exchanges?: ExchangeId[]; canonicalAssets: string[] }): MarketStreamStatus {
+    this.stop();
+
+    const exchanges =
+      params.exchanges && params.exchanges.length > 0
+        ? Array.from(new Set(params.exchanges.filter((e) => SUPPORTED_EXCHANGES.includes(e))))
+        : [...SUPPORTED_EXCHANGES];
+
+    const assets = Array.from(
+      new Set(
+        params.canonicalAssets
+          .map((s) => s.toUpperCase().trim())
+          .filter((s) => /^[A-Z0-9]{2,15}$/.test(s))
+      )
+    ).slice(0, 15);
+
+    this.active = true;
+    this.activeExchanges = exchanges;
+    this.activeSymbols = assets;
+
+    for (const ex of exchanges) {
+      this.connectExchange(ex, assets);
+    }
+
+    return this.getStatus();
+  }
+
+  private connectExchange(exchange: ExchangeId, canonicalAssets: string[]): void {
+    if (!this.active) return;
+
+    const exchangeSymbols = canonicalAssets.map((a) => toExchangeSymbolForStream(exchange, a));
+    const entry = this.health.get(exchange)!;
+    entry.state = 'CONNECTING';
+    entry.subscribedSymbols = exchangeSymbols;
+
+    let safeUrl: string;
+    try {
+      safeUrl = validateAllowedWsUrl(EXCHANGE_WS_ENDPOINTS[exchange]);
+    } catch (err) {
+      entry.state = 'ERROR';
+      entry.transport = 'NONE';
+      entry.lastError = redactSensitiveTokens(err instanceof Error ? err.message : 'Invalid WS URL');
+      return;
+    }
+
+    let ws: MinimalWebSocket;
+    try {
+      ws = this.wsFactory(safeUrl);
+    } catch (err) {
+      entry.state = 'DEGRADED_REST_FALLBACK';
+      entry.transport = 'REST_FALLBACK';
+      entry.lastError = redactSensitiveTokens(err instanceof Error ? err.message : 'WebSocket initialization failed');
+      return;
+    }
+
+    this.sockets.set(exchange, ws);
+
+    ws.addEventListener('open', () => {
+      if (!this.active || this.sockets.get(exchange) !== ws) return;
+      entry.state = 'CONNECTED';
+      entry.transport = 'WEBSOCKET';
+      entry.reconnectAttempts = 0;
+      entry.lastError = null;
+
+      const sub = buildSubscribePayload(exchange, exchangeSymbols);
+      if (sub) {
+        try {
+          ws.send(sub);
+        } catch (sendErr) {
+          entry.lastError = redactSensitiveTokens(
+            sendErr instanceof Error ? sendErr.message : 'Subscribe payload failed'
+          );
+        }
+      }
+
+      const pingPayload = buildPingPayload(exchange);
+      if (pingPayload) {
+        const timer = setInterval(() => {
+          if (ws.readyState === 1) {
+            try {
+              ws.send(pingPayload);
+            } catch {
+              // ignore ping send error; close event will handle fallback
+            }
+          }
+        }, 20_000);
+        if (typeof timer.unref === 'function') timer.unref();
+        this.pingTimers.set(exchange, timer);
+      }
+    });
+
+    ws.addEventListener('message', (ev: unknown) => {
+      if (!this.active || this.sockets.get(exchange) !== ws) return;
+      const rawData = (ev as { data?: unknown })?.data;
+      const text = typeof rawData === 'string' ? rawData : rawData ? String(rawData) : '';
+      const tick = parseExchangeWsMessage(exchange, text);
+      if (tick) {
+        entry.messagesReceived += 1;
+        entry.lastMessageAt = tick.receivedAt;
+        this.ticks.set(`${exchange}:${tick.canonicalAssetId}`, tick);
+      }
+    });
+
+    ws.addEventListener('error', (ev: unknown) => {
+      if (!this.active || this.sockets.get(exchange) !== ws) return;
+      const errMsg =
+        ev && typeof ev === 'object' && 'message' in ev && typeof (ev as { message: unknown }).message === 'string'
+          ? (ev as { message: string }).message
+          : 'WebSocket connection error (exchange may restrict region or reset connection)';
+      entry.lastError = redactSensitiveTokens(errMsg);
+    });
+
+    ws.addEventListener('close', () => {
+      this.clearExchangeTimers(exchange);
+      if (this.sockets.get(exchange) === ws) {
+        this.sockets.delete(exchange);
+      }
+      if (!this.active) {
+        entry.state = 'DISCONNECTED';
+        entry.transport = 'NONE';
+        return;
+      }
+
+      if (entry.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+        entry.reconnectAttempts += 1;
+        entry.state = 'DEGRADED_REST_FALLBACK';
+        entry.transport = 'REST_FALLBACK';
+        const delayMs = Math.min(15_000, 1500 * Math.pow(2, entry.reconnectAttempts - 1));
+        const rTimer = setTimeout(() => {
+          if (this.active) {
+            this.connectExchange(exchange, this.activeSymbols);
+          }
+        }, delayMs);
+        if (typeof rTimer.unref === 'function') rTimer.unref();
+        this.reconnectTimers.set(exchange, rTimer);
+      } else {
+        entry.state = 'DEGRADED_REST_FALLBACK';
+        entry.transport = 'REST_FALLBACK';
+        entry.lastError = entry.lastError ?? 'Max WebSocket reconnect attempts reached; operating via REST fallback';
+      }
+    });
+  }
+
+  private clearExchangeTimers(exchange: ExchangeId): void {
+    const p = this.pingTimers.get(exchange);
+    if (p) {
+      clearInterval(p);
+      this.pingTimers.delete(exchange);
+    }
+    const r = this.reconnectTimers.get(exchange);
+    if (r) {
+      clearTimeout(r);
+      this.reconnectTimers.delete(exchange);
+    }
+  }
+
+  /**
+   * Refreshes real REST ticker prices for any watched exchange currently degraded
+   * or disconnected from WebSocket so monitoring stays accurate without fabricating ticks.
+   */
+  public async refreshRestFallbackTicks(
+    exchanges?: ExchangeId[],
+    canonicalAssets?: string[]
+  ): Promise<{ updated: number; errors: string[] }> {
+    const targetExchanges = exchanges && exchanges.length > 0 ? exchanges : this.activeExchanges;
+    const targetAssets = (canonicalAssets && canonicalAssets.length > 0 ? canonicalAssets : this.activeSymbols).slice(0, 5);
+    const errors: string[] = [];
+    let updated = 0;
+
+    for (const ex of targetExchanges) {
+      const entry = this.health.get(ex);
+      if (!entry || entry.state === 'CONNECTED') continue;
+      for (const asset of targetAssets) {
+        const symbol = toExchangeSymbolForStream(ex, asset);
+        const res = await fetchTickerForExchange(ex, symbol);
+        if (res.lastPrice !== null) {
+          const tick: StreamTickerTick = {
+            exchange: ex,
+            canonicalAssetId: asset,
+            exchangeSymbol: symbol,
+            lastPrice: res.lastPrice,
+            bidPrice: null,
+            askPrice: null,
+            spreadBps: null,
+            exchangeTimestamp: null,
+            receivedAt: res.fetchedAt,
+            transport: 'REST_FALLBACK',
+          };
+          this.ticks.set(`${ex}:${asset}`, tick);
+          entry.state = 'DEGRADED_REST_FALLBACK';
+          entry.transport = 'REST_FALLBACK';
+          entry.lastMessageAt = res.fetchedAt;
+          updated += 1;
+        } else if (res.error) {
+          errors.push(`${ex.toUpperCase()} ${symbol}: ${res.error}`);
+        }
+      }
+    }
+
+    return { updated, errors };
+  }
+
+  public stop(): MarketStreamStatus {
+    this.active = false;
+    for (const ex of SUPPORTED_EXCHANGES) {
+      this.clearExchangeTimers(ex);
+      const ws = this.sockets.get(ex);
+      if (ws) {
+        try {
+          ws.close(1000, 'Stream stopped');
+        } catch {
+          // ignore close errors
+        }
+        this.sockets.delete(ex);
+      }
+      const entry = this.health.get(ex);
+      if (entry) {
+        entry.state = 'DISCONNECTED';
+        entry.transport = 'NONE';
+        entry.subscribedSymbols = [];
+      }
+    }
+    return this.getStatus();
+  }
+
+  public getLatestTick(exchange: ExchangeId, canonicalAssetId: string): StreamTickerTick | null {
+    return this.ticks.get(`${exchange}:${canonicalAssetId.toUpperCase().trim()}`) ?? null;
+  }
+
+  public getStatus(): MarketStreamStatus {
+    return {
+      active: this.active,
+      updatedAt: new Date().toISOString(),
+      exchanges: SUPPORTED_EXCHANGES.map((ex) => ({ ...this.health.get(ex)! })),
+      liveTicks: Array.from(this.ticks.values()).sort((a, b) =>
+        `${a.canonicalAssetId}:${a.exchange}`.localeCompare(`${b.canonicalAssetId}:${b.exchange}`)
+      ),
+    };
+  }
+}
+
+export const marketStreamManager = new MarketStreamManager();

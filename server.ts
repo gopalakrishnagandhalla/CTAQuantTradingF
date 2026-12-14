@@ -5,6 +5,7 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { apiHealthMiddleware, getApiHealthMetrics, recordRateLimitRejection } from './server/monitoring/apiMetrics.ts';
 import { createApiRouter } from './server/routes/api.ts';
+import { scanWorker } from './server/worker/scanWorker.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -95,9 +96,19 @@ async function startServer(): Promise<void> {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  // Initialize background scan worker (recovers stale locks and resumes scheduler if previously enabled)
+  scanWorker.initializeOnStartup();
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`CTAQuantTrading server listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'production' : 'development'})`);
   });
+
+  const gracefulShutdown = () => {
+    scanWorker.shutdown();
+    server.close(() => process.exit(0));
+  };
+  process.once('SIGTERM', gracefulShutdown);
+  process.once('SIGINT', gracefulShutdown);
 }
 
 startServer().catch((err) => {

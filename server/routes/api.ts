@@ -5,8 +5,11 @@ import {
   SUPPORTED_EXCHANGES,
   type AlertType,
   type BacktestConfig,
+  type CandidateProfileTag,
   type ExchangeId,
   type PrimaryTimeframe,
+  type SignalAlertEventType,
+  type SignalNotificationDeliveryStatus,
   type Timeframe,
 } from '../../src/types/market.ts';
 import {
@@ -32,6 +35,32 @@ import {
   getScannerHistory,
   runLiveMarketScanner,
 } from '../engines/scanner.ts';
+import {
+  getCandidateDiscoveryHistory,
+  getLatestCandidateDiscovery,
+  runAutomatedCandidateDiscovery,
+} from '../engines/candidateDiscovery.ts';
+import { buildMultiTargetRiskPlan } from '../engines/riskGeometryEngine.ts';
+import {
+  getLatestLifecycleMonitorRun,
+  getLifecycleMonitorHistory,
+  runSignalLifecycleMonitorCycle,
+} from '../engines/signalLifecycleMonitor.ts';
+import {
+  getLatestPipelineRun,
+  getPipelineRunHistory,
+  runAutomatedSignalPipeline,
+} from '../engines/signalPipeline.ts';
+import {
+  buildLiveTestSignalAndChart,
+  generateSignalChartPhoto,
+  listSignalNotifications,
+  retrySignalNotification,
+  sendTestSignalNotification,
+} from '../engines/signalNotifier.ts';
+import { computeStoredSignalPerformance } from '../engines/signalPerformanceEngine.ts';
+import { evaluateSignalStrategy } from '../engines/signalStrategy.ts';
+import { selectBestVenueLive } from '../engines/venueSelector.ts';
 import { getApiHealthMetrics } from '../monitoring/apiMetrics.ts';
 import { fetchCoinGeckoDiscovery } from '../providers/coingecko.ts';
 import { getProviderFailureLog, getProviderHealthSnapshot } from '../providers/http.ts';
@@ -41,6 +70,22 @@ import {
   fetchTickerForExchange,
   getAllExchangeContracts,
 } from '../providers/index.ts';
+import { marketStreamManager } from '../providers/streamManager.ts';
+import {
+  ALL_SIGNAL_ALERT_EVENTS,
+  loadAutoSignalConfig,
+  resetAutoSignalConfig,
+  saveAutoSignalConfig,
+} from '../storage/signalConfigStore.ts';
+import {
+  closePublishedSignalManually,
+  expireStaleSignals,
+  getPublishedSignalById,
+  getSignalPublicationAudit,
+  getSignalStoreSummary,
+  listPublishedSignals,
+} from '../storage/signalPublicationStore.ts';
+import { scanWorker } from '../worker/scanWorker.ts';
 import {
   deleteHistoricalDataset,
   getHistoricalStorageStats,
@@ -774,6 +819,831 @@ export function createApiRouter(): Router {
     } catch (err: unknown) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to retry alert delivery' });
     }
+  });
+
+  // 13. Automated Research Signal Engine — Phase B Configuration & Strategy Evaluation
+  router.get('/signals/config', (_req: Request, res: Response) => {
+    res.json(loadAutoSignalConfig());
+  });
+
+  router.put('/signals/config', (req: Request, res: Response) => {
+    const result = saveAutoSignalConfig(req.body);
+    if (!result.ok || !result.stored) {
+      res.status(400).json({
+        error: result.errors[0] ?? 'Invalid signal engine configuration',
+        validationErrors: result.errors,
+      });
+      return;
+    }
+    scanWorker.syncWithConfig();
+    res.json(result.stored);
+  });
+
+  router.post('/signals/config/reset', (_req: Request, res: Response) => {
+    const reset = resetAutoSignalConfig();
+    scanWorker.syncWithConfig();
+    res.json(reset);
+  });
+
+  router.post('/signals/strategy/evaluate', async (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    const stored = loadAutoSignalConfig();
+    const exchange = validateExchange(body.exchange);
+    const symbol = validateSymbol(body.exchangeSymbol ?? body.symbol);
+    const timeframe = validatePrimaryTimeframe(body.timeframe ?? stored.config.scanning.primaryTimeframe);
+
+    if (!exchange || !symbol || !timeframe) {
+      res.status(400).json({
+        error: 'Provide valid exchange (binance|bybit|bitget|okx), exchangeSymbol, and primary timeframe (5m|15m|1h|4h|1d).',
+      });
+      return;
+    }
+
+    try {
+      const report = await runFullInstrumentAnalysis({
+        exchange,
+        exchangeSymbol: symbol,
+        timeframe,
+        riskRewardReference: stored.config.risk.minRiskReward,
+        liquidityConfig: {
+          testNotionalUsdt: stored.config.executionQuality.testNotionalUsdt,
+          maxSpreadBps: stored.config.executionQuality.maxSpreadBps,
+          maxSlippageBps: stored.config.executionQuality.maxSlippageBps,
+          minVisibleDepthUsdt: stored.config.executionQuality.minVisibleDepthUsdt,
+          maxOrderBookAgeSec: stored.config.executionQuality.maxOrderBookAgeSec,
+        },
+        fundingConfig: {
+          maxAdverseFundingBps: stored.config.executionQuality.maxAdverseFundingBps,
+        },
+      });
+
+      const closedCandles = report.marketData.candles.filter((c) => c.isClosed);
+      const strategy = evaluateSignalStrategy({
+        closedCandles,
+        technical: report.technical,
+        structure: report.structure,
+        mtf: report.mtf,
+        confluence: report.confluence,
+        config: stored.config,
+      });
+
+      res.json({
+        exchange,
+        exchangeSymbol: symbol,
+        canonicalAssetId: report.canonicalAssetId,
+        timeframe,
+        configVersion: stored.configVersion,
+        configHash: stored.configHash,
+        strategy,
+        dataQualityPassed: report.dataQuality.passed,
+        mtfStatus: report.mtf.status,
+        liquidityStatus: report.liquidity.status,
+        fundingStatus: report.funding.status,
+        verifierStatus: report.verification.overallStatus,
+        verificationId: report.verification.verificationId,
+        analyzedAt: report.analyzedAt,
+        signal_approved: false,
+        execution_enabled: false,
+      });
+    } catch {
+      res.status(502).json({ error: 'Strategy evaluation pipeline failed' });
+    }
+  });
+
+  // 14. Automated Background Scan Worker, Streaming Feeds & Best-Venue Selector (Phase C)
+  router.get('/worker/status', (_req: Request, res: Response) => {
+    res.json(scanWorker.getStatus());
+  });
+
+  router.post('/worker/start', (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    const allowedIntervals = new Set<number>([60, 180, 300, 900]);
+    let intervalSec: 60 | 180 | 300 | 900 | undefined;
+    if (body.intervalSec !== undefined) {
+      const n = Number(body.intervalSec);
+      if (!Number.isFinite(n) || !allowedIntervals.has(n)) {
+        res.status(400).json({ error: 'intervalSec must be one of 60, 180, 300, or 900 seconds' });
+        return;
+      }
+      intervalSec = n as 60 | 180 | 300 | 900;
+    }
+    const startStreams = Boolean(body.startStreams);
+    const runImmediately = body.runImmediately !== false;
+    const snapshot = scanWorker.start({ intervalSec, startStreams, runImmediately });
+    res.json(snapshot);
+  });
+
+  router.post('/worker/stop', (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    const stopStreams = Boolean(body.stopStreams);
+    const snapshot = scanWorker.stop({ stopStreams });
+    res.json(snapshot);
+  });
+
+  router.post('/worker/trigger', async (_req: Request, res: Response) => {
+    const outcome = await scanWorker.runCycle('MANUAL');
+    if (outcome.skippedLocked) {
+      res.status(409).json({
+        error: 'Another scan cycle is already running; overlapping execution blocked by scan lock.',
+        skippedLocked: true,
+        cycle: outcome.cycle,
+        worker: scanWorker.getStatus(),
+      });
+      return;
+    }
+    res.json({
+      executed: outcome.executed,
+      skippedLocked: false,
+      cycle: outcome.cycle,
+      worker: scanWorker.getStatus(),
+    });
+  });
+
+  router.post('/worker/stream/start', (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    const stored = loadAutoSignalConfig().config;
+    const rawAssets = Array.isArray(body.canonicalAssets) ? body.canonicalAssets : stored.scanning.majorWatchlist;
+    const cleanAssets = rawAssets
+      .filter((s: unknown): s is string => typeof s === 'string')
+      .map((s: string) => s.toUpperCase().trim())
+      .filter((s: string) => /^[A-Z0-9]{2,15}$/.test(s))
+      .slice(0, 15);
+
+    if (cleanAssets.length === 0) {
+      res.status(400).json({ error: 'Provide at least one valid canonical asset symbol (e.g. BTC, ETH, SOL)' });
+      return;
+    }
+
+    const rawExchanges = Array.isArray(body.exchanges) ? body.exchanges : stored.scanning.selectedExchanges;
+    const cleanExchanges = rawExchanges
+      .map((e: unknown) => validateExchange(e))
+      .filter((e: ExchangeId | null): e is ExchangeId => e !== null);
+
+    const status = marketStreamManager.start({
+      exchanges: cleanExchanges.length > 0 ? cleanExchanges : stored.scanning.selectedExchanges,
+      canonicalAssets: cleanAssets,
+    });
+    res.json(status);
+  });
+
+  router.post('/worker/stream/stop', (_req: Request, res: Response) => {
+    res.json(marketStreamManager.stop());
+  });
+
+  router.post('/market/best-venue', async (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    const rawAsset = typeof body.canonicalAssetId === 'string' ? body.canonicalAssetId.toUpperCase().trim() : '';
+    if (!/^[A-Z0-9]{2,15}$/.test(rawAsset)) {
+      res.status(400).json({ error: 'Provide a valid canonicalAssetId (e.g. BTC, ETH, SOL, XRP, BNB)' });
+      return;
+    }
+    const direction = body.direction === 'SHORT' ? 'SHORT' : body.direction === 'LONG' ? 'LONG' : null;
+    if (!direction) {
+      res.status(400).json({ error: 'direction must be LONG or SHORT' });
+      return;
+    }
+
+    const stored = loadAutoSignalConfig().config;
+    const requestedExchanges = Array.isArray(body.exchanges)
+      ? body.exchanges
+          .map((e: unknown) => validateExchange(e))
+          .filter((e: ExchangeId | null): e is ExchangeId => e !== null)
+      : stored.scanning.selectedExchanges;
+
+    const testNotionalUsdt =
+      body.testNotionalUsdt !== undefined
+        ? parseBoundedNumber(body.testNotionalUsdt, stored.executionQuality.testNotionalUsdt, 10, 1_000_000)
+        : stored.executionQuality.testNotionalUsdt;
+
+    try {
+      const result = await selectBestVenueLive({
+        canonicalAssetId: rawAsset,
+        direction,
+        exchanges: requestedExchanges.length > 0 ? requestedExchanges : [...SUPPORTED_EXCHANGES],
+        executionQuality: {
+          ...stored.executionQuality,
+          testNotionalUsdt,
+        },
+      });
+      res.json(result);
+    } catch {
+      res.status(502).json({ error: 'Multi-exchange venue ranking failed' });
+    }
+  });
+
+  // 15. Automated Candidate Discovery Orchestrator — Profile A & Profile B (Phase D)
+  router.get('/signals/candidates/latest', (_req: Request, res: Response) => {
+    res.json({
+      latest: getLatestCandidateDiscovery(),
+      history: getCandidateDiscoveryHistory(),
+      signal_approved: false,
+      execution_enabled: false,
+    });
+  });
+
+  router.post('/signals/candidates/discover', async (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    const validProfiles = new Set(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH']);
+    const profile =
+      body.profile !== undefined
+        ? typeof body.profile === 'string' && validProfiles.has(body.profile)
+          ? (body.profile as 'MAJOR_COINS' | 'SMALL_CAP_FUTURES' | 'BOTH')
+          : null
+        : undefined;
+
+    if (profile === null) {
+      res.status(400).json({ error: 'profile must be MAJOR_COINS, SMALL_CAP_FUTURES, or BOTH' });
+      return;
+    }
+
+    let majorWatchlist: string[] | undefined;
+    if (body.majorWatchlist !== undefined) {
+      if (!Array.isArray(body.majorWatchlist)) {
+        res.status(400).json({ error: 'majorWatchlist must be an array of coin symbols' });
+        return;
+      }
+      const cleanedWatchlist: string[] = (body.majorWatchlist as unknown[])
+        .filter((s): s is string => typeof s === 'string')
+        .map((s) => s.toUpperCase().trim())
+        .filter((s) => /^[A-Z0-9]{2,15}$/.test(s));
+      majorWatchlist = Array.from(new Set<string>(cleanedWatchlist)).slice(0, 40);
+    }
+
+    const minMarketCapUsd =
+      body.minMarketCapUsd !== undefined
+        ? parseBoundedNumber(body.minMarketCapUsd, 1_000_000, 0, 10_000_000_000_000)
+        : undefined;
+    const maxMarketCapUsd =
+      body.maxMarketCapUsd !== undefined
+        ? parseBoundedNumber(body.maxMarketCapUsd, 50_000_000, 100_000, 10_000_000_000_000)
+        : undefined;
+
+    if (minMarketCapUsd !== undefined && maxMarketCapUsd !== undefined && minMarketCapUsd > maxMarketCapUsd) {
+      res.status(400).json({ error: 'minMarketCapUsd cannot exceed maxMarketCapUsd' });
+      return;
+    }
+
+    const minExchangeListings =
+      body.minExchangeListings !== undefined
+        ? Math.round(parseBoundedNumber(body.minExchangeListings, 4, 1, 4))
+        : undefined;
+    const maxAssetsPerScan =
+      body.maxAssetsPerScan !== undefined
+        ? Math.round(parseBoundedNumber(body.maxAssetsPerScan, 12, 1, 30))
+        : undefined;
+
+    const selectedExchanges = Array.isArray(body.selectedExchanges)
+      ? body.selectedExchanges
+          .map((e: unknown) => validateExchange(e))
+          .filter((e: ExchangeId | null): e is ExchangeId => e !== null)
+      : undefined;
+
+    try {
+      const result = await runAutomatedCandidateDiscovery({
+        profile,
+        majorWatchlist,
+        minMarketCapUsd,
+        maxMarketCapUsd,
+        minExchangeListings,
+        maxAssetsPerScan,
+        selectedExchanges,
+        forceRefresh: Boolean(body.forceRefresh),
+      });
+      res.json(result);
+    } catch {
+      res.status(502).json({ error: 'Automated candidate discovery failed' });
+    }
+  });
+
+  // 16. Automated End-to-End Research Signal Pipeline (Phase E)
+  router.get('/signals/pipeline/latest', (_req: Request, res: Response) => {
+    res.json({
+      latest: getLatestPipelineRun(),
+      history: getPipelineRunHistory(),
+      signal_approved: false,
+      execution_enabled: false,
+    });
+  });
+
+  router.post('/signals/pipeline/run', async (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    const validProfiles = new Set(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH']);
+    const profile =
+      body.profile !== undefined
+        ? typeof body.profile === 'string' && validProfiles.has(body.profile)
+          ? (body.profile as 'MAJOR_COINS' | 'SMALL_CAP_FUTURES' | 'BOTH')
+          : null
+        : undefined;
+
+    if (profile === null) {
+      res.status(400).json({ error: 'profile must be MAJOR_COINS, SMALL_CAP_FUTURES, or BOTH' });
+      return;
+    }
+
+    const timeframe =
+      body.timeframe !== undefined ? validatePrimaryTimeframe(body.timeframe) : undefined;
+    if (body.timeframe !== undefined && !timeframe) {
+      res.status(400).json({ error: 'timeframe must be one of 5m, 15m, 1h, 4h, or 1d' });
+      return;
+    }
+
+    const maxEvaluations =
+      body.maxEvaluations !== undefined
+        ? Math.round(parseBoundedNumber(body.maxEvaluations, 12, 1, 20))
+        : undefined;
+
+    try {
+      const result = await runAutomatedSignalPipeline({
+        profile,
+        timeframe: timeframe ?? undefined,
+        maxEvaluations,
+        forceRefresh: Boolean(body.forceRefresh),
+      });
+      res.json(result);
+    } catch {
+      res.status(502).json({ error: 'Automated signal pipeline execution failed' });
+    }
+  });
+
+  // 17. Phase F Deterministic Multi-Target Entry / SL / T1-T2-T3 Risk Plan Evaluation
+  router.post('/signals/risk-plan/evaluate', async (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    const stored = loadAutoSignalConfig();
+    const exchange = validateExchange(body.exchange);
+    const symbol = validateSymbol(body.exchangeSymbol ?? body.symbol);
+    const timeframe = validatePrimaryTimeframe(body.timeframe ?? stored.config.scanning.primaryTimeframe);
+
+    if (!exchange || !symbol || !timeframe) {
+      res.status(400).json({
+        error: 'Provide valid exchange (binance|bybit|bitget|okx), exchangeSymbol, and primary timeframe (5m|15m|1h|4h|1d).',
+      });
+      return;
+    }
+
+    const riskOverrides: Partial<typeof stored.config.risk> = { ...stored.config.risk };
+    if (body.minRiskReward !== undefined) {
+      const v = Number(body.minRiskReward);
+      if (!Number.isFinite(v) || v < 1 || v > 5) {
+        res.status(400).json({ error: 'minRiskReward must be between 1 and 5' });
+        return;
+      }
+      riskOverrides.minRiskReward = v;
+    }
+    if (body.maxEntryDeviationPct !== undefined) {
+      const v = Number(body.maxEntryDeviationPct);
+      if (!Number.isFinite(v) || v < 0.05 || v > 5) {
+        res.status(400).json({ error: 'maxEntryDeviationPct must be between 0.05 and 5' });
+        return;
+      }
+      riskOverrides.maxEntryDeviationPct = v;
+    }
+    if (body.maxStopDistancePct !== undefined) {
+      const v = Number(body.maxStopDistancePct);
+      if (!Number.isFinite(v) || v < 0.2 || v > 20) {
+        res.status(400).json({ error: 'maxStopDistancePct must be between 0.2 and 20' });
+        return;
+      }
+      riskOverrides.maxStopDistancePct = v;
+    }
+    if (body.signalExpiryMinutes !== undefined) {
+      const v = Number(body.signalExpiryMinutes);
+      if (!Number.isFinite(v) || !Number.isInteger(v) || v < 15 || v > 10080) {
+        res.status(400).json({ error: 'signalExpiryMinutes must be an integer between 15 and 10080' });
+        return;
+      }
+      riskOverrides.signalExpiryMinutes = v;
+    }
+
+    try {
+      const report = await runFullInstrumentAnalysis({
+        exchange,
+        exchangeSymbol: symbol,
+        timeframe,
+        riskRewardReference: riskOverrides.minRiskReward ?? stored.config.risk.minRiskReward,
+        liquidityConfig: {
+          testNotionalUsdt: stored.config.executionQuality.testNotionalUsdt,
+          maxSpreadBps: stored.config.executionQuality.maxSpreadBps,
+          maxSlippageBps: stored.config.executionQuality.maxSlippageBps,
+          minVisibleDepthUsdt: stored.config.executionQuality.minVisibleDepthUsdt,
+          maxOrderBookAgeSec: stored.config.executionQuality.maxOrderBookAgeSec,
+        },
+        fundingConfig: {
+          maxAdverseFundingBps: stored.config.executionQuality.maxAdverseFundingBps,
+        },
+      });
+
+      const closedCandles = report.marketData.candles.filter((c) => c.isClosed);
+      const direction =
+        report.setup.direction !== 'NONE'
+          ? report.setup.direction
+          : report.technical && report.structure
+            ? report.technical.trend.directionalBias === 'BULLISH' &&
+              report.structure.structureBias === 'BULLISH'
+              ? 'LONG'
+              : report.technical.trend.directionalBias === 'BEARISH' &&
+                  report.structure.structureBias === 'BEARISH'
+                ? 'SHORT'
+                : 'NONE'
+            : 'NONE';
+
+      const riskPlan = buildMultiTargetRiskPlan({
+        direction,
+        technical: report.dataQuality.passed ? report.technical : null,
+        structure: report.dataQuality.passed ? report.structure : null,
+        closedCandles,
+        currentMarketPrice: report.liquidity.midPrice,
+        riskConfig: riskOverrides,
+      });
+
+      res.json({
+        exchange,
+        exchangeSymbol: symbol,
+        canonicalAssetId: report.canonicalAssetId,
+        timeframe,
+        configVersion: stored.configVersion,
+        configHash: stored.configHash,
+        dataQualityPassed: report.dataQuality.passed,
+        riskPlan,
+        analyzedAt: report.analyzedAt,
+        signal_approved: false,
+        execution_enabled: false,
+      });
+    } catch {
+      res.status(502).json({ error: 'Multi-target risk plan evaluation failed' });
+    }
+  });
+
+  // 18. Phase G Signal Publication Store, Cooldowns, Expiry & Audit Trail
+  const VALID_SIGNAL_STATES = new Set([
+    'PUBLISHED',
+    'PENDING_ENTRY',
+    'ACTIVE_MONITORING',
+    'TARGET_1_OBSERVED',
+    'TARGET_2_OBSERVED',
+    'TARGET_3_OBSERVED',
+    'STOP_LOSS_OBSERVED',
+    'INVALIDATED',
+    'EXPIRED',
+    'AMBIGUOUS',
+    'CLOSED',
+  ]);
+  const VALID_AUDIT_OUTCOMES = new Set([
+    'PUBLISHED',
+    'SUPPRESSED_DUPLICATE_ACTIVE',
+    'SUPPRESSED_COOLDOWN',
+    'SUPPRESSED_OPPOSITE_CONFLICT',
+    'REJECTED_NOT_QUALIFIED',
+    'NO_VALID_SIGNAL',
+  ]);
+  const SIGNAL_ID_RE = /^SIG-[A-Z0-9-]{6,40}$/;
+
+  router.get('/signals/published', (req: Request, res: Response) => {
+    const activeOnly = req.query.activeOnly === 'true' || req.query.activeOnly === '1';
+    const rawDir = typeof req.query.direction === 'string' ? req.query.direction.toUpperCase() : undefined;
+    if (rawDir && rawDir !== 'LONG' && rawDir !== 'SHORT') {
+      res.status(400).json({ error: 'direction must be LONG or SHORT' });
+      return;
+    }
+
+    const rawState = typeof req.query.state === 'string' ? req.query.state.toUpperCase() : undefined;
+    if (rawState && !VALID_SIGNAL_STATES.has(rawState)) {
+      res.status(400).json({ error: 'Invalid signal lifecycle state filter' });
+      return;
+    }
+
+    const rawAsset = typeof req.query.asset === 'string' ? req.query.asset.toUpperCase().trim() : undefined;
+    if (rawAsset && !/^[A-Z0-9]{2,15}$/.test(rawAsset)) {
+      res.status(400).json({ error: 'Invalid asset symbol filter' });
+      return;
+    }
+
+    const limit = Math.round(parseBoundedNumber(req.query.limit, 50, 1, 200));
+
+    res.json(
+      listPublishedSignals({
+        activeOnly,
+        direction: rawDir as 'LONG' | 'SHORT' | undefined,
+        asset: rawAsset,
+        state: rawState as
+          | 'PUBLISHED'
+          | 'PENDING_ENTRY'
+          | 'ACTIVE_MONITORING'
+          | 'TARGET_1_OBSERVED'
+          | 'TARGET_2_OBSERVED'
+          | 'TARGET_3_OBSERVED'
+          | 'STOP_LOSS_OBSERVED'
+          | 'INVALIDATED'
+          | 'EXPIRED'
+          | 'AMBIGUOUS'
+          | 'CLOSED'
+          | undefined,
+        limit,
+      })
+    );
+  });
+
+  router.get('/signals/published/:signalId', (req: Request, res: Response) => {
+    const signalId = String(req.params.signalId || '').trim().toUpperCase();
+    if (!SIGNAL_ID_RE.test(signalId)) {
+      res.status(400).json({ error: 'Invalid signalId format' });
+      return;
+    }
+    const signal = getPublishedSignalById(signalId);
+    if (!signal) {
+      res.status(404).json({ error: `Published signal ${signalId} not found` });
+      return;
+    }
+    res.json({
+      signal,
+      signal_approved: false,
+      execution_enabled: false,
+    });
+  });
+
+  router.get('/signals/published/:signalId/chart.png', async (req: Request, res: Response) => {
+    const signalId = String(req.params.signalId || '').trim().toUpperCase();
+    if (!SIGNAL_ID_RE.test(signalId)) {
+      res.status(400).json({ error: 'Invalid signalId format' });
+      return;
+    }
+    const signal = getPublishedSignalById(signalId);
+    if (!signal) {
+      res.status(404).json({ error: `Published signal ${signalId} not found` });
+      return;
+    }
+    try {
+      const png = await generateSignalChartPhoto(signal);
+      if (!png) {
+        res.status(503).json({ error: 'Unable to fetch closed candles to render signal chart' });
+        return;
+      }
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(png);
+    } catch {
+      res.status(502).json({ error: 'Signal chart rendering failed' });
+    }
+  });
+
+  router.get('/signals/notifications/test-chart.png', async (req: Request, res: Response) => {
+    const rawDir = typeof req.query.direction === 'string' ? req.query.direction.toUpperCase() : 'LONG';
+    const direction: 'LONG' | 'SHORT' = rawDir === 'SHORT' ? 'SHORT' : 'LONG';
+    try {
+      const { photoPng } = await buildLiveTestSignalAndChart(direction);
+      if (!photoPng) {
+        res.status(503).json({ error: 'Unable to fetch live candles to render preview chart' });
+        return;
+      }
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(photoPng);
+    } catch {
+      res.status(502).json({ error: 'Preview chart rendering failed' });
+    }
+  });
+
+  router.get('/signals/audit', (req: Request, res: Response) => {
+    const rawOutcome = typeof req.query.outcome === 'string' ? req.query.outcome.toUpperCase() : undefined;
+    if (rawOutcome && !VALID_AUDIT_OUTCOMES.has(rawOutcome)) {
+      res.status(400).json({ error: 'Invalid publication audit outcome filter' });
+      return;
+    }
+    const limit = Math.round(parseBoundedNumber(req.query.limit, 60, 1, 200));
+
+    res.json(
+      getSignalPublicationAudit({
+        outcome: rawOutcome as
+          | 'PUBLISHED'
+          | 'SUPPRESSED_DUPLICATE_ACTIVE'
+          | 'SUPPRESSED_COOLDOWN'
+          | 'SUPPRESSED_OPPOSITE_CONFLICT'
+          | 'REJECTED_NOT_QUALIFIED'
+          | 'NO_VALID_SIGNAL'
+          | undefined,
+        limit,
+      })
+    );
+  });
+
+  router.post('/signals/expire-check', (_req: Request, res: Response) => {
+    const result = expireStaleSignals();
+    res.json({
+      ...result,
+      checkedAt: new Date().toISOString(),
+      signal_approved: false,
+      execution_enabled: false,
+    });
+  });
+
+  // 19. Phase H 11-State Signal Lifecycle Monitoring & Manual Archival Close
+  router.get('/signals/lifecycle/latest', (_req: Request, res: Response) => {
+    res.json({
+      latest: getLatestLifecycleMonitorRun(),
+      history: getLifecycleMonitorHistory(),
+      summary: getSignalStoreSummary(),
+      signal_approved: false,
+      execution_enabled: false,
+    });
+  });
+
+  router.post('/signals/lifecycle/run', async (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    let signalId: string | undefined;
+    if (body.signalId !== undefined && body.signalId !== null && body.signalId !== '') {
+      const candidate = String(body.signalId).trim().toUpperCase();
+      if (!SIGNAL_ID_RE.test(candidate)) {
+        res.status(400).json({ error: 'Invalid signalId format' });
+        return;
+      }
+      signalId = candidate;
+    }
+
+    try {
+      const run = await runSignalLifecycleMonitorCycle({ signalId });
+      res.json(run);
+    } catch {
+      res.status(502).json({ error: 'Signal lifecycle monitoring cycle failed' });
+    }
+  });
+
+  router.post('/signals/published/:signalId/close', (req: Request, res: Response) => {
+    const signalId = String(req.params.signalId || '').trim().toUpperCase();
+    if (!SIGNAL_ID_RE.test(signalId)) {
+      res.status(400).json({ error: 'Invalid signalId format' });
+      return;
+    }
+    const rawReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (rawReason.length < 3 || rawReason.length > 240) {
+      res.status(400).json({ error: 'reason must be between 3 and 240 characters' });
+      return;
+    }
+
+    const result = closePublishedSignalManually(signalId, rawReason);
+    if (!result.ok) {
+      const status = result.error?.includes('not found') ? 404 : 400;
+      res.status(status).json({ error: result.error });
+      return;
+    }
+
+    res.json({
+      signal: result.signal,
+      summary: getSignalStoreSummary(),
+      signal_approved: false,
+      execution_enabled: false,
+    });
+  });
+
+  // 20. Phase I 9-Event Automated Signal Telegram Notifications & Delivery Audit
+  const VALID_SIGNAL_ALERT_EVENTS = new Set<string>(ALL_SIGNAL_ALERT_EVENTS);
+  const VALID_NOTIFICATION_STATUSES = new Set<string>([
+    'DELIVERED',
+    'LOGGED_TELEGRAM_OFF',
+    'SUPPRESSED_DUPLICATE',
+    'SKIPPED_EVENT_DISABLED',
+    'DISABLED_NO_CREDENTIALS',
+    'FAILED',
+  ]);
+  const NOTIFICATION_ID_RE = /^NTF-[A-Z0-9-]{6,40}$/;
+
+  router.get('/signals/notifications', (req: Request, res: Response) => {
+    const rawEvent =
+      typeof req.query.eventType === 'string' && req.query.eventType.trim() !== ''
+        ? req.query.eventType.trim().toUpperCase()
+        : undefined;
+    if (rawEvent && !VALID_SIGNAL_ALERT_EVENTS.has(rawEvent)) {
+      res.status(400).json({ error: 'Invalid signal notification eventType filter' });
+      return;
+    }
+
+    const rawStatus =
+      typeof req.query.status === 'string' && req.query.status.trim() !== ''
+        ? req.query.status.trim().toUpperCase()
+        : undefined;
+    if (rawStatus && !VALID_NOTIFICATION_STATUSES.has(rawStatus)) {
+      res.status(400).json({ error: 'Invalid signal notification delivery status filter' });
+      return;
+    }
+
+    const rawSigId =
+      typeof req.query.signalId === 'string' && req.query.signalId.trim() !== ''
+        ? req.query.signalId.trim().toUpperCase()
+        : undefined;
+    if (rawSigId && !SIGNAL_ID_RE.test(rawSigId)) {
+      res.status(400).json({ error: 'Invalid signalId filter format' });
+      return;
+    }
+
+    const limit = Math.round(parseBoundedNumber(req.query.limit, 60, 1, 200));
+
+    res.json(
+      listSignalNotifications({
+        eventType: rawEvent as SignalAlertEventType | undefined,
+        status: rawStatus as SignalNotificationDeliveryStatus | undefined,
+        signalId: rawSigId,
+        limit,
+      })
+    );
+  });
+
+  router.post('/signals/notifications/test', async (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    const rawEvent = typeof body.eventType === 'string' ? body.eventType.trim().toUpperCase() : '';
+    if (!VALID_SIGNAL_ALERT_EVENTS.has(rawEvent)) {
+      res.status(400).json({
+        error: `eventType must be one of: ${ALL_SIGNAL_ALERT_EVENTS.join(', ')}`,
+      });
+      return;
+    }
+
+    const record = await sendTestSignalNotification({
+      eventType: rawEvent as SignalAlertEventType,
+      deliverTelegram: Boolean(body.deliverTelegram),
+    });
+
+    res.json({
+      record,
+      telegramConfigured: isTelegramConfigured(),
+      signal_approved: false,
+      execution_enabled: false,
+    });
+  });
+
+  router.post('/signals/notifications/:notificationId/retry', async (req: Request, res: Response) => {
+    const notificationId = String(req.params.notificationId || '').trim().toUpperCase();
+    if (!NOTIFICATION_ID_RE.test(notificationId)) {
+      res.status(400).json({ error: 'Invalid notificationId format' });
+      return;
+    }
+
+    try {
+      const updated = await retrySignalNotification(notificationId);
+      if (!updated) {
+        res.status(404).json({ error: `Signal notification ${notificationId} not found` });
+        return;
+      }
+      res.json({
+        record: updated,
+        telegramConfigured: isTelegramConfigured(),
+        signal_approved: false,
+        execution_enabled: false,
+      });
+    } catch (err: unknown) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to retry signal notification',
+      });
+    }
+  });
+
+  // 21. Phase J Segregated Automated Research Signal Performance Tracking
+  const VALID_PERFORMANCE_PROFILES = new Set<string>(['MAJOR_COINS', 'SMALL_CAP_FUTURES']);
+
+  router.get('/signals/performance', (req: Request, res: Response) => {
+    const rawProfile =
+      typeof req.query.profile === 'string' && req.query.profile.trim() !== ''
+        ? req.query.profile.trim().toUpperCase()
+        : undefined;
+    if (rawProfile && !VALID_PERFORMANCE_PROFILES.has(rawProfile)) {
+      res.status(400).json({ error: 'profile must be MAJOR_COINS or SMALL_CAP_FUTURES' });
+      return;
+    }
+
+    const rawDir =
+      typeof req.query.direction === 'string' && req.query.direction.trim() !== ''
+        ? req.query.direction.trim().toUpperCase()
+        : undefined;
+    if (rawDir && rawDir !== 'LONG' && rawDir !== 'SHORT') {
+      res.status(400).json({ error: 'direction must be LONG or SHORT' });
+      return;
+    }
+
+    const rawTf =
+      typeof req.query.timeframe === 'string' && req.query.timeframe.trim() !== ''
+        ? req.query.timeframe.trim()
+        : undefined;
+    const timeframe = rawTf ? validatePrimaryTimeframe(rawTf) : undefined;
+    if (rawTf && !timeframe) {
+      res.status(400).json({ error: 'timeframe must be 5m, 15m, 1h, 4h, or 1d' });
+      return;
+    }
+
+    const rawEx =
+      typeof req.query.exchange === 'string' && req.query.exchange.trim() !== ''
+        ? req.query.exchange.trim().toLowerCase()
+        : undefined;
+    const exchange = rawEx ? validateExchange(rawEx) : undefined;
+    if (rawEx && !exchange) {
+      res.status(400).json({ error: 'exchange must be binance, bybit, bitget, or okx' });
+      return;
+    }
+
+    res.json(
+      computeStoredSignalPerformance({
+        profile: rawProfile as CandidateProfileTag | undefined,
+        direction: rawDir as 'LONG' | 'SHORT' | undefined,
+        timeframe: timeframe ?? undefined,
+        exchange: exchange ?? undefined,
+      })
+    );
   });
 
   return router;
