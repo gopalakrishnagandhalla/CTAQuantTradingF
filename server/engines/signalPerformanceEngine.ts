@@ -6,13 +6,20 @@ import type {
   PrimaryTimeframe,
   PublishedResearchSignal,
   SignalLifecycleState,
+  SignalNotificationRecord,
   SignalPerformanceGroupRow,
+  TelegramScorecardClosedEntry,
+  TelegramScorecardEquityPoint,
+  TelegramScorecardScope,
+  TelegramSignalScorecardReport,
 } from '../../src/types/market.ts';
 import {
   isActiveSignalState,
   listPublishedSignals,
   PRE_ENTRY_SIGNAL_STATES,
 } from '../storage/signalPublicationStore.ts';
+import { isTelegramConfigured, resolveTelegramTarget } from './alerts.ts';
+import { listSignalNotifications } from './signalNotifier.ts';
 
 export interface SignalPerformanceFilters {
   profile?: CandidateProfileTag;
@@ -382,3 +389,289 @@ export function computeStoredSignalPerformance(
   const listed = listPublishedSignals({ limit: 200, nowMs });
   return computeAutomatedSignalPerformance(listed.signals, filters, nowMs);
 }
+
+export interface TelegramScorecardOptions extends SignalPerformanceFilters {
+  scope?: TelegramScorecardScope;
+  riskPerSignalUsdt?: number;
+  nowMs?: number;
+}
+
+const SCORECARD_METHODOLOGY_NOTE =
+  'Tracks cleanly closed decisive automated research targets (T3 full target, T2/T1 partial-target stops, and Stop-Loss) strictly isolated from paper trading and backtests. Pre-entry EXPIRED/INVALIDATED, same-candle AMBIGUOUS, and MANUAL_CLOSED records are excluded from Hit Rate, Avg Achieved R:R, and Total PnL. Realized R uses conservative equal-thirds scaling (1/3 T1, 1/3 T2, 1/3 T3, -1R on stopped portions); 1x PnL % equals Realized R × Stop Distance %; Benchmark USDT reflects a simulated fixed 1R risk unit for research comparison only (no live execution).';
+
+/**
+ * Pure deterministic Telegram Signal Performance Scorecard calculator.
+ * Computes Hit Rate, Average Risk-to-Reward Achieved, Total PnL (R, 1x %, & simulated 1R benchmark USDT),
+ * cumulative equity curve, and recent closed automated target ledger.
+ */
+export function computeTelegramSignalScorecard(
+  allSignals: PublishedResearchSignal[],
+  notifications: SignalNotificationRecord[],
+  options?: TelegramScorecardOptions
+): TelegramSignalScorecardReport {
+  const nowMs = options?.nowMs ?? Date.now();
+  const scope: TelegramScorecardScope = options?.scope ?? 'ALL_AUTOMATED';
+  const rawRiskUnit = Number(options?.riskPerSignalUsdt ?? 100);
+  const riskPerSignalUsdt =
+    Number.isFinite(rawRiskUnit) && rawRiskUnit >= 10 && rawRiskUnit <= 100_000
+      ? round2(rawRiskUnit)
+      : 100;
+
+  // Build set of signalIds that received a confirmed Telegram broadcast delivery
+  const telegramDeliveredSignalIds = new Set<string>();
+  for (const n of notifications) {
+    if (
+      n.signalId &&
+      !n.isTest &&
+      n.deliveryChannel === 'TELEGRAM' &&
+      n.deliveryStatus === 'DELIVERED' &&
+      (n.eventType === 'NEW_LONG_SIGNAL' || n.eventType === 'NEW_SHORT_SIGNAL')
+    ) {
+      telegramDeliveredSignalIds.add(n.signalId);
+    }
+  }
+
+  const baseFiltered = allSignals.filter((sig) => {
+    if (options?.profile && !sig.profiles.includes(options.profile)) return false;
+    if (options?.direction && sig.direction !== options.direction) return false;
+    if (options?.timeframe && sig.timeframe !== options.timeframe) return false;
+    if (options?.exchange && sig.preferredExchange !== options.exchange) return false;
+    return true;
+  });
+
+  const scopedSignals =
+    scope === 'TELEGRAM_DELIVERED'
+      ? baseFiltered.filter((sig) => telegramDeliveredSignalIds.has(sig.signalId))
+      : baseFiltered;
+
+  let activeSignals = 0;
+  let target3Hits = 0;
+  let target2PartialHits = 0;
+  let target1PartialHits = 0;
+  let pureStopLosses = 0;
+  let ambiguous = 0;
+  let expired = 0;
+  let invalidated = 0;
+  let manualClosed = 0;
+  let telegramDeliveredSignalsCount = 0;
+  let telegramDeliveredClosedCount = 0;
+
+  const closedEntries: TelegramScorecardClosedEntry[] = [];
+
+  for (const sig of scopedSignals) {
+    const isTgDelivered = telegramDeliveredSignalIds.has(sig.signalId);
+    if (isTgDelivered) telegramDeliveredSignalsCount += 1;
+    if (isActiveSignalState(sig.state)) activeSignals += 1;
+
+    const outcome = resolveEffectiveOutcome(sig);
+    if (outcome === 'AMBIGUOUS') {
+      ambiguous += 1;
+      continue;
+    }
+    if (outcome === 'EXPIRED') {
+      expired += 1;
+      continue;
+    }
+    if (outcome === 'INVALIDATED') {
+      invalidated += 1;
+      continue;
+    }
+    if (outcome === 'MANUAL_CLOSED') {
+      manualClosed += 1;
+      continue;
+    }
+    if (
+      outcome !== 'TARGET_3' &&
+      outcome !== 'TARGET_2_PARTIAL_STOP' &&
+      outcome !== 'TARGET_1_PARTIAL_STOP' &&
+      outcome !== 'STOP_LOSS'
+    ) {
+      continue;
+    }
+
+    const realizedR = computeConservativeOutcomeR(sig);
+    if (realizedR === null) continue;
+
+    if (isTgDelivered) telegramDeliveredClosedCount += 1;
+
+    const r1 = sig.targets.find((t) => t.level === 'T1')?.rrMultiple ?? 1.0;
+    const r2 = sig.targets.find((t) => t.level === 'T2')?.rrMultiple ?? 2.0;
+    const r3 = sig.targets.find((t) => t.level === 'T3')?.rrMultiple ?? Math.max(sig.riskRewardRatio, 2.0);
+
+    let highestTargetHit: 'T3' | 'T2' | 'T1' | 'NONE' = 'NONE';
+    let achievedTargetRR = 0;
+    if (outcome === 'TARGET_3') {
+      target3Hits += 1;
+      highestTargetHit = 'T3';
+      achievedTargetRR = round2(r3);
+    } else if (outcome === 'TARGET_2_PARTIAL_STOP') {
+      target2PartialHits += 1;
+      highestTargetHit = 'T2';
+      achievedTargetRR = round2(r2);
+    } else if (outcome === 'TARGET_1_PARTIAL_STOP') {
+      target1PartialHits += 1;
+      highestTargetHit = 'T1';
+      achievedTargetRR = round2(r1);
+    } else {
+      pureStopLosses += 1;
+      highestTargetHit = 'NONE';
+      achievedTargetRR = 0;
+    }
+
+    const stopPct = Number.isFinite(sig.stopDistancePct) && sig.stopDistancePct > 0 ? sig.stopDistancePct : 0;
+    const realizedPnlPct = round2(realizedR * stopPct);
+    const benchmarkPnlUsdt = round2(realizedR * riskPerSignalUsdt);
+    const closedAt = sig.updatedAt ?? sig.lastMonitoredAt ?? sig.publishedAt;
+
+    closedEntries.push({
+      signalId: sig.signalId,
+      canonicalAssetId: sig.canonicalAssetId,
+      direction: sig.direction,
+      timeframe: sig.timeframe,
+      preferredExchange: sig.preferredExchange,
+      preferredSymbol: sig.preferredSymbol,
+      outcome,
+      highestTargetHit,
+      plannedRR: round2(sig.riskRewardRatio),
+      achievedTargetRR,
+      realizedR,
+      realizedPnlPct,
+      benchmarkPnlUsdt,
+      stopDistancePct: round2(stopPct),
+      telegramDelivered: isTgDelivered,
+      publishedAt: sig.publishedAt,
+      closedAt,
+    });
+  }
+
+  // Chronological order (oldest -> newest) for cumulative equity curve
+  const chronologicalClosed = [...closedEntries].sort(
+    (a, b) => Date.parse(a.closedAt) - Date.parse(b.closedAt) || a.signalId.localeCompare(b.signalId)
+  );
+
+  let cumR = 0;
+  let cumPct = 0;
+  const equityCurve: TelegramScorecardEquityPoint[] = chronologicalClosed.map((entry, idx) => {
+    cumR = round2(cumR + entry.realizedR);
+    cumPct = round2(cumPct + entry.realizedPnlPct);
+    return {
+      index: idx + 1,
+      signalId: entry.signalId,
+      asset: entry.canonicalAssetId,
+      closedAt: entry.closedAt,
+      signalR: entry.realizedR,
+      cumulativeR: cumR,
+      cumulativePnlPct: cumPct,
+      cumulativeBenchmarkUsdt: round2(cumR * riskPerSignalUsdt),
+    };
+  });
+
+  const closedDecisiveTotal = closedEntries.length;
+  const targetHitTotal = target3Hits + target2PartialHits + target1PartialHits;
+  const netPositiveTotal = closedEntries.filter((e) => e.realizedR > 0).length;
+
+  const realizedRValues = closedEntries.map((e) => e.realizedR);
+  const targetHitAchievedRRValues = closedEntries
+    .filter((e) => e.highestTargetHit !== 'NONE')
+    .map((e) => e.achievedTargetRR);
+  const plannedRRValues = closedEntries.map((e) => e.plannedRR);
+
+  const grossProfitR =
+    closedDecisiveTotal > 0
+      ? round2(realizedRValues.filter((v) => v > 0).reduce((s, v) => s + v, 0))
+      : null;
+  const grossLossR =
+    closedDecisiveTotal > 0
+      ? round2(Math.abs(realizedRValues.filter((v) => v < 0).reduce((s, v) => s + v, 0)))
+      : null;
+  const totalPnlR =
+    closedDecisiveTotal > 0
+      ? round2(realizedRValues.reduce((s, v) => s + v, 0))
+      : null;
+  const totalPnlPct =
+    closedDecisiveTotal > 0
+      ? round2(closedEntries.reduce((s, e) => s + e.realizedPnlPct, 0))
+      : null;
+  const totalBenchmarkPnlUsdt =
+    totalPnlR !== null ? round2(totalPnlR * riskPerSignalUsdt) : null;
+
+  const tgTarget = resolveTelegramTarget();
+
+  return {
+    datasetType: 'TELEGRAM_AUTOMATED_SIGNAL_SCORECARD',
+    segregatedFromPaperAndBacktest: true,
+    scope,
+    riskPerSignalUsdt,
+    computedAt: new Date(nowMs).toISOString(),
+    filtersApplied: {
+      profile: options?.profile ?? null,
+      direction: options?.direction ?? null,
+      timeframe: options?.timeframe ?? null,
+      exchange: options?.exchange ?? null,
+    },
+    telegramCoverage: {
+      totalPublishedInScope: scopedSignals.length,
+      telegramDeliveredSignalsCount,
+      telegramDeliveredClosedCount,
+      channelConfigured: isTelegramConfigured(),
+      targetKind: tgTarget.kind,
+    },
+    headline: {
+      hitRatePct:
+        closedDecisiveTotal > 0 ? round2((targetHitTotal / closedDecisiveTotal) * 100) : null,
+      netPositiveRatePct:
+        closedDecisiveTotal > 0 ? round2((netPositiveTotal / closedDecisiveTotal) * 100) : null,
+      fullT3RatePct:
+        closedDecisiveTotal > 0 ? round2((target3Hits / closedDecisiveTotal) * 100) : null,
+      stopLossRatePct:
+        closedDecisiveTotal > 0 ? round2((pureStopLosses / closedDecisiveTotal) * 100) : null,
+      avgAchievedTargetRR: meanOrNull(targetHitAchievedRRValues),
+      avgRealizedR: meanOrNull(realizedRValues),
+      avgPlannedRR: meanOrNull(plannedRRValues),
+      totalPnlR,
+      totalPnlPct,
+      totalBenchmarkPnlUsdt,
+      grossProfitR,
+      grossLossR,
+      profitFactorR:
+        grossProfitR !== null && grossLossR !== null && grossLossR > 0
+          ? round2(grossProfitR / grossLossR)
+          : null,
+      bestSignalR: realizedRValues.length > 0 ? round2(Math.max(...realizedRValues)) : null,
+      worstSignalR: realizedRValues.length > 0 ? round2(Math.min(...realizedRValues)) : null,
+    },
+    counts: {
+      totalSignals: scopedSignals.length,
+      activeSignals,
+      closedDecisiveTotal,
+      targetHitTotal,
+      target3Hits,
+      target2PartialHits,
+      target1PartialHits,
+      pureStopLosses,
+      excludedNonDecisive: ambiguous + expired + invalidated + manualClosed,
+      ambiguous,
+      expired,
+      invalidated,
+      manualClosed,
+    },
+    equityCurve,
+    recentClosedSignals: [...chronologicalClosed].reverse().slice(0, 10),
+    methodologyNote: SCORECARD_METHODOLOGY_NOTE,
+    signal_approved: false,
+    execution_enabled: false,
+  };
+}
+
+/**
+ * Loads persisted published signals + Telegram notification history and computes the live Scorecard.
+ */
+export function computeStoredTelegramSignalScorecard(
+  options?: TelegramScorecardOptions
+): TelegramSignalScorecardReport {
+  const nowMs = options?.nowMs ?? Date.now();
+  const listed = listPublishedSignals({ limit: 200, nowMs });
+  const notifRes = listSignalNotifications({ limit: 250 });
+  return computeTelegramSignalScorecard(listed.signals, notifRes.notifications, options);
+}
+

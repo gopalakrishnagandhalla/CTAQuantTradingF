@@ -8,6 +8,7 @@ import {
   computeConservativeOutcomeR,
   computeSignalExcursionR,
   computeStoredSignalPerformance,
+  computeTelegramSignalScorecard,
 } from '../server/engines/signalPerformanceEngine.ts';
 import { evaluateCandidatePipelineFromSnapshot } from '../server/engines/signalPipeline.ts';
 import { analyzeMarketStructure } from '../server/engines/structure.ts';
@@ -35,6 +36,7 @@ import {
   type PrimaryTimeframe,
   type PublishedResearchSignal,
   type SignalLifecycleState,
+  type SignalNotificationRecord,
   type SignalResolvedOutcome,
   type Timeframe,
 } from '../src/types/market.ts';
@@ -660,3 +662,296 @@ test('Phase J Persistent Store Integration: computeStoredSignalPerformance refle
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function makeSyntheticTelegramNotif(params: {
+  id: string;
+  signalId: string;
+  eventType?: 'NEW_LONG_SIGNAL' | 'NEW_SHORT_SIGNAL' | 'TARGET_OBSERVED';
+  deliveryStatus?: SignalNotificationRecord['deliveryStatus'];
+  deliveryChannel?: SignalNotificationRecord['deliveryChannel'];
+  isTest?: boolean;
+}): SignalNotificationRecord {
+  const nowIso = '2026-06-20T12:00:05.000Z';
+  return {
+    notificationId: params.id,
+    dedupeKey: `DEDUPE-${params.id}`,
+    eventType: params.eventType ?? 'NEW_LONG_SIGNAL',
+    signalId: params.signalId,
+    canonicalAssetId: 'SOL',
+    exchange: 'okx',
+    exchangeSymbol: 'SOL-USDT-SWAP',
+    timeframe: '15m',
+    direction: 'LONG',
+    fromState: null,
+    toState: 'PUBLISHED',
+    message: 'Synthetic message',
+    deliveryChannel: params.deliveryChannel ?? 'TELEGRAM',
+    deliveryStatus: params.deliveryStatus ?? 'DELIVERED',
+    attempts: 1,
+    createdAt: nowIso,
+    lastAttemptAt: nowIso,
+    lastError: params.deliveryStatus === 'FAILED' ? 'Simulated failure' : null,
+    isTest: params.isTest ?? false,
+    researchOnly: true,
+    signal_approved: false,
+    execution_enabled: false,
+  };
+}
+
+test('Telegram Scorecard: empty or non-decisive-only signals return null headline metrics without fake PnL', () => {
+  const activeAndExcluded: PublishedResearchSignal[] = [
+    makeSyntheticSignal({ signalId: 'SC-ACT-1', direction: 'LONG', state: 'PUBLISHED' }),
+    makeSyntheticSignal({
+      signalId: 'SC-ACT-2',
+      direction: 'SHORT',
+      state: 'ACTIVE_MONITORING',
+      entryObservedAt: '2026-06-20T12:15:00.000Z',
+      entryObservedPrice: 100,
+    }),
+    makeSyntheticSignal({
+      signalId: 'SC-EXP-1',
+      direction: 'LONG',
+      state: 'EXPIRED',
+      resolvedOutcome: 'EXPIRED',
+    }),
+    makeSyntheticSignal({
+      signalId: 'SC-INV-1',
+      direction: 'SHORT',
+      state: 'INVALIDATED',
+      resolvedOutcome: 'INVALIDATED',
+    }),
+    makeSyntheticSignal({
+      signalId: 'SC-AMB-1',
+      direction: 'LONG',
+      state: 'AMBIGUOUS',
+      resolvedOutcome: 'AMBIGUOUS',
+      entryObservedAt: '2026-06-20T12:15:00.000Z',
+      entryObservedPrice: 100,
+    }),
+    makeSyntheticSignal({
+      signalId: 'SC-MAN-1',
+      direction: 'LONG',
+      state: 'CLOSED',
+      resolvedOutcome: 'MANUAL_CLOSED',
+    }),
+  ];
+
+  const report = computeTelegramSignalScorecard(activeAndExcluded, [], { riskPerSignalUsdt: 100 });
+  assert.equal(report.datasetType, 'TELEGRAM_AUTOMATED_SIGNAL_SCORECARD');
+  assert.equal(report.segregatedFromPaperAndBacktest, true);
+  assert.equal(report.signal_approved, false);
+  assert.equal(report.execution_enabled, false);
+
+  assert.equal(report.counts.totalSignals, 6);
+  assert.equal(report.counts.activeSignals, 2);
+  assert.equal(report.counts.closedDecisiveTotal, 0);
+  assert.equal(report.counts.excludedNonDecisive, 4);
+  assert.equal(report.counts.expired, 1);
+  assert.equal(report.counts.invalidated, 1);
+  assert.equal(report.counts.ambiguous, 1);
+  assert.equal(report.counts.manualClosed, 1);
+
+  assert.equal(report.headline.hitRatePct, null);
+  assert.equal(report.headline.avgAchievedTargetRR, null);
+  assert.equal(report.headline.avgRealizedR, null);
+  assert.equal(report.headline.totalPnlR, null);
+  assert.equal(report.headline.totalPnlPct, null);
+  assert.equal(report.headline.totalBenchmarkPnlUsdt, null);
+  assert.equal(report.equityCurve.length, 0);
+  assert.equal(report.recentClosedSignals.length, 0);
+});
+
+test('Telegram Scorecard: exact Hit Rate, Avg Achieved R:R, Total PnL (R, 1x %, Benchmark USDT) & equity curve', () => {
+  // Synthetic fixture defaults: stopDistancePct = 2.0, T1 = 1.0R, T2 = 2.0R, T3 = 3.0R
+  // Expected conservative realized R:
+  //   SIG-T3:  (1 + 2 + 3)/3 = +2.00R  | achievedTargetRR = 3.0 | 1x PnL% = +4.00% | $250*2.00 = +$500.00
+  //   SIG-T2:  (1 + 2 - 1)/3 = +0.67R  | achievedTargetRR = 2.0 | 1x PnL% = +1.34% | $250*0.67 = +$167.50
+  //   SIG-T1:  (1 - 2)/3     = -0.33R  | achievedTargetRR = 1.0 | 1x PnL% = -0.66% | $250*-0.33 = -$82.50
+  //   SIG-SL:  -1.00R                  | achievedTargetRR = 0.0 | 1x PnL% = -2.00% | $250*-1.00 = -$250.00
+  // Totals across 4 closed decisive:
+  //   hitRatePct = 3/4 = 75.0%
+  //   fullT3RatePct = 1/4 = 25.0%
+  //   netPositiveRatePct = 2/4 = 50.0%
+  //   stopLossRatePct = 1/4 = 25.0%
+  //   avgAchievedTargetRR (across 3 target-hitting signals) = (3 + 2 + 1) / 3 = 2.00
+  //   totalPnlR = 2.00 + 0.67 - 0.33 - 1.00 = +1.34R
+  //   avgRealizedR = 1.34 / 4 = +0.34R (0.335 -> 0.34)
+  //   totalPnlPct = 4.00 + 1.34 - 0.66 - 2.00 = +2.68%
+  //   totalBenchmarkPnlUsdt = 500 + 167.5 - 82.5 - 250 = +$335.00
+  const s1: PublishedResearchSignal = {
+    ...makeSyntheticSignal({
+      signalId: 'SC-MIX-1',
+      asset: 'BTC',
+      direction: 'LONG',
+      state: 'TARGET_3_OBSERVED',
+      resolvedOutcome: 'TARGET_3',
+      entryObservedAt: '2026-06-20T12:15:00.000Z',
+      entryObservedPrice: 100,
+      targetsObserved: ['T1', 'T2', 'T3'],
+    }),
+    updatedAt: '2026-06-20T13:00:00.000Z',
+  };
+  const s2: PublishedResearchSignal = {
+    ...makeSyntheticSignal({
+      signalId: 'SC-MIX-2',
+      asset: 'ETH',
+      direction: 'SHORT',
+      state: 'STOP_LOSS_OBSERVED',
+      resolvedOutcome: 'TARGET_2_PARTIAL_STOP',
+      entryObservedAt: '2026-06-20T12:15:00.000Z',
+      entryObservedPrice: 100,
+      targetsObserved: ['T1', 'T2'],
+    }),
+    updatedAt: '2026-06-20T14:00:00.000Z',
+  };
+  const s3: PublishedResearchSignal = {
+    ...makeSyntheticSignal({
+      signalId: 'SC-MIX-3',
+      asset: 'SOL',
+      direction: 'LONG',
+      state: 'STOP_LOSS_OBSERVED',
+      resolvedOutcome: 'TARGET_1_PARTIAL_STOP',
+      entryObservedAt: '2026-06-20T12:15:00.000Z',
+      entryObservedPrice: 100,
+      targetsObserved: ['T1'],
+    }),
+    updatedAt: '2026-06-20T15:00:00.000Z',
+  };
+  const s4: PublishedResearchSignal = {
+    ...makeSyntheticSignal({
+      signalId: 'SC-MIX-4',
+      asset: 'AVAX',
+      direction: 'SHORT',
+      state: 'STOP_LOSS_OBSERVED',
+      resolvedOutcome: 'STOP_LOSS',
+      entryObservedAt: '2026-06-20T12:15:00.000Z',
+      entryObservedPrice: 100,
+      targetsObserved: [],
+    }),
+    updatedAt: '2026-06-20T16:00:00.000Z',
+  };
+
+  const report = computeTelegramSignalScorecard([s4, s2, s1, s3], [], {
+    riskPerSignalUsdt: 250,
+  });
+
+  assert.equal(report.riskPerSignalUsdt, 250);
+  assert.equal(report.counts.closedDecisiveTotal, 4);
+  assert.equal(report.counts.targetHitTotal, 3);
+  assert.equal(report.counts.target3Hits, 1);
+  assert.equal(report.counts.target2PartialHits, 1);
+  assert.equal(report.counts.target1PartialHits, 1);
+  assert.equal(report.counts.pureStopLosses, 1);
+
+  assert.equal(report.headline.hitRatePct, 75);
+  assert.equal(report.headline.fullT3RatePct, 25);
+  assert.equal(report.headline.netPositiveRatePct, 50);
+  assert.equal(report.headline.stopLossRatePct, 25);
+  assert.equal(report.headline.avgAchievedTargetRR, 2);
+  assert.equal(report.headline.avgPlannedRR, 3);
+  assert.equal(report.headline.totalPnlR, 1.34);
+  assert.equal(report.headline.avgRealizedR, 0.33);
+  assert.equal(report.headline.totalPnlPct, 2.68);
+  assert.equal(report.headline.totalBenchmarkPnlUsdt, 335);
+  assert.equal(report.headline.bestSignalR, 2);
+  assert.equal(report.headline.worstSignalR, -1);
+  assert.equal(report.headline.grossProfitR, 2.67);
+  assert.equal(report.headline.grossLossR, 1.33);
+  assert.equal(report.headline.profitFactorR, 2.01);
+
+  // Equity curve must be sorted chronologically (oldest -> newest)
+  assert.equal(report.equityCurve.length, 4);
+  assert.deepEqual(
+    report.equityCurve.map((p) => p.signalId),
+    ['SC-MIX-1', 'SC-MIX-2', 'SC-MIX-3', 'SC-MIX-4']
+  );
+  assert.deepEqual(
+    report.equityCurve.map((p) => p.cumulativeR),
+    [2, 2.67, 2.34, 1.34]
+  );
+
+  // Recent closed ledger must be newest -> oldest
+  assert.deepEqual(
+    report.recentClosedSignals.map((r) => r.signalId),
+    ['SC-MIX-4', 'SC-MIX-3', 'SC-MIX-2', 'SC-MIX-1']
+  );
+});
+
+test('Telegram Scorecard: TELEGRAM_DELIVERED scope isolates confirmed non-test Telegram signal broadcasts', () => {
+  const sigDeliveredWin = makeSyntheticSignal({
+    signalId: 'SC-TG-WIN',
+    asset: 'BTC',
+    direction: 'LONG',
+    state: 'TARGET_3_OBSERVED',
+    resolvedOutcome: 'TARGET_3',
+    entryObservedAt: '2026-06-20T12:15:00.000Z',
+    entryObservedPrice: 100,
+    targetsObserved: ['T1', 'T2', 'T3'],
+  });
+  const sigFailedNotifLoss = makeSyntheticSignal({
+    signalId: 'SC-TG-FAIL',
+    asset: 'ETH',
+    direction: 'SHORT',
+    state: 'STOP_LOSS_OBSERVED',
+    resolvedOutcome: 'STOP_LOSS',
+    entryObservedAt: '2026-06-20T12:15:00.000Z',
+    entryObservedPrice: 100,
+    targetsObserved: [],
+  });
+  const sigTestOnlyLoss = makeSyntheticSignal({
+    signalId: 'SC-TG-TEST',
+    asset: 'SOL',
+    direction: 'LONG',
+    state: 'STOP_LOSS_OBSERVED',
+    resolvedOutcome: 'STOP_LOSS',
+    entryObservedAt: '2026-06-20T12:15:00.000Z',
+    entryObservedPrice: 100,
+    targetsObserved: [],
+  });
+
+  const notifications: SignalNotificationRecord[] = [
+    makeSyntheticTelegramNotif({
+      id: 'N-1',
+      signalId: 'SC-TG-WIN',
+      eventType: 'NEW_LONG_SIGNAL',
+      deliveryStatus: 'DELIVERED',
+    }),
+    makeSyntheticTelegramNotif({
+      id: 'N-2',
+      signalId: 'SC-TG-FAIL',
+      eventType: 'NEW_SHORT_SIGNAL',
+      deliveryStatus: 'FAILED',
+    }),
+    makeSyntheticTelegramNotif({
+      id: 'N-3',
+      signalId: 'SC-TG-TEST',
+      eventType: 'NEW_LONG_SIGNAL',
+      deliveryStatus: 'DELIVERED',
+      isTest: true,
+    }),
+  ];
+
+  const allScope = computeTelegramSignalScorecard(
+    [sigDeliveredWin, sigFailedNotifLoss, sigTestOnlyLoss],
+    notifications,
+    { scope: 'ALL_AUTOMATED', riskPerSignalUsdt: 100 }
+  );
+  assert.equal(allScope.counts.closedDecisiveTotal, 3);
+  assert.equal(allScope.telegramCoverage.telegramDeliveredSignalsCount, 1);
+  assert.equal(allScope.telegramCoverage.telegramDeliveredClosedCount, 1);
+
+  const tgOnlyScope = computeTelegramSignalScorecard(
+    [sigDeliveredWin, sigFailedNotifLoss, sigTestOnlyLoss],
+    notifications,
+    { scope: 'TELEGRAM_DELIVERED', riskPerSignalUsdt: 100 }
+  );
+  assert.equal(tgOnlyScope.scope, 'TELEGRAM_DELIVERED');
+  assert.equal(tgOnlyScope.counts.totalSignals, 1);
+  assert.equal(tgOnlyScope.counts.closedDecisiveTotal, 1);
+  assert.equal(tgOnlyScope.headline.hitRatePct, 100);
+  assert.equal(tgOnlyScope.headline.avgAchievedTargetRR, 3);
+  assert.equal(tgOnlyScope.headline.totalPnlR, 2);
+  assert.equal(tgOnlyScope.headline.totalBenchmarkPnlUsdt, 200);
+  assert.equal(tgOnlyScope.recentClosedSignals[0].telegramDelivered, true);
+});
+

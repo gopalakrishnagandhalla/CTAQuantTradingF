@@ -18,6 +18,7 @@ import { PerformancePage } from './pages/PerformancePage.tsx';
 import { ScannerPage } from './pages/ScannerPage.tsx';
 import { SettingsPage } from './pages/SettingsPage.tsx';
 import { SystemStatusPage } from './pages/SystemStatusPage.tsx';
+import { TelegramScorecardPage } from './pages/TelegramScorecardPage.tsx';
 import { WatchlistPage } from './pages/WatchlistPage.tsx';
 
 class AppErrorBoundary extends React.Component<
@@ -328,6 +329,10 @@ function TerminalShell() {
             />
           )}
 
+          {activeSection === 'telegram-scorecard' && (
+            <TelegramScorecardPage settings={settings} onNavigate={navigate} />
+          )}
+
           {activeSection === 'performance' && (
             <PerformancePage
               apiBaseUrl={settings.apiBaseUrl}
@@ -342,7 +347,7 @@ function TerminalShell() {
             />
           )}
 
-          {activeSection === 'alerts' && <AlertsPage settings={settings} />}
+          {activeSection === 'alerts' && <AlertsPage settings={settings} onNavigate={navigate} />}
 
           {activeSection === 'system-status' && (
             <SystemStatusPage

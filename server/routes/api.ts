@@ -10,6 +10,7 @@ import {
   type PrimaryTimeframe,
   type SignalAlertEventType,
   type SignalNotificationDeliveryStatus,
+  type TelegramScorecardScope,
   type Timeframe,
 } from '../../src/types/market.ts';
 import {
@@ -58,7 +59,10 @@ import {
   retrySignalNotification,
   sendTestSignalNotification,
 } from '../engines/signalNotifier.ts';
-import { computeStoredSignalPerformance } from '../engines/signalPerformanceEngine.ts';
+import {
+  computeStoredSignalPerformance,
+  computeStoredTelegramSignalScorecard,
+} from '../engines/signalPerformanceEngine.ts';
 import { evaluateSignalStrategy } from '../engines/signalStrategy.ts';
 import { selectBestVenueLive } from '../engines/venueSelector.ts';
 import { getApiHealthMetrics } from '../monitoring/apiMetrics.ts';
@@ -1638,6 +1642,79 @@ export function createApiRouter(): Router {
 
     res.json(
       computeStoredSignalPerformance({
+        profile: rawProfile as CandidateProfileTag | undefined,
+        direction: rawDir as 'LONG' | 'SHORT' | undefined,
+        timeframe: timeframe ?? undefined,
+        exchange: exchange ?? undefined,
+      })
+    );
+  });
+
+  // 22. Dedicated Telegram Signal Performance Scorecard (Hit Rate, Avg Achieved R:R, Total PnL across closed targets)
+  const VALID_SCORECARD_SCOPES = new Set<string>(['ALL_AUTOMATED', 'TELEGRAM_DELIVERED']);
+
+  router.get('/signals/scorecard', (req: Request, res: Response) => {
+    const rawScope =
+      typeof req.query.scope === 'string' && req.query.scope.trim() !== ''
+        ? req.query.scope.trim().toUpperCase()
+        : 'ALL_AUTOMATED';
+    if (!VALID_SCORECARD_SCOPES.has(rawScope)) {
+      res.status(400).json({ error: 'scope must be ALL_AUTOMATED or TELEGRAM_DELIVERED' });
+      return;
+    }
+
+    let riskPerSignalUsdt = 100;
+    if (req.query.riskPerSignalUsdt !== undefined && String(req.query.riskPerSignalUsdt).trim() !== '') {
+      const parsedRisk = Number(req.query.riskPerSignalUsdt);
+      if (!Number.isFinite(parsedRisk) || parsedRisk < 10 || parsedRisk > 100_000) {
+        res.status(400).json({ error: 'riskPerSignalUsdt must be a number between 10 and 100000' });
+        return;
+      }
+      riskPerSignalUsdt = parsedRisk;
+    }
+
+    const rawProfile =
+      typeof req.query.profile === 'string' && req.query.profile.trim() !== ''
+        ? req.query.profile.trim().toUpperCase()
+        : undefined;
+    if (rawProfile && !VALID_PERFORMANCE_PROFILES.has(rawProfile)) {
+      res.status(400).json({ error: 'profile must be MAJOR_COINS or SMALL_CAP_FUTURES' });
+      return;
+    }
+
+    const rawDir =
+      typeof req.query.direction === 'string' && req.query.direction.trim() !== ''
+        ? req.query.direction.trim().toUpperCase()
+        : undefined;
+    if (rawDir && rawDir !== 'LONG' && rawDir !== 'SHORT') {
+      res.status(400).json({ error: 'direction must be LONG or SHORT' });
+      return;
+    }
+
+    const rawTf =
+      typeof req.query.timeframe === 'string' && req.query.timeframe.trim() !== ''
+        ? req.query.timeframe.trim()
+        : undefined;
+    const timeframe = rawTf ? validatePrimaryTimeframe(rawTf) : undefined;
+    if (rawTf && !timeframe) {
+      res.status(400).json({ error: 'timeframe must be 5m, 15m, 1h, 4h, or 1d' });
+      return;
+    }
+
+    const rawEx =
+      typeof req.query.exchange === 'string' && req.query.exchange.trim() !== ''
+        ? req.query.exchange.trim().toLowerCase()
+        : undefined;
+    const exchange = rawEx ? validateExchange(rawEx) : undefined;
+    if (rawEx && !exchange) {
+      res.status(400).json({ error: 'exchange must be binance, bybit, bitget, or okx' });
+      return;
+    }
+
+    res.json(
+      computeStoredTelegramSignalScorecard({
+        scope: rawScope as TelegramScorecardScope,
+        riskPerSignalUsdt,
         profile: rawProfile as CandidateProfileTag | undefined,
         direction: rawDir as 'LONG' | 'SHORT' | undefined,
         timeframe: timeframe ?? undefined,

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
+import { TelegramSignalScorecardWidget } from './TelegramSignalScorecardWidget.tsx';
 import { ActionButton, ErrorBanner } from './ui.tsx';
 import {
   SUPPORTED_EXCHANGES,
@@ -16,6 +17,7 @@ import { formatBps, formatNumber } from '../utils/format.ts';
 interface AutomatedSignalPerformancePanelProps {
   apiBaseUrl: string;
   heading?: string;
+  onInspectSignal?: (signalId: string) => void;
 }
 
 const TIMEFRAMES: PrimaryTimeframe[] = ['5m', '15m', '1h', '4h', '1d'];
@@ -45,6 +47,7 @@ function fmtR(v: number | null): string {
 export const AutomatedSignalPerformancePanel: React.FC<AutomatedSignalPerformancePanelProps> = ({
   apiBaseUrl,
   heading = 'D. Automated Research Signal Lifecycle Performance (Strictly Segregated)',
+  onInspectSignal,
 }) => {
   const [report, setReport] = useState<AutomatedSignalPerformanceReport | null>(null);
   const [loading, setLoading] = useState(true);
@@ -135,7 +138,19 @@ export const AutomatedSignalPerformancePanel: React.FC<AutomatedSignalPerformanc
   );
 
   return (
-    <section className="bg-[#0C1425] border border-[#1E2E4A] rounded p-4 lg:p-5 space-y-5">
+    <div className="space-y-5">
+      <TelegramSignalScorecardWidget
+        apiBaseUrl={apiBaseUrl}
+        filters={{
+          profile: profile === 'ALL' ? undefined : profile,
+          direction: direction === 'ALL' ? undefined : direction,
+          timeframe: timeframe === 'ALL' ? undefined : timeframe,
+          exchange: exchange === 'ALL' ? undefined : exchange,
+        }}
+        onInspectSignal={onInspectSignal}
+      />
+
+      <section className="bg-[#0C1425] border border-[#1E2E4A] rounded p-4 lg:p-5 space-y-5">
       {/* Header + Filter Controls */}
       <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-[#1A2844]">
         <div className="space-y-1 max-w-3xl">
@@ -352,5 +367,6 @@ export const AutomatedSignalPerformancePanel: React.FC<AutomatedSignalPerformanc
         </div>
       )}
     </section>
+    </div>
   );
 };

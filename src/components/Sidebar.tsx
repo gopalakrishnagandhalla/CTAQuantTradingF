@@ -18,6 +18,7 @@ import {
   Server,
   Settings,
   Star,
+  Target,
   Wallet,
   X,
 } from 'lucide-react';
@@ -36,6 +37,7 @@ export type NavSectionId =
   | 'journal'
   | 'paper-trading'
   | 'backtesting'
+  | 'telegram-scorecard'
   | 'performance'
   | 'alerts'
   | 'system-status'
@@ -62,6 +64,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'journal', label: 'Research Journal', group: 'Research Workflow', icon: BookOpen },
   { id: 'paper-trading', label: 'Paper Trading', group: 'Evaluation', icon: Wallet },
   { id: 'backtesting', label: 'Backtesting', group: 'Evaluation', icon: LineChart },
+  { id: 'telegram-scorecard', label: 'Telegram Scorecard', group: 'Evaluation', icon: Target },
   { id: 'performance', label: 'Performance Analytics', group: 'Evaluation', icon: BarChart3 },
   { id: 'alerts', label: 'Alerts', group: 'Operations', icon: Bell },
   { id: 'system-status', label: 'System Status', group: 'Operations', icon: Server },

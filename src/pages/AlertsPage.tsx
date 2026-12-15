@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Bell, Clock, RefreshCw, RotateCcw, Send, ShieldCheck } from 'lucide-react';
+import type { NavSectionId } from '../components/Sidebar.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
+import { TelegramSignalScorecardWidget } from '../components/TelegramSignalScorecardWidget.tsx';
 import { ActionButton, ErrorBanner, TerminalCard } from '../components/ui.tsx';
 import {
   SUPPORTED_EXCHANGES,
@@ -15,6 +17,7 @@ import { formatTimestamp } from '../utils/format.ts';
 
 interface AlertsPageProps {
   settings: UserSettings;
+  onNavigate?: (section: NavSectionId) => void;
 }
 
 const ALERT_TYPES: Array<{ id: AlertType; label: string }> = [
@@ -27,7 +30,7 @@ const ALERT_TYPES: Array<{ id: AlertType; label: string }> = [
   { id: 'RESEARCH_SETUP_CHANGED', label: 'Research setup changed' },
 ];
 
-export const AlertsPage: React.FC<AlertsPageProps> = ({ settings }) => {
+export const AlertsPage: React.FC<AlertsPageProps> = ({ settings, onNavigate }) => {
   const [telegramConfigured, setTelegramConfigured] = useState(false);
   const [history, setHistory] = useState<AlertRecord[]>([]);
   const [activeCooldowns, setActiveCooldowns] = useState<ActiveCooldownInfo[]>([]);
@@ -176,6 +179,14 @@ export const AlertsPage: React.FC<AlertsPageProps> = ({ settings }) => {
           </ActionButton>
         </div>
       </div>
+
+      {/* Live Telegram Signal Performance Scorecard */}
+      <TelegramSignalScorecardWidget
+        apiBaseUrl={settings.apiBaseUrl}
+        compact
+        onOpenScorecardPage={onNavigate ? () => onNavigate('telegram-scorecard') : undefined}
+        onOpenSignalCenter={onNavigate ? () => onNavigate('signal-center') : undefined}
+      />
 
       {/* Research-only compliance & server-side credential status */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">

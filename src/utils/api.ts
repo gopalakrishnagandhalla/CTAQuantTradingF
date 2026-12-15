@@ -43,6 +43,8 @@ import type {
   SignalStoreSummary,
   StoredAutoSignalConfig,
   StrategyEvaluationResult,
+  TelegramScorecardScope,
+  TelegramSignalScorecardReport,
   Timeframe,
   UserSettings,
   WorkerCycleSummary,
@@ -716,5 +718,29 @@ export const api = {
     if (params?.exchange) q.set('exchange', params.exchange);
     const suffix = q.toString() ? `?${q.toString()}` : '';
     return apiRequest<AutomatedSignalPerformanceReport>(baseUrl, `/signals/performance${suffix}`);
+  },
+
+  getTelegramSignalScorecard: (
+    baseUrl: string,
+    params?: {
+      scope?: TelegramScorecardScope;
+      riskPerSignalUsdt?: number;
+      profile?: CandidateProfileTag;
+      direction?: 'LONG' | 'SHORT';
+      timeframe?: PrimaryTimeframe;
+      exchange?: ExchangeId;
+    }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.scope) q.set('scope', params.scope);
+    if (params?.riskPerSignalUsdt !== undefined) {
+      q.set('riskPerSignalUsdt', String(params.riskPerSignalUsdt));
+    }
+    if (params?.profile) q.set('profile', params.profile);
+    if (params?.direction) q.set('direction', params.direction);
+    if (params?.timeframe) q.set('timeframe', params.timeframe);
+    if (params?.exchange) q.set('exchange', params.exchange);
+    const suffix = q.toString() ? `?${q.toString()}` : '';
+    return apiRequest<TelegramSignalScorecardReport>(baseUrl, `/signals/scorecard${suffix}`);
   },
 };

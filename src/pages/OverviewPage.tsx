@@ -2,6 +2,7 @@ import React from 'react';
 import { ArrowRight } from 'lucide-react';
 import type { NavSectionId } from '../components/Sidebar.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
+import { TelegramSignalScorecardWidget } from '../components/TelegramSignalScorecardWidget.tsx';
 import { ActionButton, CapabilityMatrixTable, EmptyState, MetricTile, TerminalCard } from '../components/ui.tsx';
 import type {
   DiscoveredAsset,
@@ -176,6 +177,14 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           />
         ))}
       </div>
+
+      {/* Dedicated Telegram Signal Performance Scorecard */}
+      <TelegramSignalScorecardWidget
+        apiBaseUrl={settings.apiBaseUrl}
+        compact
+        onOpenScorecardPage={() => onNavigate('telegram-scorecard')}
+        onOpenSignalCenter={() => onNavigate('signal-center')}
+      />
 
       {/* Main 2-Column Analytical Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">

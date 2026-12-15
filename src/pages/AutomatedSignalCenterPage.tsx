@@ -16,6 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { AutomatedSignalPerformancePanel } from '../components/AutomatedSignalPerformancePanel.tsx';
+import { TelegramSignalScorecardWidget } from '../components/TelegramSignalScorecardWidget.tsx';
 import { ActionButton, ErrorBanner, TerminalCard } from '../components/ui.tsx';
 import type {
   ActiveSignalCooldown,
@@ -1194,6 +1195,14 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
       {/* TAB 2: 9-EVENT TELEGRAM ALERTS & PERSISTENT DELIVERY LOG */}
       {activeTab === 'notifications' && (
         <div className="space-y-5">
+          <TelegramSignalScorecardWidget
+            apiBaseUrl={settings.apiBaseUrl}
+            compact
+            onInspectSignal={(id) => {
+              setSelectedSignalId(id);
+              setActiveTab('signals');
+            }}
+          />
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             {/* Master Controls & 9 Event Toggles */}
             <div className="lg:col-span-2">
@@ -1577,6 +1586,10 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
         <AutomatedSignalPerformancePanel
           apiBaseUrl={settings.apiBaseUrl}
           heading="Automated Research Signal Performance (Strictly Segregated)"
+          onInspectSignal={(id) => {
+            setSelectedSignalId(id);
+            setActiveTab('signals');
+          }}
         />
       )}
 

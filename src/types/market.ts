@@ -1771,3 +1771,109 @@ export interface AutomatedSignalPerformanceReport {
   execution_enabled: false;
 }
 
+/* ============================================================
+ * TELEGRAM SIGNAL PERFORMANCE SCORECARD WIDGET
+ * ============================================================ */
+
+export type TelegramScorecardScope = 'ALL_AUTOMATED' | 'TELEGRAM_DELIVERED';
+
+export interface TelegramScorecardClosedEntry {
+  signalId: string;
+  canonicalAssetId: string;
+  direction: 'LONG' | 'SHORT';
+  timeframe: PrimaryTimeframe;
+  preferredExchange: ExchangeId;
+  preferredSymbol: string;
+  outcome: 'TARGET_3' | 'TARGET_2_PARTIAL_STOP' | 'TARGET_1_PARTIAL_STOP' | 'STOP_LOSS';
+  highestTargetHit: 'T3' | 'T2' | 'T1' | 'NONE';
+  plannedRR: number;
+  achievedTargetRR: number;
+  realizedR: number;
+  realizedPnlPct: number;
+  benchmarkPnlUsdt: number;
+  stopDistancePct: number;
+  telegramDelivered: boolean;
+  publishedAt: string;
+  closedAt: string;
+}
+
+export interface TelegramScorecardEquityPoint {
+  index: number;
+  signalId: string;
+  asset: string;
+  closedAt: string;
+  signalR: number;
+  cumulativeR: number;
+  cumulativePnlPct: number;
+  cumulativeBenchmarkUsdt: number;
+}
+
+export interface TelegramSignalScorecardReport {
+  datasetType: 'TELEGRAM_AUTOMATED_SIGNAL_SCORECARD';
+  segregatedFromPaperAndBacktest: true;
+  scope: TelegramScorecardScope;
+  riskPerSignalUsdt: number;
+  computedAt: string;
+  filtersApplied: {
+    profile: CandidateProfileTag | null;
+    direction: 'LONG' | 'SHORT' | null;
+    timeframe: PrimaryTimeframe | null;
+    exchange: ExchangeId | null;
+  };
+  telegramCoverage: {
+    totalPublishedInScope: number;
+    telegramDeliveredSignalsCount: number;
+    telegramDeliveredClosedCount: number;
+    channelConfigured: boolean;
+    targetKind: 'CHANNEL' | 'GROUP' | 'DIRECT_BOT_CHAT' | 'UNCONFIGURED';
+  };
+  headline: {
+    /** % of cleanly closed decisive signals hitting >= T1 before Stop-Loss */
+    hitRatePct: number | null;
+    /** % of cleanly closed decisive signals finishing with net positive R (> 0) */
+    netPositiveRatePct: number | null;
+    /** % of cleanly closed decisive signals reaching full T3 */
+    fullT3RatePct: number | null;
+    /** % of cleanly closed decisive signals hitting pure Stop-Loss */
+    stopLossRatePct: number | null;
+    /** Mean achieved peak target R:R on target-hitting closed signals (e.g. 2.15R achieved vs 3.00R planned) */
+    avgAchievedTargetRR: number | null;
+    /** Mean conservative realized R across all closed decisive signals (expectancy per signal) */
+    avgRealizedR: number | null;
+    /** Mean planned R:R across closed decisive signals */
+    avgPlannedRR: number | null;
+    /** Total net R-multiples across all closed decisive automated targets */
+    totalPnlR: number | null;
+    /** Total unleveraged (1x) price-return PnL % across all closed decisive automated targets */
+    totalPnlPct: number | null;
+    /** Total simulated benchmark PnL in USDT at configured riskPerSignalUsdt (research-only benchmark) */
+    totalBenchmarkPnlUsdt: number | null;
+    grossProfitR: number | null;
+    grossLossR: number | null;
+    profitFactorR: number | null;
+    bestSignalR: number | null;
+    worstSignalR: number | null;
+  };
+  counts: {
+    totalSignals: number;
+    activeSignals: number;
+    closedDecisiveTotal: number;
+    targetHitTotal: number;
+    target3Hits: number;
+    target2PartialHits: number;
+    target1PartialHits: number;
+    pureStopLosses: number;
+    excludedNonDecisive: number;
+    ambiguous: number;
+    expired: number;
+    invalidated: number;
+    manualClosed: number;
+  };
+  equityCurve: TelegramScorecardEquityPoint[];
+  recentClosedSignals: TelegramScorecardClosedEntry[];
+  methodologyNote: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+
