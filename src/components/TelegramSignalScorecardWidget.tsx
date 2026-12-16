@@ -1,16 +1,19 @@
-import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   ChevronDown,
   ChevronUp,
   Download,
+  Play,
   RefreshCw,
   Search,
 } from 'lucide-react';
+import { useAppState } from '../context/AppContext.tsx';
 import type {
   CandidateProfileTag,
   ExchangeId,
   PrimaryTimeframe,
+  SignalLifecycleState,
   TelegramScorecardClosedEntry,
   TelegramScorecardEquityPoint,
   TelegramScorecardScope,
@@ -18,6 +21,16 @@ import type {
 } from '../types/market.ts';
 import { api } from '../utils/api.ts';
 import { formatNumber, formatTimestamp } from '../utils/format.ts';
+import { LiveSignalProximityBar } from './LiveSignalProximityBar.tsx';
+import { SignalReplayDrawer } from './SignalReplayDrawer.tsx';
+
+const ACTIVE_SIGNAL_STATES = new Set<SignalLifecycleState>([
+  'PUBLISHED',
+  'PENDING_ENTRY',
+  'ACTIVE_MONITORING',
+  'TARGET_1_OBSERVED',
+  'TARGET_2_OBSERVED',
+]);
 
 export interface TelegramSignalScorecardWidgetProps {
   apiBaseUrl: string;
@@ -465,11 +478,29 @@ export const TelegramSignalScorecardWidget: React.FC<TelegramSignalScorecardWidg
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [showClosedTable, setShowClosedTable] = useState<boolean>(!compact);
+  const [replayTarget, setReplayTarget] = useState<TelegramScorecardClosedEntry | null>(null);
 
   const profileFilter = filters?.profile;
   const directionFilter = filters?.direction;
   const timeframeFilter = filters?.timeframe;
   const exchangeFilter = filters?.exchange;
+
+  const {
+    wsConnectionState,
+    liveScorecard,
+    liveSignalsSnapshot,
+    liveTicks,
+    signalPushVersion,
+    subscribeMarketFeed,
+  } = useAppState();
+
+  const isDefaultUnfiltered =
+    scope === 'ALL_AUTOMATED' &&
+    riskPerSignalUsdt === 100 &&
+    !profileFilter &&
+    !directionFilter &&
+    !timeframeFilter &&
+    !exchangeFilter;
 
   const fetchScorecard = useCallback(async () => {
     setLoading(true);
@@ -504,6 +535,45 @@ export const TelegramSignalScorecardWidget: React.FC<TelegramSignalScorecardWidg
   useEffect(() => {
     void fetchScorecard();
   }, [fetchScorecard, refreshKey]);
+
+  // Apply server-pushed scorecard immediately when using default unfiltered scope
+  useEffect(() => {
+    if (liveScorecard && isDefaultUnfiltered) {
+      setReport(liveScorecard);
+      setError(null);
+      setLoading(false);
+    }
+  }, [liveScorecard, isDefaultUnfiltered]);
+
+  // Trigger silent scorecard reload on filtered views when signals publish or transition
+  const lastPushVersionRef = useRef(signalPushVersion);
+  useEffect(() => {
+    if (signalPushVersion !== lastPushVersionRef.current) {
+      lastPushVersionRef.current = signalPushVersion;
+      if (!isDefaultUnfiltered || !liveScorecard) {
+        void fetchScorecard();
+      }
+    }
+  }, [signalPushVersion, isDefaultUnfiltered, liveScorecard, fetchScorecard]);
+
+  const activeLiveSignals = useMemo(() => {
+    const list = liveSignalsSnapshot ?? [];
+    return list.filter((s) => {
+      if (!ACTIVE_SIGNAL_STATES.has(s.state)) return false;
+      if (profileFilter && !s.profiles.includes(profileFilter)) return false;
+      if (directionFilter && s.direction !== directionFilter) return false;
+      if (timeframeFilter && s.timeframe !== timeframeFilter) return false;
+      if (exchangeFilter && s.preferredExchange !== exchangeFilter) return false;
+      return true;
+    });
+  }, [liveSignalsSnapshot, profileFilter, directionFilter, timeframeFilter, exchangeFilter]);
+
+  // Ensure active signals keep streaming real-time ticks
+  useEffect(() => {
+    for (const sig of activeLiveSignals) {
+      subscribeMarketFeed(sig.canonicalAssetId, sig.preferredExchange);
+    }
+  }, [activeLiveSignals, subscribeMarketFeed]);
 
   const h = report?.headline;
   const c = report?.counts;
@@ -626,6 +696,19 @@ export const TelegramSignalScorecardWidget: React.FC<TelegramSignalScorecardWidg
                 </span>
               </>
             )}
+            <span aria-hidden="true">·</span>
+            <span
+              className={`inline-flex items-center gap-1 font-mono ${
+                wsConnectionState === 'connected' ? 'text-emerald-300' : 'text-amber-300'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  wsConnectionState === 'connected' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                }`}
+              />
+              {wsConnectionState === 'connected' ? 'Live WS' : wsConnectionState.toUpperCase()}
+            </span>
           </div>
         </div>
 
@@ -1095,6 +1178,52 @@ export const TelegramSignalScorecardWidget: React.FC<TelegramSignalScorecardWidg
         </div>
       )}
 
+      {/* Live Active Signals Target Proximity Strip (Real-Time WebSocket Feed) */}
+      {!compact && activeLiveSignals.length > 0 && (
+        <div className="border-t border-[#1A2844] px-4 lg:px-5 py-3.5 space-y-2.5 bg-[#0A1120]">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              <span className="font-semibold text-slate-200">
+                Active Signals Live Proximity ({activeLiveSignals.length} tracking live price vs T1–T3 / Stop-Loss)
+              </span>
+            </div>
+            {onOpenSignalCenter && (
+              <button
+                type="button"
+                onClick={onOpenSignalCenter}
+                className="text-[11px] text-teal-400 hover:text-teal-300 inline-flex items-center gap-1 cursor-pointer"
+              >
+                Inspect All <ArrowUpRight className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+            {activeLiveSignals.slice(0, 4).map((sig) => (
+              <div
+                key={sig.signalId}
+                onClick={onInspectSignal ? () => onInspectSignal(sig.signalId) : onOpenSignalCenter}
+                className={`rounded border border-[#1A2844] bg-[#080E1A] p-3 space-y-2 ${
+                  onInspectSignal || onOpenSignalCenter ? 'cursor-pointer hover:border-[#2E456E]' : ''
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-100">
+                    {sig.canonicalAssetId}{' '}
+                    <span className={sig.direction === 'LONG' ? 'text-emerald-300' : 'text-rose-300'}>
+                      {sig.direction}
+                    </span>{' '}
+                    <span className="text-slate-500 font-normal">· {sig.timeframe}</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-teal-300">{sig.state}</span>
+                </div>
+                <LiveSignalProximityBar signal={sig} liveTicks={liveTicks} compact />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Closed Automated Targets Ledger */}
       <div className="border-t border-[#1A2844] px-4 lg:px-5 py-3.5 space-y-3">
         {closedTotal === 0 ? (
@@ -1190,107 +1319,177 @@ export const TelegramSignalScorecardWidget: React.FC<TelegramSignalScorecardWidg
             </div>
 
             {showClosedTable && (
-              <div className="overflow-x-auto border border-[#1A2844] rounded">
-                <table className="w-full text-xs">
-                  <thead>
-                    <tr className="border-b border-[#1A2844] text-slate-400 text-left bg-[#080E1A]">
-                      <th className="py-2.5 px-3 font-medium">Signal</th>
-                      <th className="py-2.5 px-2.5 font-medium">Venue · TF</th>
-                      <th className="py-2.5 px-2.5 font-medium">Outcome</th>
-                      <th className="py-2.5 px-2.5 font-medium text-right">Planned R:R</th>
-                      <th className="py-2.5 px-2.5 font-medium text-right">Achieved R:R</th>
-                      <th className="py-2.5 px-2.5 font-medium text-right">Realized R</th>
-                      <th className="py-2.5 px-2.5 font-medium text-right">1x PnL %</th>
-                      <th className="py-2.5 px-2.5 font-medium text-right">Benchmark</th>
-                      <th className="py-2.5 px-2.5 font-medium text-center">Telegram</th>
-                      <th className="py-2.5 px-3 font-medium text-right">Closed</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#15223D]">
-                    {filteredClosedRows.length === 0 ? (
-                      <tr>
-                        <td colSpan={10} className="py-6 text-center text-slate-500">
-                          No closed automated targets match the current filter.
-                        </td>
-                      </tr>
-                    ) : (
-                      filteredClosedRows.map((entry) => {
-                        const meta = outcomeMeta(entry.outcome);
-                        const isPos = entry.realizedR >= 0;
-                        return (
-                          <tr
-                            key={entry.signalId}
-                            onClick={
-                              onInspectSignal ? () => onInspectSignal(entry.signalId) : undefined
-                            }
-                            className={`hover:bg-[#111C33] transition-colors ${
-                              onInspectSignal ? 'cursor-pointer' : ''
-                            }`}
-                          >
-                            <td className="py-2.5 px-3 whitespace-nowrap">
+              <>
+                {/* Mobile Touch Cards (< sm) */}
+                <div className="sm:hidden divide-y divide-[#15223D] border border-[#1A2844] rounded bg-[#080E1A]">
+                  {filteredClosedRows.length === 0 ? (
+                    <div className="py-6 px-3 text-center text-xs text-slate-500">
+                      No closed automated targets match the current filter.
+                    </div>
+                  ) : (
+                    filteredClosedRows.map((entry) => {
+                      const meta = outcomeMeta(entry.outcome);
+                      const isPos = entry.realizedR >= 0;
+                      return (
+                        <button
+                          key={entry.signalId}
+                          type="button"
+                          onClick={() => setReplayTarget(entry)}
+                          className="w-full min-h-[56px] px-3 py-3 text-left flex items-center justify-between gap-3 hover:bg-[#111C33] active:bg-[#15223D] transition-colors cursor-pointer"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-center gap-2 text-xs">
                               <span className="font-semibold text-slate-100">
                                 {entry.canonicalAssetId}
-                              </span>{' '}
+                              </span>
                               <span
-                                className={`text-[11px] font-mono ${
+                                className={`font-mono text-[11px] ${
                                   entry.direction === 'LONG' ? 'text-emerald-300' : 'text-rose-300'
                                 }`}
                               >
                                 {entry.direction}
                               </span>
-                            </td>
-                            <td className="py-2.5 px-2.5 whitespace-nowrap text-slate-400 font-mono text-[11px]">
-                              {entry.preferredExchange.toUpperCase()} · {entry.timeframe}
-                            </td>
-                            <td
-                              className={`py-2.5 px-2.5 whitespace-nowrap font-mono text-[11px] font-medium ${meta.tone}`}
-                            >
-                              {meta.label}
-                            </td>
-                            <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">
-                              {fmtRatio(entry.plannedRR)}
-                            </td>
-                            <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
-                              {entry.achievedTargetRR > 0 ? fmtRatio(entry.achievedTargetRR) : '0.00'}
-                            </td>
-                            <td
-                              className={`py-2.5 px-2.5 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
+                              <span className="text-[11px] font-mono text-slate-500">
+                                {entry.preferredExchange.toUpperCase()} · {entry.timeframe}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-mono">
+                              <span className={`font-medium ${meta.tone}`}>{meta.label}</span>
+                              <span className="text-slate-400">
+                                R:R{' '}
+                                {entry.achievedTargetRR > 0
+                                  ? fmtRatio(entry.achievedTargetRR)
+                                  : '0.00'}
+                              </span>
+                              <span className="text-slate-500">{formatTimestamp(entry.closedAt)}</span>
+                            </div>
+                          </div>
+
+                          <div className="shrink-0 text-right space-y-1">
+                            <div
+                              className={`text-xs font-mono tabular-nums font-semibold ${
                                 isPos ? 'text-emerald-300' : 'text-rose-300'
                               }`}
                             >
                               {fmtR(entry.realizedR)}
-                            </td>
-                            <td
-                              className={`py-2.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
-                                isPos ? 'text-emerald-300' : 'text-rose-300'
-                              }`}
+                            </div>
+                            <div className="inline-flex items-center gap-1 text-[10px] font-medium text-teal-400">
+                              <Play className="w-2.5 h-2.5" />
+                              <span>Replay</span>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Desktop Ledger Table (>= sm) */}
+                <div className="hidden sm:block overflow-x-auto border border-[#1A2844] rounded">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="border-b border-[#1A2844] text-slate-400 text-left bg-[#080E1A]">
+                        <th className="py-2.5 px-3 font-medium">Signal</th>
+                        <th className="py-2.5 px-2.5 font-medium">Venue · TF</th>
+                        <th className="py-2.5 px-2.5 font-medium">Outcome</th>
+                        <th className="py-2.5 px-2.5 font-medium text-right">Planned R:R</th>
+                        <th className="py-2.5 px-2.5 font-medium text-right">Achieved R:R</th>
+                        <th className="py-2.5 px-2.5 font-medium text-right">Realized R</th>
+                        <th className="py-2.5 px-2.5 font-medium text-right">1x PnL %</th>
+                        <th className="py-2.5 px-2.5 font-medium text-right">Benchmark</th>
+                        <th className="py-2.5 px-2.5 font-medium text-center">Telegram</th>
+                        <th className="py-2.5 px-2.5 font-medium text-right">Closed</th>
+                        <th className="py-2.5 px-3 font-medium text-right">Replay</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#15223D]">
+                      {filteredClosedRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={11} className="py-6 text-center text-slate-500">
+                            No closed automated targets match the current filter.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredClosedRows.map((entry) => {
+                          const meta = outcomeMeta(entry.outcome);
+                          const isPos = entry.realizedR >= 0;
+                          return (
+                            <tr
+                              key={entry.signalId}
+                              onClick={() => setReplayTarget(entry)}
+                              className="hover:bg-[#111C33] transition-colors cursor-pointer group"
                             >
-                              {fmtPct2(entry.realizedPnlPct, true)}
-                            </td>
-                            <td
-                              className={`py-2.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
-                                isPos ? 'text-emerald-300' : 'text-rose-300'
-                              }`}
-                            >
-                              {fmtUsdt(entry.benchmarkPnlUsdt)}
-                            </td>
-                            <td className="py-2.5 px-2.5 text-center whitespace-nowrap font-mono text-[11px]">
-                              {entry.telegramDelivered ? (
-                                <span className="text-emerald-300">Delivered</span>
-                              ) : (
-                                <span className="text-slate-500">—</span>
-                              )}
-                            </td>
-                            <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">
-                              {formatTimestamp(entry.closedAt)}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                <span className="font-semibold text-slate-100">
+                                  {entry.canonicalAssetId}
+                                </span>{' '}
+                                <span
+                                  className={`text-[11px] font-mono ${
+                                    entry.direction === 'LONG' ? 'text-emerald-300' : 'text-rose-300'
+                                  }`}
+                                >
+                                  {entry.direction}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-2.5 whitespace-nowrap text-slate-400 font-mono text-[11px]">
+                                {entry.preferredExchange.toUpperCase()} · {entry.timeframe}
+                              </td>
+                              <td
+                                className={`py-2.5 px-2.5 whitespace-nowrap font-mono text-[11px] font-medium ${meta.tone}`}
+                              >
+                                {meta.label}
+                              </td>
+                              <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                                {fmtRatio(entry.plannedRR)}
+                              </td>
+                              <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
+                                {entry.achievedTargetRR > 0 ? fmtRatio(entry.achievedTargetRR) : '0.00'}
+                              </td>
+                              <td
+                                className={`py-2.5 px-2.5 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
+                                  isPos ? 'text-emerald-300' : 'text-rose-300'
+                                }`}
+                              >
+                                {fmtR(entry.realizedR)}
+                              </td>
+                              <td
+                                className={`py-2.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
+                                  isPos ? 'text-emerald-300' : 'text-rose-300'
+                                }`}
+                              >
+                                {fmtPct2(entry.realizedPnlPct, true)}
+                              </td>
+                              <td
+                                className={`py-2.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
+                                  isPos ? 'text-emerald-300' : 'text-rose-300'
+                                }`}
+                              >
+                                {fmtUsdt(entry.benchmarkPnlUsdt)}
+                              </td>
+                              <td className="py-2.5 px-2.5 text-center whitespace-nowrap font-mono text-[11px]">
+                                {entry.telegramDelivered ? (
+                                  <span className="text-emerald-300">Delivered</span>
+                                ) : (
+                                  <span className="text-slate-500">—</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                                {formatTimestamp(entry.closedAt)}
+                              </td>
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-400 group-hover:text-teal-300">
+                                  <Play className="w-3 h-3" />
+                                  <span>Chart</span>
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </>
         )}
@@ -1306,6 +1505,26 @@ export const TelegramSignalScorecardWidget: React.FC<TelegramSignalScorecardWidg
           signal_approved=false · execution_enabled=false
         </span>
       </div>
+
+      <SignalReplayDrawer
+        apiBaseUrl={apiBaseUrl}
+        signalId={replayTarget?.signalId ?? null}
+        closedEntryFallback={replayTarget}
+        onClose={() => setReplayTarget(null)}
+        onInspectSignalCenter={
+          onInspectSignal
+            ? (id) => {
+                setReplayTarget(null);
+                onInspectSignal(id);
+              }
+            : onOpenSignalCenter
+              ? () => {
+                  setReplayTarget(null);
+                  onOpenSignalCenter();
+                }
+              : undefined
+        }
+      />
     </section>
   );
 };

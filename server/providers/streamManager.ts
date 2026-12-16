@@ -5,6 +5,7 @@ import {
   type MarketStreamStatus,
   type StreamTickerTick,
 } from '../../src/types/market.ts';
+import { realtimeEventBus } from '../realtime/eventBus.ts';
 import { redactSensitiveTokens } from './http.ts';
 import { fetchTickerForExchange } from './index.ts';
 
@@ -247,6 +248,10 @@ export class MarketStreamManager {
   private health = new Map<ExchangeId, ExchangeStreamHealth>();
   private ticks = new Map<string, StreamTickerTick>();
   private wsFactory: WebSocketFactory;
+  private fallbackPollTimer: ReturnType<typeof setInterval> | null = null;
+  private initialFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private fallbackPollInFlight = false;
+  private enableFallbackPoll = false;
 
   constructor(wsFactory?: WebSocketFactory) {
     this.wsFactory =
@@ -289,7 +294,65 @@ export class MarketStreamManager {
       });
   }
 
-  public start(params: { exchanges?: ExchangeId[]; canonicalAssets: string[] }): MarketStreamStatus {
+  private emitStatus(): void {
+    realtimeEventBus.emit({
+      type: 'stream:status',
+      data: {
+        streamStatus: this.getStatus(),
+        emittedAt: new Date().toISOString(),
+      },
+    });
+  }
+
+  private clearFallbackTimers(): void {
+    if (this.initialFallbackTimer) {
+      clearTimeout(this.initialFallbackTimer);
+      this.initialFallbackTimer = null;
+    }
+    if (this.fallbackPollTimer) {
+      clearInterval(this.fallbackPollTimer);
+      this.fallbackPollTimer = null;
+    }
+  }
+
+  private startFallbackPollingLoop(): void {
+    this.clearFallbackTimers();
+    if (!this.enableFallbackPoll || !this.active) return;
+
+    const triggerIfNeeded = async () => {
+      if (!this.active || this.fallbackPollInFlight) return;
+      const hasDegraded = this.activeExchanges.some((ex) => this.health.get(ex)?.state !== 'CONNECTED');
+      if (!hasDegraded) return;
+      this.fallbackPollInFlight = true;
+      try {
+        await this.refreshRestFallbackTicks(this.activeExchanges, this.activeSymbols.slice(0, 6));
+      } catch {
+        // Ignore transient network errors inside background poller
+      } finally {
+        this.fallbackPollInFlight = false;
+      }
+    };
+
+    this.initialFallbackTimer = setTimeout(() => {
+      void triggerIfNeeded();
+    }, 2_200);
+    if (typeof this.initialFallbackTimer.unref === 'function') {
+      this.initialFallbackTimer.unref();
+    }
+
+    this.fallbackPollTimer = setInterval(() => {
+      void triggerIfNeeded();
+    }, 6_000);
+    if (typeof this.fallbackPollTimer.unref === 'function') {
+      this.fallbackPollTimer.unref();
+    }
+  }
+
+  public start(params: {
+    exchanges?: ExchangeId[];
+    canonicalAssets: string[];
+    enableFallbackPoll?: boolean;
+  }): MarketStreamStatus {
     this.stop();
 
     const exchanges =
@@ -308,12 +371,75 @@ export class MarketStreamManager {
     this.active = true;
     this.activeExchanges = exchanges;
     this.activeSymbols = assets;
+    this.enableFallbackPoll = Boolean(params.enableFallbackPoll);
 
     for (const ex of exchanges) {
       this.connectExchange(ex, assets);
     }
 
+    if (this.enableFallbackPoll) {
+      this.startFallbackPollingLoop();
+    }
+
+    this.emitStatus();
     return this.getStatus();
+  }
+
+  public ensureAssetsSubscribed(
+    canonicalAssets: string[],
+    exchanges?: ExchangeId[],
+    options?: { enableFallbackPoll?: boolean }
+  ): MarketStreamStatus {
+    const cleanNewAssets = Array.from(
+      new Set(
+        canonicalAssets
+          .map((s) => s.toUpperCase().trim())
+          .filter((s) => /^[A-Z0-9]{2,15}$/.test(s))
+      )
+    );
+
+    const requestedExchanges =
+      exchanges && exchanges.length > 0
+        ? Array.from(new Set(exchanges.filter((e) => SUPPORTED_EXCHANGES.includes(e))))
+        : this.activeExchanges.length > 0
+          ? [...this.activeExchanges]
+          : [...SUPPORTED_EXCHANGES];
+
+    if (cleanNewAssets.length === 0 && this.active) {
+      if (options?.enableFallbackPoll && !this.enableFallbackPoll) {
+        this.enableFallbackPoll = true;
+        this.startFallbackPollingLoop();
+      }
+      return this.getStatus();
+    }
+
+    if (!this.active) {
+      return this.start({
+        exchanges: requestedExchanges,
+        canonicalAssets: cleanNewAssets.length > 0 ? cleanNewAssets : ['BTC', 'ETH', 'SOL'],
+        enableFallbackPoll: options?.enableFallbackPoll,
+      });
+    }
+
+    const missingAsset = cleanNewAssets.some((a) => !this.activeSymbols.includes(a));
+    const missingExchange = requestedExchanges.some((e) => !this.activeExchanges.includes(e));
+
+    if (!missingAsset && !missingExchange) {
+      if (options?.enableFallbackPoll && !this.enableFallbackPoll) {
+        this.enableFallbackPoll = true;
+        this.startFallbackPollingLoop();
+      }
+      return this.getStatus();
+    }
+
+    // Prioritize newly requested assets first so they sit within the REST fallback slice too
+    const mergedAssets = Array.from(new Set([...cleanNewAssets, ...this.activeSymbols])).slice(0, 15);
+    const mergedExchanges = Array.from(new Set([...this.activeExchanges, ...requestedExchanges]));
+    return this.start({
+      exchanges: mergedExchanges,
+      canonicalAssets: mergedAssets,
+      enableFallbackPoll: options?.enableFallbackPoll ?? this.enableFallbackPoll,
+    });
   }
 
   private connectExchange(exchange: ExchangeId, canonicalAssets: string[]): void {
@@ -378,6 +504,8 @@ export class MarketStreamManager {
         if (typeof timer.unref === 'function') timer.unref();
         this.pingTimers.set(exchange, timer);
       }
+
+      this.emitStatus();
     });
 
     ws.addEventListener('message', (ev: unknown) => {
@@ -389,6 +517,13 @@ export class MarketStreamManager {
         entry.messagesReceived += 1;
         entry.lastMessageAt = tick.receivedAt;
         this.ticks.set(`${exchange}:${tick.canonicalAssetId}`, tick);
+        realtimeEventBus.emit({
+          type: 'tick:update',
+          data: {
+            tick,
+            emittedAt: tick.receivedAt,
+          },
+        });
       }
     });
 
@@ -399,6 +534,7 @@ export class MarketStreamManager {
           ? (ev as { message: string }).message
           : 'WebSocket connection error (exchange may restrict region or reset connection)';
       entry.lastError = redactSensitiveTokens(errMsg);
+      this.emitStatus();
     });
 
     ws.addEventListener('close', () => {
@@ -409,6 +545,7 @@ export class MarketStreamManager {
       if (!this.active) {
         entry.state = 'DISCONNECTED';
         entry.transport = 'NONE';
+        this.emitStatus();
         return;
       }
 
@@ -429,6 +566,7 @@ export class MarketStreamManager {
         entry.transport = 'REST_FALLBACK';
         entry.lastError = entry.lastError ?? 'Max WebSocket reconnect attempts reached; operating via REST fallback';
       }
+      this.emitStatus();
     });
   }
 
@@ -454,7 +592,7 @@ export class MarketStreamManager {
     canonicalAssets?: string[]
   ): Promise<{ updated: number; errors: string[] }> {
     const targetExchanges = exchanges && exchanges.length > 0 ? exchanges : this.activeExchanges;
-    const targetAssets = (canonicalAssets && canonicalAssets.length > 0 ? canonicalAssets : this.activeSymbols).slice(0, 5);
+    const targetAssets = (canonicalAssets && canonicalAssets.length > 0 ? canonicalAssets : this.activeSymbols).slice(0, 6);
     const errors: string[] = [];
     let updated = 0;
 
@@ -470,10 +608,10 @@ export class MarketStreamManager {
             canonicalAssetId: asset,
             exchangeSymbol: symbol,
             lastPrice: res.lastPrice,
-            bidPrice: null,
-            askPrice: null,
-            spreadBps: null,
-            exchangeTimestamp: null,
+            bidPrice: res.bidPrice,
+            askPrice: res.askPrice,
+            spreadBps: res.spreadBps,
+            exchangeTimestamp: res.exchangeTimestamp,
             receivedAt: res.fetchedAt,
             transport: 'REST_FALLBACK',
           };
@@ -482,10 +620,21 @@ export class MarketStreamManager {
           entry.transport = 'REST_FALLBACK';
           entry.lastMessageAt = res.fetchedAt;
           updated += 1;
+          realtimeEventBus.emit({
+            type: 'tick:update',
+            data: {
+              tick,
+              emittedAt: res.fetchedAt,
+            },
+          });
         } else if (res.error) {
           errors.push(`${ex.toUpperCase()} ${symbol}: ${res.error}`);
         }
       }
+    }
+
+    if (updated > 0) {
+      this.emitStatus();
     }
 
     return { updated, errors };
@@ -493,6 +642,7 @@ export class MarketStreamManager {
 
   public stop(): MarketStreamStatus {
     this.active = false;
+    this.clearFallbackTimers();
     for (const ex of SUPPORTED_EXCHANGES) {
       this.clearExchangeTimers(ex);
       const ws = this.sockets.get(ex);
@@ -511,7 +661,9 @@ export class MarketStreamManager {
         entry.subscribedSymbols = [];
       }
     }
-    return this.getStatus();
+    const status = this.getStatus();
+    this.emitStatus();
+    return status;
   }
 
   public getLatestTick(exchange: ExchangeId, canonicalAssetId: string): StreamTickerTick | null {

@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { BookOpen, Calculator, Plus, RefreshCw } from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge.tsx';
+import { useAppState } from '../context/AppContext.tsx';
 import {
   SUPPORTED_EXCHANGES,
   type ExchangeId,
@@ -68,6 +69,7 @@ export const PaperTradingPage: React.FC<PaperTradingPageProps> = ({
   onCloseTrade,
   onUpdateJournal,
 }) => {
+  const { wsConnectionState, liveTicks, subscribeMarketFeed } = useAppState();
   const [activeTab, setActiveTab] = useState<'LEDGER' | 'JOURNAL'>('LEDGER');
 
   // New Paper Trade + Position Sizing State
@@ -328,18 +330,92 @@ export const PaperTradingPage: React.FC<PaperTradingPageProps> = ({
   const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : null;
   const expectancy = closedTrades.length > 0 ? realizedNetPnl / closedTrades.length : null;
 
+  // Keep live ticker streams active for all open paper trades
+  useEffect(() => {
+    for (const t of openTrades) {
+      subscribeMarketFeed(t.canonicalAssetId, t.exchange);
+    }
+  }, [openTrades, subscribeMarketFeed]);
+
+  // Merge REST mark-to-market snapshots with real-time WebSocket tick updates
+  const effectiveUnrealizedMap = useMemo(() => {
+    const merged: Record<string, PaperTradeUnrealizedSnapshot> = { ...unrealizedMap };
+    const nowMs = Date.now();
+    for (const t of openTrades) {
+      const restSnap = unrealizedMap[t.id];
+      const tick = liveTicks[`${t.exchange}:${t.canonicalAssetId.toUpperCase()}`];
+      if (!tick || !Number.isFinite(tick.lastPrice) || tick.lastPrice <= 0) {
+        continue;
+      }
+      const tickMs = Date.parse(tick.receivedAt);
+      const restMs = restSnap?.fetchedAt ? Date.parse(restSnap.fetchedAt) : 0;
+      if (Number.isFinite(restMs) && Number.isFinite(tickMs) && tickMs < restMs) {
+        continue;
+      }
+
+      const markPrice = tick.lastPrice;
+      const baseQty = t.baseQuantity > 0 ? t.baseQuantity : t.positionSizeUsdt / t.entryPrice;
+      const unrealizedGrossPnlUsdt =
+        t.direction === 'LONG'
+          ? (markPrice - t.entryPrice) * baseQty
+          : (t.entryPrice - markPrice) * baseQty;
+      const estExitNotional = baseQty * markPrice;
+      const estFees = ((t.positionSizeUsdt + estExitNotional) * t.feeBpsPerSide) / 10000;
+      const entryMs = Date.parse(t.entryTimestamp);
+      const elapsedFundingIntervals =
+        Number.isFinite(entryMs) && nowMs > entryMs
+          ? Math.floor((nowMs - entryMs) / (8 * 60 * 60 * 1000))
+          : 0;
+      const accruedFundingUsdt =
+        restSnap && restSnap.elapsedFundingIntervals === elapsedFundingIntervals
+          ? restSnap.accruedFundingUsdt
+          : (t.positionSizeUsdt * (t.fundingBpsPer8h / 10000)) * elapsedFundingIntervals;
+
+      const unrealizedNetPnlUsdt =
+        unrealizedGrossPnlUsdt - estFees - t.estimatedSlippageUsdt - accruedFundingUsdt;
+      const unrealizedRMultiple =
+        t.riskAmountUsdt > 0 ? unrealizedNetPnlUsdt / t.riskAmountUsdt : null;
+      const distanceToStopPct =
+        t.direction === 'LONG'
+          ? ((markPrice - t.stopLoss) / markPrice) * 100
+          : ((t.stopLoss - markPrice) / markPrice) * 100;
+      const distanceToTargetPct =
+        t.direction === 'LONG'
+          ? ((t.targetPrice - markPrice) / markPrice) * 100
+          : ((markPrice - t.targetPrice) / markPrice) * 100;
+
+      merged[t.id] = {
+        tradeId: t.id,
+        exchange: t.exchange,
+        exchangeSymbol: t.exchangeSymbol,
+        markPrice,
+        priceSource: `${tick.exchange.toUpperCase()} ${tick.transport === 'WEBSOCKET' ? 'Live WS' : 'Live REST'}`,
+        fetchedAt: tick.receivedAt,
+        elapsedFundingIntervals,
+        accruedFundingUsdt,
+        unrealizedGrossPnlUsdt,
+        unrealizedNetPnlUsdt,
+        unrealizedRMultiple,
+        distanceToStopPct,
+        distanceToTargetPct,
+        error: null,
+      };
+    }
+    return merged;
+  }, [openTrades, unrealizedMap, liveTicks]);
+
   const unrealizedStats = useMemo(() => {
     let totalUnrealizedNet = 0;
     let pricedCount = 0;
     for (const t of openTrades) {
-      const snap = unrealizedMap[t.id];
+      const snap = effectiveUnrealizedMap[t.id];
       if (snap && snap.unrealizedNetPnlUsdt !== null) {
         totalUnrealizedNet += snap.unrealizedNetPnlUsdt;
         pricedCount += 1;
       }
     }
     return { totalUnrealizedNet, pricedCount };
-  }, [openTrades, unrealizedMap]);
+  }, [openTrades, effectiveUnrealizedMap]);
 
   const filteredTrades = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -859,6 +935,18 @@ export const PaperTradingPage: React.FC<PaperTradingPageProps> = ({
               </select>
             </div>
             <div className="flex items-center gap-2">
+              <span
+                className={`inline-flex items-center gap-1 text-[11px] font-mono ${
+                  wsConnectionState === 'connected' ? 'text-emerald-300' : 'text-amber-300'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    wsConnectionState === 'connected' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                  }`}
+                />
+                {wsConnectionState === 'connected' ? 'Live WS MTM' : `WS ${wsConnectionState.toUpperCase()}`}
+              </span>
               {mtmRefreshedAt && (
                 <span className="text-[11px] text-slate-500 tabular">
                   MTM Updated: {formatTimestamp(mtmRefreshedAt, settings.timezone)}
@@ -902,7 +990,7 @@ export const PaperTradingPage: React.FC<PaperTradingPageProps> = ({
                   </thead>
                   <tbody className="divide-y divide-[#15223D]">
                     {filteredTrades.map((t) => {
-                      const snap = t.outcome === 'OPEN' ? unrealizedMap[t.id] : undefined;
+                      const snap = t.outcome === 'OPEN' ? effectiveUnrealizedMap[t.id] : undefined;
                       const displayPnl =
                         t.outcome === 'OPEN' ? snap?.unrealizedNetPnlUsdt ?? null : t.netPnlUsdt;
                       const displayR =
@@ -944,7 +1032,9 @@ export const PaperTradingPage: React.FC<PaperTradingPageProps> = ({
                               snap?.markPrice ? (
                                 <div>
                                   <span className="text-teal-300">{formatPrice(snap.markPrice)}</span>
-                                  <div className="text-[10px] text-slate-500">Live Mark</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    {snap.priceSource ?? 'Live Mark'}
+                                  </div>
                                 </div>
                               ) : (
                                 <span className="text-slate-500">{snap?.error ? 'Unavailable' : 'Open'}</span>

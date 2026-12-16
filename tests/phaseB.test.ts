@@ -158,7 +158,9 @@ test('Phase B: Default AutoSignalConfig matches specification & safety locks', (
   assert.equal(cfg.scanning.selectedExchanges.length, 4);
   assert.equal(cfg.risk.minRiskReward, 3);
   assert.equal(cfg.risk.cooldownMinutes, 60);
-  assert.equal(Object.keys(cfg.notifications.alertEvents).length, 9);
+  assert.equal(Object.keys(cfg.notifications.alertEvents).length, 10);
+  assert.equal(cfg.notifications.digest.dailyEnabled, false);
+  assert.equal(cfg.notifications.digest.weeklyEnabled, false);
 
   const check = validateAutoSignalConfig(cfg);
   assert.equal(check.valid, true);

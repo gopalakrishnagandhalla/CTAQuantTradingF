@@ -597,7 +597,7 @@ export interface WatchlistItem {
   timeframe: PrimaryTimeframe;
   favourite: boolean;
   addedAt: string;
-  storageType: 'BROWSER_LOCAL';
+  storageType: 'BROWSER_LOCAL' | 'CLOUD_FIRESTORE';
 }
 
 export interface ResearchJournalEntry {
@@ -623,7 +623,7 @@ export interface ResearchJournalEntry {
   reviewStatus: 'UNREVIEWED' | 'CONFIRMED_HYPOTHESIS' | 'INVALIDATED' | 'ARCHIVED';
   reviewNotes: string;
   reviewedAt: string | null;
-  storageType: 'BROWSER_LOCAL';
+  storageType: 'BROWSER_LOCAL' | 'CLOUD_FIRESTORE';
 }
 
 export interface HistoricalDatasetSummary {
@@ -681,7 +681,7 @@ export interface PaperTrade {
   reviewNotes: string;
   lessonsLearned: string;
   reviewedAt: string | null;
-  storageType: 'SERVER_PERSISTENT' | 'BROWSER_LOCAL';
+  storageType: 'SERVER_PERSISTENT' | 'BROWSER_LOCAL' | 'CLOUD_FIRESTORE';
   execution_enabled: false;
 }
 
@@ -947,7 +947,8 @@ export type SignalAlertEventType =
   | 'SIGNAL_INVALIDATED'
   | 'SIGNAL_EXPIRED'
   | 'SCANNER_FAILURE'
-  | 'DATA_QUALITY_FAILURE';
+  | 'DATA_QUALITY_FAILURE'
+  | 'PERFORMANCE_DIGEST';
 
 export interface AutoSignalScanningConfig {
   enabled: boolean;
@@ -995,10 +996,26 @@ export interface AutoSignalRiskConfig {
   cooldownMinutes: number;
 }
 
+export interface AutoSignalDigestConfig {
+  dailyEnabled: boolean;
+  /** UTC hour (0-23) after which the daily digest sends once per UTC calendar day */
+  dailyHourUtc: number;
+  weeklyEnabled: boolean;
+  /** UTC day of week (0 = Sun .. 6 = Sat) for weekly digest */
+  weeklyDayUtc: number;
+  /** UTC hour (0-23) on weeklyDayUtc after which the weekly digest sends once per ISO week */
+  weeklyHourUtc: number;
+  riskPerSignalUsdt: number;
+  scope: TelegramScorecardScope;
+  /** Whether to still post a period card when 0 decisive signals closed during the window */
+  includeZeroActivity: boolean;
+}
+
 export interface AutoSignalNotificationsConfig {
   telegramEnabled: boolean;
   duplicateSuppression: boolean;
   alertEvents: Record<SignalAlertEventType, boolean>;
+  digest: AutoSignalDigestConfig;
 }
 
 export interface AutoSignalConfig {
@@ -1875,5 +1892,74 @@ export interface TelegramSignalScorecardReport {
   signal_approved: false;
   execution_enabled: false;
 }
+
+/* ============================================================
+ * AUTOMATED DAILY / WEEKLY TELEGRAM PERFORMANCE DIGEST
+ * ============================================================ */
+
+export type DigestPeriod = 'DAILY' | 'WEEKLY';
+
+export interface DigestScheduleState {
+  lastDailySentDateUtc: string | null;
+  lastDailySentAt: string | null;
+  lastDailyNotificationId: string | null;
+  lastWeeklySentWeekUtc: string | null;
+  lastWeeklySentAt: string | null;
+  lastWeeklyNotificationId: string | null;
+}
+
+export interface PerformanceDigestReport {
+  period: DigestPeriod;
+  periodKey: string;
+  periodLabel: string;
+  windowStartIso: string;
+  windowEndIso: string;
+  scope: TelegramScorecardScope;
+  riskPerSignalUsdt: number;
+  periodScorecard: TelegramSignalScorecardReport;
+  allTimeScorecard: TelegramSignalScorecardReport;
+  publishedInWindowCount: number;
+  triggeredInWindowCount: number;
+  captionHtml: string;
+  scheduleState: DigestScheduleState;
+  scheduleConfig: AutoSignalDigestConfig;
+  telegramConfigured: boolean;
+  telegramTargetKind: 'CHANNEL' | 'GROUP' | 'DIRECT_BOT_CHAT' | 'UNCONFIGURED';
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export interface DigestDispatchResult {
+  record: SignalNotificationRecord;
+  digest: PerformanceDigestReport;
+  scheduleState: DigestScheduleState;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export interface SignalReplayMarker {
+  id: string;
+  kind: 'PUBLISHED' | 'ENTRY' | 'T1' | 'T2' | 'T3' | 'STOP_LOSS' | 'OUTCOME';
+  label: string;
+  timestampIso: string;
+  timestampMs: number;
+  price: number | null;
+  candleIndex: number | null;
+  tone: 'teal' | 'emerald' | 'sky' | 'rose' | 'amber' | 'slate';
+}
+
+export interface SignalReplayReport {
+  signal: PublishedResearchSignal;
+  candles: OhlcvCandle[];
+  markers: SignalReplayMarker[];
+  candlesSource: 'LIVE_EXCHANGE' | 'HISTORICAL_CACHE' | 'UNAVAILABLE';
+  realizedR: number | null;
+  achievedTargetRR: number | null;
+  fetchedAt: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+
 
 

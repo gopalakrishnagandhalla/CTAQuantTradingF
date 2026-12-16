@@ -6,6 +6,7 @@ import {
   type AlertType,
   type BacktestConfig,
   type CandidateProfileTag,
+  type DigestPeriod,
   type ExchangeId,
   type PrimaryTimeframe,
   type SignalAlertEventType,
@@ -55,14 +56,22 @@ import {
 import {
   buildLiveTestSignalAndChart,
   generateSignalChartPhoto,
+  getAllSignalNotificationsForCloudSnapshot,
   listSignalNotifications,
+  restoreSignalNotificationsFromCloudSnapshot,
   retrySignalNotification,
   sendTestSignalNotification,
 } from '../engines/signalNotifier.ts';
 import {
+  computeStoredPerformanceDigestReport,
+  dispatchPerformanceDigest,
+  renderPerformanceDigestCardPng,
+} from '../engines/performanceDigest.ts';
+import {
   computeStoredSignalPerformance,
   computeStoredTelegramSignalScorecard,
 } from '../engines/signalPerformanceEngine.ts';
+import { fetchSignalReplayReport } from '../engines/signalReplay.ts';
 import { evaluateSignalStrategy } from '../engines/signalStrategy.ts';
 import { selectBestVenueLive } from '../engines/venueSelector.ts';
 import { getApiHealthMetrics } from '../monitoring/apiMetrics.ts';
@@ -77,17 +86,21 @@ import {
 import { marketStreamManager } from '../providers/streamManager.ts';
 import {
   ALL_SIGNAL_ALERT_EVENTS,
+  hasCustomSavedAutoSignalConfig,
   loadAutoSignalConfig,
   resetAutoSignalConfig,
+  restoreAutoSignalConfigFromCloud,
   saveAutoSignalConfig,
 } from '../storage/signalConfigStore.ts';
 import {
   closePublishedSignalManually,
   expireStaleSignals,
+  getAllSignalsForCloudSnapshot,
   getPublishedSignalById,
   getSignalPublicationAudit,
   getSignalStoreSummary,
   listPublishedSignals,
+  restoreSignalsFromCloudSnapshot,
 } from '../storage/signalPublicationStore.ts';
 import { scanWorker } from '../worker/scanWorker.ts';
 import {
@@ -105,6 +118,7 @@ import {
   getResearchStorageSummary,
   listBacktestHistory,
   listPaperTrades,
+  restorePaperTradesFromCloudSnapshot,
   saveBacktestRun,
   updatePaperTradeJournal,
 } from '../storage/researchStore.ts';
@@ -1389,6 +1403,24 @@ export function createApiRouter(): Router {
     }
   });
 
+  router.get('/signals/published/:signalId/replay', async (req: Request, res: Response) => {
+    const signalId = String(req.params.signalId || '').trim().toUpperCase();
+    if (!SIGNAL_ID_RE.test(signalId)) {
+      res.status(400).json({ error: 'Invalid signalId format' });
+      return;
+    }
+    try {
+      const replay = await fetchSignalReplayReport(signalId);
+      if (!replay) {
+        res.status(404).json({ error: `Published signal ${signalId} not found` });
+        return;
+      }
+      res.json(replay);
+    } catch {
+      res.status(502).json({ error: 'Signal replay fetch failed' });
+    }
+  });
+
   router.get('/signals/notifications/test-chart.png', async (req: Request, res: Response) => {
     const rawDir = typeof req.query.direction === 'string' ? req.query.direction.toUpperCase() : 'LONG';
     const direction: 'LONG' | 'SHORT' = rawDir === 'SHORT' ? 'SHORT' : 'LONG';
@@ -1721,6 +1753,182 @@ export function createApiRouter(): Router {
         exchange: exchange ?? undefined,
       })
     );
+  });
+
+  // 22b. Automated Daily / Weekly Telegram Performance Digest
+  router.get('/signals/digest/preview', (req: Request, res: Response) => {
+    const rawPeriod =
+      typeof req.query.period === 'string' ? req.query.period.trim().toUpperCase() : 'DAILY';
+    if (rawPeriod !== 'DAILY' && rawPeriod !== 'WEEKLY') {
+      res.status(400).json({ error: 'period must be DAILY or WEEKLY' });
+      return;
+    }
+
+    let scope: TelegramScorecardScope | undefined;
+    if (typeof req.query.scope === 'string' && req.query.scope.trim() !== '') {
+      const s = req.query.scope.trim().toUpperCase();
+      if (s !== 'ALL_AUTOMATED' && s !== 'TELEGRAM_DELIVERED') {
+        res.status(400).json({ error: 'scope must be ALL_AUTOMATED or TELEGRAM_DELIVERED' });
+        return;
+      }
+      scope = s;
+    }
+
+    let riskPerSignalUsdt: number | undefined;
+    if (req.query.riskPerSignalUsdt !== undefined) {
+      const parsedRisk = Number(req.query.riskPerSignalUsdt);
+      if (!Number.isFinite(parsedRisk) || parsedRisk < 10 || parsedRisk > 100_000) {
+        res.status(400).json({ error: 'riskPerSignalUsdt must be between 10 and 100000' });
+        return;
+      }
+      riskPerSignalUsdt = parsedRisk;
+    }
+
+    res.json(
+      computeStoredPerformanceDigestReport({
+        period: rawPeriod as DigestPeriod,
+        scope,
+        riskPerSignalUsdt,
+      })
+    );
+  });
+
+  router.get('/signals/digest/card.png', (req: Request, res: Response) => {
+    const rawPeriod =
+      typeof req.query.period === 'string' ? req.query.period.trim().toUpperCase() : 'DAILY';
+    if (rawPeriod !== 'DAILY' && rawPeriod !== 'WEEKLY') {
+      res.status(400).json({ error: 'period must be DAILY or WEEKLY' });
+      return;
+    }
+
+    let scope: TelegramScorecardScope | undefined;
+    if (typeof req.query.scope === 'string' && req.query.scope.trim() !== '') {
+      const s = req.query.scope.trim().toUpperCase();
+      if (s !== 'ALL_AUTOMATED' && s !== 'TELEGRAM_DELIVERED') {
+        res.status(400).json({ error: 'scope must be ALL_AUTOMATED or TELEGRAM_DELIVERED' });
+        return;
+      }
+      scope = s;
+    }
+
+    let riskPerSignalUsdt: number | undefined;
+    if (req.query.riskPerSignalUsdt !== undefined) {
+      const parsedRisk = Number(req.query.riskPerSignalUsdt);
+      if (!Number.isFinite(parsedRisk) || parsedRisk < 10 || parsedRisk > 100_000) {
+        res.status(400).json({ error: 'riskPerSignalUsdt must be between 10 and 100000' });
+        return;
+      }
+      riskPerSignalUsdt = parsedRisk;
+    }
+
+    const isTest = String(req.query.isTest ?? 'false') === 'true';
+    const report = computeStoredPerformanceDigestReport({
+      period: rawPeriod as DigestPeriod,
+      scope,
+      riskPerSignalUsdt,
+      isTest,
+    });
+    const rendered = renderPerformanceDigestCardPng(report, { isTest });
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(rendered.pngBuffer);
+  });
+
+  router.post('/signals/digest/send', async (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    const rawPeriod =
+      typeof body.period === 'string' ? body.period.trim().toUpperCase() : 'DAILY';
+    if (rawPeriod !== 'DAILY' && rawPeriod !== 'WEEKLY') {
+      res.status(400).json({ error: 'period must be DAILY or WEEKLY' });
+      return;
+    }
+
+    let scope: TelegramScorecardScope | undefined;
+    if (body.scope !== undefined) {
+      const s = String(body.scope).trim().toUpperCase();
+      if (s !== 'ALL_AUTOMATED' && s !== 'TELEGRAM_DELIVERED') {
+        res.status(400).json({ error: 'scope must be ALL_AUTOMATED or TELEGRAM_DELIVERED' });
+        return;
+      }
+      scope = s;
+    }
+
+    let riskPerSignalUsdt: number | undefined;
+    if (body.riskPerSignalUsdt !== undefined) {
+      const parsedRisk = Number(body.riskPerSignalUsdt);
+      if (!Number.isFinite(parsedRisk) || parsedRisk < 10 || parsedRisk > 100_000) {
+        res.status(400).json({ error: 'riskPerSignalUsdt must be between 10 and 100000' });
+        return;
+      }
+      riskPerSignalUsdt = parsedRisk;
+    }
+
+    const deliverTelegram =
+      typeof body.deliverTelegram === 'boolean' ? body.deliverTelegram : undefined;
+    const isTest = typeof body.isTest === 'boolean' ? body.isTest : false;
+
+    const result = await dispatchPerformanceDigest({
+      period: rawPeriod as DigestPeriod,
+      scope,
+      riskPerSignalUsdt,
+      deliverTelegram,
+      isTest,
+      scheduled: false,
+    });
+    res.json(result);
+  });
+
+  // 23. Cloud Database Snapshot & Non-Destructive Merge Restore
+  function buildCloudSnapshot() {
+    return {
+      signals: getAllSignalsForCloudSnapshot(250),
+      notifications: getAllSignalNotificationsForCloudSnapshot(200),
+      paperTrades: listPaperTrades().slice(0, 200),
+      autoSignalConfig: loadAutoSignalConfig(),
+      hasCustomAutoSignalConfig: hasCustomSavedAutoSignalConfig(),
+      serverSnapshotAt: new Date().toISOString(),
+      signal_approved: false as const,
+      execution_enabled: false as const,
+    };
+  }
+
+  router.get('/cloud/snapshot', (_req: Request, res: Response) => {
+    res.json(buildCloudSnapshot());
+  });
+
+  router.post('/cloud/restore', (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    if (typeof body !== 'object' || body === null) {
+      res.status(400).json({ error: 'Invalid cloud restore payload' });
+      return;
+    }
+
+    const rawSignals = Array.isArray(body.signals) ? body.signals.slice(0, 250) : [];
+    const rawNotifications = Array.isArray(body.notifications) ? body.notifications.slice(0, 200) : [];
+    const rawTrades = Array.isArray(body.paperTrades) ? body.paperTrades.slice(0, 250) : [];
+
+    const signalsResult = restoreSignalsFromCloudSnapshot(rawSignals);
+    const notificationsResult = restoreSignalNotificationsFromCloudSnapshot(rawNotifications);
+    const tradesResult = restorePaperTradesFromCloudSnapshot(rawTrades);
+    const configResult = body.autoSignalConfig
+      ? restoreAutoSignalConfigFromCloud(body.autoSignalConfig)
+      : { restored: false, stored: loadAutoSignalConfig() };
+
+    if (configResult.restored) {
+      scanWorker.syncWithConfig();
+    }
+
+    res.json({
+      restored: {
+        signals: signalsResult,
+        notifications: notificationsResult,
+        paperTrades: tradesResult,
+        autoSignalConfigRestored: configResult.restored,
+      },
+      snapshot: buildCloudSnapshot(),
+      signal_approved: false,
+      execution_enabled: false,
+    });
   });
 
   return router;

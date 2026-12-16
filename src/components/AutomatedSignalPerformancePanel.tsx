@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { TelegramSignalScorecardWidget } from './TelegramSignalScorecardWidget.tsx';
 import { ActionButton, ErrorBanner } from './ui.tsx';
+import { useAppState } from '../context/AppContext.tsx';
 import {
   SUPPORTED_EXCHANGES,
   type AutomatedSignalPerformanceReport,
@@ -49,6 +50,7 @@ export const AutomatedSignalPerformancePanel: React.FC<AutomatedSignalPerformanc
   heading = 'D. Automated Research Signal Lifecycle Performance (Strictly Segregated)',
   onInspectSignal,
 }) => {
+  const { signalPushVersion } = useAppState();
   const [report, setReport] = useState<AutomatedSignalPerformanceReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -78,7 +80,7 @@ export const AutomatedSignalPerformancePanel: React.FC<AutomatedSignalPerformanc
 
   useEffect(() => {
     void fetchPerformance();
-  }, [fetchPerformance]);
+  }, [fetchPerformance, signalPushVersion]);
 
   const s = report?.summary;
 

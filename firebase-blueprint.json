@@ -1,0 +1,282 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated operator private profile metadata isolated under owner-only path.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "photoURL", "createdAt", "updatedAt"]
+    },
+    "WorkspaceSettings": {
+      "title": "WorkspaceSettings",
+      "description": "Cross-device operator research workspace configuration.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "defaultTimeframe": { "type": "string", "enum": ["5m", "15m", "1h", "4h", "1d"] },
+        "minMarketCapUsd": { "type": "number" },
+        "maxMarketCapUsd": { "type": "number" },
+        "minExchangeListings": { "type": "number" },
+        "riskRewardReference": { "type": "number" },
+        "testNotionalUsdt": { "type": "number" },
+        "maxSpreadBps": { "type": "number" },
+        "maxSlippageBps": { "type": "number" },
+        "minVisibleDepthUsdt": { "type": "number" },
+        "maxOrderBookAgeSec": { "type": "number" },
+        "maxAdverseFundingBps": { "type": "number" },
+        "alertCooldownSec": { "type": "number" },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "enabledExchanges": { "type": "object" },
+        "enabledAlertTypes": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "defaultTimeframe",
+        "minMarketCapUsd",
+        "maxMarketCapUsd",
+        "minExchangeListings",
+        "riskRewardReference",
+        "testNotionalUsdt",
+        "maxSpreadBps",
+        "maxSlippageBps",
+        "minVisibleDepthUsdt",
+        "maxOrderBookAgeSec",
+        "maxAdverseFundingBps",
+        "alertCooldownSec",
+        "timezone",
+        "enabledExchanges",
+        "enabledAlertTypes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AutoSignalConfigDoc": {
+      "title": "AutoSignalConfigDoc",
+      "description": "Cloud-backed snapshot of Automated Signal Engine scanning, strategy, liquidity, risk, and Telegram alert routing configuration.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "configVersion": { "type": "number" },
+        "configHash": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "config": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "configVersion", "configHash", "config", "createdAt", "updatedAt"]
+    },
+    "WatchlistItemDoc": {
+      "title": "WatchlistItemDoc",
+      "description": "Synced perpetual futures watchlist contract.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "canonicalAssetId": { "type": "string", "minLength": 1, "maxLength": 24, "pattern": "^[A-Z0-9_\\-]+$" },
+        "exchange": { "type": "string", "enum": ["binance", "bybit", "bitget", "okx"] },
+        "exchangeSymbol": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "timeframe": { "type": "string", "enum": ["5m", "15m", "1h", "4h", "1d"] },
+        "favourite": { "type": "boolean" },
+        "addedAt": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "canonicalAssetId",
+        "exchange",
+        "exchangeSymbol",
+        "timeframe",
+        "favourite",
+        "addedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "JournalEntryDoc": {
+      "title": "JournalEntryDoc",
+      "description": "Synced quantitative research journal snapshot with post-analysis notes and review state.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "canonicalAssetId": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "exchange": { "type": "string", "enum": ["binance", "bybit", "bitget", "okx"] },
+        "exchangeSymbol": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "timeframe": { "type": "string", "enum": ["5m", "15m", "1h", "4h", "1d"] },
+        "analysisTimestamp": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "candidateSide": { "type": "string", "enum": ["LONG", "SHORT", "NONE"] },
+        "verifierResult": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "verificationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "reviewStatus": { "type": "string", "enum": ["UNREVIEWED", "CONFIRMED_HYPOTHESIS", "INVALIDATED", "ARCHIVED"] },
+        "reviewNotes": { "type": "string", "maxLength": 2000 },
+        "entryData": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "canonicalAssetId",
+        "exchange",
+        "exchangeSymbol",
+        "timeframe",
+        "analysisTimestamp",
+        "candidateSide",
+        "verifierResult",
+        "verificationId",
+        "notes",
+        "reviewStatus",
+        "reviewNotes",
+        "entryData",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PaperTradeDoc": {
+      "title": "PaperTradeDoc",
+      "description": "Synced simulated paper trade ledger item (strictly research-only, execution_enabled=false).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "canonicalAssetId": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "exchange": { "type": "string", "enum": ["binance", "bybit", "bitget", "okx"] },
+        "exchangeSymbol": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "timeframe": { "type": "string", "enum": ["5m", "15m", "1h", "4h", "1d"] },
+        "direction": { "type": "string", "enum": ["LONG", "SHORT"] },
+        "outcome": { "type": "string", "enum": ["OPEN", "WIN", "LOSS", "BREAKEVEN"] },
+        "execution_enabled": { "type": "boolean" },
+        "tradeData": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "canonicalAssetId",
+        "exchange",
+        "exchangeSymbol",
+        "timeframe",
+        "direction",
+        "outcome",
+        "execution_enabled",
+        "tradeData",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublishedSignalDoc": {
+      "title": "PublishedSignalDoc",
+      "description": "Cloud-backed automated research signal and 11-state lifecycle history for permanent scorecard preservation.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "signalId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "canonicalAssetId": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "preferredExchange": { "type": "string", "enum": ["binance", "bybit", "bitget", "okx"] },
+        "timeframe": { "type": "string", "enum": ["5m", "15m", "1h", "4h", "1d"] },
+        "direction": { "type": "string", "enum": ["LONG", "SHORT"] },
+        "state": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "publishedAt": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "signal_approved": { "type": "boolean" },
+        "execution_enabled": { "type": "boolean" },
+        "signalData": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "signalId",
+        "canonicalAssetId",
+        "preferredExchange",
+        "timeframe",
+        "direction",
+        "state",
+        "publishedAt",
+        "signal_approved",
+        "execution_enabled",
+        "signalData",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SignalNotificationDoc": {
+      "title": "SignalNotificationDoc",
+      "description": "Cloud-backed 9-event Telegram channel delivery log record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "notificationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventType": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "signalId": { "type": "string", "maxLength": 128 },
+        "deliveryChannel": { "type": "string", "enum": ["TELEGRAM", "INTERNAL_LOG"] },
+        "deliveryStatus": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "isTest": { "type": "boolean" },
+        "signal_approved": { "type": "boolean" },
+        "execution_enabled": { "type": "boolean" },
+        "notificationData": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "notificationId",
+        "eventType",
+        "signalId",
+        "deliveryChannel",
+        "deliveryStatus",
+        "isTest",
+        "signal_approved",
+        "execution_enabled",
+        "notificationData",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/private/profile": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Strictly owner-only private user profile document containing operator email and display name."
+    },
+    "/users/{userId}/workspace/settings": {
+      "schema": { "$ref": "#/entities/WorkspaceSettings" },
+      "description": "Cross-device workspace display and default research filter preferences."
+    },
+    "/users/{userId}/workspace/autoSignalConfig": {
+      "schema": { "$ref": "#/entities/AutoSignalConfigDoc" },
+      "description": "Cloud-synced backup of server Automated Signal Engine configuration."
+    },
+    "/users/{userId}/watchlist/{itemId}": {
+      "schema": { "$ref": "#/entities/WatchlistItemDoc" },
+      "description": "Real-time cross-device synced perpetual futures watchlist items."
+    },
+    "/users/{userId}/journal/{entryId}": {
+      "schema": { "$ref": "#/entities/JournalEntryDoc" },
+      "description": "Real-time cross-device synced research journal audit entries."
+    },
+    "/users/{userId}/paperTrades/{tradeId}": {
+      "schema": { "$ref": "#/entities/PaperTradeDoc" },
+      "description": "Real-time cross-device synced simulated paper trading ledger."
+    },
+    "/users/{userId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/PublishedSignalDoc" },
+      "description": "Cloud-synced automated research signals and closed-target lifecycle records for permanent Telegram Scorecard history."
+    },
+    "/users/{userId}/signalNotifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/SignalNotificationDoc" },
+      "description": "Cloud-synced 9-event Telegram broadcast delivery audit trail."
+    }
+  }
+}

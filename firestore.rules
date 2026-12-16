@@ -1,0 +1,399 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidExchange(ex) {
+      return ex is string && ex in ['binance', 'bybit', 'bitget', 'okx'];
+    }
+
+    function isValidTimeframe(tf) {
+      return tf is string && tf in ['5m', '15m', '1h', '4h', '1d'];
+    }
+
+    // 3. Entity Validation Blueprints (Anti-Update-Gap Helpers)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.photoURL is string && data.photoURL.size() <= 512
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidWorkspaceSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'defaultTimeframe', 'minMarketCapUsd', 'maxMarketCapUsd',
+          'minExchangeListings', 'riskRewardReference', 'testNotionalUsdt',
+          'maxSpreadBps', 'maxSlippageBps', 'minVisibleDepthUsdt',
+          'maxOrderBookAgeSec', 'maxAdverseFundingBps', 'alertCooldownSec',
+          'timezone', 'enabledExchanges', 'enabledAlertTypes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'defaultTimeframe', 'minMarketCapUsd', 'maxMarketCapUsd',
+          'minExchangeListings', 'riskRewardReference', 'testNotionalUsdt',
+          'maxSpreadBps', 'maxSlippageBps', 'minVisibleDepthUsdt',
+          'maxOrderBookAgeSec', 'maxAdverseFundingBps', 'alertCooldownSec',
+          'timezone', 'enabledExchanges', 'enabledAlertTypes', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidTimeframe(data.defaultTimeframe)
+        && data.minMarketCapUsd is number && data.minMarketCapUsd >= 0
+        && data.maxMarketCapUsd is number && data.maxMarketCapUsd >= data.minMarketCapUsd
+        && data.minExchangeListings is number && data.minExchangeListings >= 1 && data.minExchangeListings <= 4
+        && data.riskRewardReference is number && data.riskRewardReference >= 1 && data.riskRewardReference <= 5
+        && data.testNotionalUsdt is number && data.testNotionalUsdt > 0 && data.testNotionalUsdt <= 10000000
+        && data.maxSpreadBps is number && data.maxSpreadBps >= 0
+        && data.maxSlippageBps is number && data.maxSlippageBps >= 0
+        && data.minVisibleDepthUsdt is number && data.minVisibleDepthUsdt >= 0
+        && data.maxOrderBookAgeSec is number && data.maxOrderBookAgeSec >= 1
+        && data.maxAdverseFundingBps is number && data.maxAdverseFundingBps >= 0
+        && data.alertCooldownSec is number && data.alertCooldownSec >= 10 && data.alertCooldownSec <= 86400
+        && data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 64
+        && data.enabledExchanges is map && data.enabledExchanges.keys().size() <= 8
+        && data.enabledAlertTypes is map && data.enabledAlertTypes.keys().size() <= 16
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidAutoSignalConfig(data, userId) {
+      return data.keys().hasAll(['ownerId', 'configVersion', 'configHash', 'config', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'configVersion', 'configHash', 'config', 'createdAt', 'updatedAt'])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.configVersion is number && data.configVersion >= 1
+        && data.configHash is string && data.configHash.size() >= 1 && data.configHash.size() <= 64
+        && data.config is map && data.config.keys().size() <= 16
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidWatchlistItem(data, userId, itemId) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'canonicalAssetId', 'exchange', 'exchangeSymbol',
+          'timeframe', 'favourite', 'addedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'id', 'canonicalAssetId', 'exchange', 'exchangeSymbol',
+          'timeframe', 'favourite', 'addedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.id == itemId
+        && isValidId(data.id)
+        && data.canonicalAssetId is string && data.canonicalAssetId.size() >= 1 && data.canonicalAssetId.size() <= 24
+        && isValidExchange(data.exchange)
+        && data.exchangeSymbol is string && data.exchangeSymbol.size() >= 2 && data.exchangeSymbol.size() <= 40
+        && isValidTimeframe(data.timeframe)
+        && data.favourite is bool
+        && data.addedAt is string && data.addedAt.size() >= 10 && data.addedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidJournalEntry(data, userId, entryId) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'canonicalAssetId', 'exchange', 'exchangeSymbol',
+          'timeframe', 'analysisTimestamp', 'candidateSide', 'verifierResult',
+          'verificationId', 'notes', 'reviewStatus', 'reviewNotes',
+          'entryData', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'id', 'canonicalAssetId', 'exchange', 'exchangeSymbol',
+          'timeframe', 'analysisTimestamp', 'candidateSide', 'verifierResult',
+          'verificationId', 'notes', 'reviewStatus', 'reviewNotes',
+          'entryData', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.id == entryId
+        && isValidId(data.id)
+        && data.canonicalAssetId is string && data.canonicalAssetId.size() >= 1 && data.canonicalAssetId.size() <= 32
+        && isValidExchange(data.exchange)
+        && data.exchangeSymbol is string && data.exchangeSymbol.size() >= 2 && data.exchangeSymbol.size() <= 40
+        && isValidTimeframe(data.timeframe)
+        && data.analysisTimestamp is string && data.analysisTimestamp.size() >= 10 && data.analysisTimestamp.size() <= 40
+        && data.candidateSide in ['LONG', 'SHORT', 'NONE']
+        && data.verifierResult is string && data.verifierResult.size() >= 1 && data.verifierResult.size() <= 32
+        && data.verificationId is string && data.verificationId.size() >= 1 && data.verificationId.size() <= 128
+        && data.notes is string && data.notes.size() <= 2000
+        && data.reviewStatus in ['UNREVIEWED', 'CONFIRMED_HYPOTHESIS', 'INVALIDATED', 'ARCHIVED']
+        && data.reviewNotes is string && data.reviewNotes.size() <= 2000
+        && data.entryData is map && data.entryData.keys().size() <= 32
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidPaperTrade(data, userId, tradeId) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'canonicalAssetId', 'exchange', 'exchangeSymbol',
+          'timeframe', 'direction', 'outcome', 'execution_enabled',
+          'tradeData', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'id', 'canonicalAssetId', 'exchange', 'exchangeSymbol',
+          'timeframe', 'direction', 'outcome', 'execution_enabled',
+          'tradeData', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.id == tradeId
+        && isValidId(data.id)
+        && data.canonicalAssetId is string && data.canonicalAssetId.size() >= 1 && data.canonicalAssetId.size() <= 32
+        && isValidExchange(data.exchange)
+        && data.exchangeSymbol is string && data.exchangeSymbol.size() >= 2 && data.exchangeSymbol.size() <= 40
+        && isValidTimeframe(data.timeframe)
+        && data.direction in ['LONG', 'SHORT']
+        && data.outcome in ['OPEN', 'WIN', 'LOSS', 'BREAKEVEN']
+        && data.execution_enabled == false
+        && data.tradeData is map && data.tradeData.keys().size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidPublishedSignal(data, userId, signalId) {
+      return data.keys().hasAll([
+          'ownerId', 'signalId', 'canonicalAssetId', 'preferredExchange',
+          'timeframe', 'direction', 'state', 'publishedAt',
+          'signal_approved', 'execution_enabled', 'signalData',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'signalId', 'canonicalAssetId', 'preferredExchange',
+          'timeframe', 'direction', 'state', 'publishedAt',
+          'signal_approved', 'execution_enabled', 'signalData',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.signalId == signalId
+        && isValidId(data.signalId)
+        && data.canonicalAssetId is string && data.canonicalAssetId.size() >= 1 && data.canonicalAssetId.size() <= 24
+        && isValidExchange(data.preferredExchange)
+        && isValidTimeframe(data.timeframe)
+        && data.direction in ['LONG', 'SHORT']
+        && data.state is string && data.state.size() >= 1 && data.state.size() <= 32
+        && data.publishedAt is string && data.publishedAt.size() >= 10 && data.publishedAt.size() <= 40
+        && data.signal_approved == false
+        && data.execution_enabled == false
+        && data.signalData is map && data.signalData.keys().size() <= 48
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSignalNotification(data, userId, notificationId) {
+      return data.keys().hasAll([
+          'ownerId', 'notificationId', 'eventType', 'signalId',
+          'deliveryChannel', 'deliveryStatus', 'isTest',
+          'signal_approved', 'execution_enabled', 'notificationData',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'notificationId', 'eventType', 'signalId',
+          'deliveryChannel', 'deliveryStatus', 'isTest',
+          'signal_approved', 'execution_enabled', 'notificationData',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.notificationId == notificationId
+        && isValidId(data.notificationId)
+        && data.eventType is string && data.eventType.size() >= 1 && data.eventType.size() <= 40
+        && data.signalId is string && data.signalId.size() <= 128
+        && data.deliveryChannel in ['TELEGRAM', 'INTERNAL_LOG']
+        && data.deliveryStatus is string && data.deliveryStatus.size() >= 1 && data.deliveryStatus.size() <= 40
+        && data.isTest is bool
+        && data.signal_approved == false
+        && data.execution_enabled == false
+        && data.notificationData is map && data.notificationData.keys().size() <= 30
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    // 4. Collection & Document Rules
+    match /users/{userId}/private/profile {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'updatedAt']);
+      allow list, delete: if false;
+    }
+
+    match /users/{userId}/workspace/settings {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidWorkspaceSettings(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidWorkspaceSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'defaultTimeframe', 'minMarketCapUsd', 'maxMarketCapUsd',
+          'minExchangeListings', 'riskRewardReference', 'testNotionalUsdt',
+          'maxSpreadBps', 'maxSlippageBps', 'minVisibleDepthUsdt',
+          'maxOrderBookAgeSec', 'maxAdverseFundingBps', 'alertCooldownSec',
+          'timezone', 'enabledExchanges', 'enabledAlertTypes', 'updatedAt'
+        ]);
+      allow list, delete: if false;
+    }
+
+    match /users/{userId}/workspace/autoSignalConfig {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidAutoSignalConfig(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidAutoSignalConfig(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'configVersion', 'configHash', 'config', 'updatedAt'
+        ]);
+      allow list, delete: if false;
+    }
+
+    match /users/{userId}/watchlist/{itemId} {
+      allow get: if isValidId(userId) && isValidId(itemId) && isVerifiedOwner(userId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) && isValidId(itemId)
+        && isVerifiedOwner(userId)
+        && isValidWatchlistItem(incoming(), userId, itemId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId) && isValidId(itemId)
+        && isVerifiedOwner(userId)
+        && isValidWatchlistItem(incoming(), userId, itemId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'exchange', 'exchangeSymbol', 'timeframe', 'favourite', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(itemId) && isVerifiedOwner(userId);
+    }
+
+    match /users/{userId}/journal/{entryId} {
+      allow get: if isValidId(userId) && isValidId(entryId) && isVerifiedOwner(userId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) && isValidId(entryId)
+        && isVerifiedOwner(userId)
+        && isValidJournalEntry(incoming(), userId, entryId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId) && isValidId(entryId)
+        && isVerifiedOwner(userId)
+        && isValidJournalEntry(incoming(), userId, entryId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'notes', 'reviewStatus', 'reviewNotes', 'entryData', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(entryId) && isVerifiedOwner(userId);
+    }
+
+    match /users/{userId}/paperTrades/{tradeId} {
+      allow get: if isValidId(userId) && isValidId(tradeId) && isVerifiedOwner(userId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) && isValidId(tradeId)
+        && isVerifiedOwner(userId)
+        && isValidPaperTrade(incoming(), userId, tradeId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId) && isValidId(tradeId)
+        && isVerifiedOwner(userId)
+        && isValidPaperTrade(incoming(), userId, tradeId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'outcome', 'tradeData', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(tradeId) && isVerifiedOwner(userId);
+    }
+
+    match /users/{userId}/signals/{signalId} {
+      allow get: if isValidId(userId) && isValidId(signalId) && isVerifiedOwner(userId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) && isValidId(signalId)
+        && isVerifiedOwner(userId)
+        && isValidPublishedSignal(incoming(), userId, signalId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId) && isValidId(signalId)
+        && isVerifiedOwner(userId)
+        && isValidPublishedSignal(incoming(), userId, signalId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().signalId == existing().signalId
+        && incoming().publishedAt == existing().publishedAt
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'state', 'signalData', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(signalId) && isVerifiedOwner(userId);
+    }
+
+    match /users/{userId}/signalNotifications/{notificationId} {
+      allow get: if isValidId(userId) && isValidId(notificationId) && isVerifiedOwner(userId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) && isValidId(notificationId)
+        && isVerifiedOwner(userId)
+        && isValidSignalNotification(incoming(), userId, notificationId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId) && isValidId(notificationId)
+        && isVerifiedOwner(userId)
+        && isValidSignalNotification(incoming(), userId, notificationId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().notificationId == existing().notificationId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'deliveryStatus', 'notificationData', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(notificationId) && isVerifiedOwner(userId);
+    }
+  }
+}

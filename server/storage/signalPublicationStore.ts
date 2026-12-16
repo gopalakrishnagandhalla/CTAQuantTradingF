@@ -16,6 +16,7 @@ import type {
   SignalStateTransition,
   SignalStoreSummary,
 } from '../../src/types/market.ts';
+import { realtimeEventBus } from '../realtime/eventBus.ts';
 import { DEFAULT_AUTO_SIGNAL_CONFIG, loadAutoSignalConfig } from './signalConfigStore.ts';
 
 const SIGNAL_DISCLAIMER =
@@ -164,13 +165,34 @@ export function expireStaleSignals(nowMs = Date.now()): {
   summary: SignalStoreSummary;
 } {
   const store = readStore();
+  const prevExpiredIds = new Set(store.signals.filter((s) => s.state === 'EXPIRED').map((s) => s.signalId));
   const expiredCount = applyExpirySweepInMemory(store, nowMs);
+  const summary = buildSummaryFromStore(store, nowMs);
   if (expiredCount > 0) {
     writeStore(store);
+    const emittedAt = new Date(nowMs).toISOString();
+    for (const sig of store.signals) {
+      if (sig.state === 'EXPIRED' && !prevExpiredIds.has(sig.signalId)) {
+        realtimeEventBus.emit({
+          type: 'signal:lifecycle',
+          data: {
+            signal: sig,
+            summary,
+            emittedAt,
+            signal_approved: false,
+            execution_enabled: false,
+          },
+        });
+      }
+    }
+    realtimeEventBus.emit({
+      type: 'scorecard:dirty',
+      data: { reason: 'signals_expired', emittedAt },
+    });
   }
   return {
     expiredCount,
-    summary: buildSummaryFromStore(store, nowMs),
+    summary,
   };
 }
 
@@ -565,6 +587,26 @@ export function publishPipelineRunSignals(
 
   writeStore(store);
 
+  const summary = buildSummaryFromStore(store, nowMs);
+  for (const sig of publishedSignals) {
+    realtimeEventBus.emit({
+      type: 'signal:published',
+      data: {
+        signal: sig,
+        summary,
+        emittedAt: processedAt,
+        signal_approved: false,
+        execution_enabled: false,
+      },
+    });
+  }
+  if (publishedSignals.length > 0 || expiredCount > 0) {
+    realtimeEventBus.emit({
+      type: 'scorecard:dirty',
+      data: { reason: 'pipeline_published', emittedAt: processedAt },
+    });
+  }
+
   return {
     pipelineRunId: run.pipelineRunId,
     processedAt,
@@ -747,6 +789,25 @@ export function applySignalLifecycleUpdate(params: {
   }
 
   writeStore(store);
+
+  if (params.transitions.length > 0) {
+    const summary = buildSummaryFromStore(store, Date.now());
+    realtimeEventBus.emit({
+      type: 'signal:lifecycle',
+      data: {
+        signal: target,
+        summary,
+        emittedAt: params.lastMonitoredAt,
+        signal_approved: false,
+        execution_enabled: false,
+      },
+    });
+    realtimeEventBus.emit({
+      type: 'scorecard:dirty',
+      data: { reason: `lifecycle_${target.state}`, emittedAt: params.lastMonitoredAt },
+    });
+  }
+
   return target;
 }
 
@@ -785,6 +846,21 @@ export function closePublishedSignalManually(
   });
 
   writeStore(store);
+  const summary = buildSummaryFromStore(store, nowMs);
+  realtimeEventBus.emit({
+    type: 'signal:lifecycle',
+    data: {
+      signal: target,
+      summary,
+      emittedAt: nowIso,
+      signal_approved: false,
+      execution_enabled: false,
+    },
+  });
+  realtimeEventBus.emit({
+    type: 'scorecard:dirty',
+    data: { reason: 'manual_close', emittedAt: nowIso },
+  });
   return { ok: true, signal: target };
 }
 
@@ -808,3 +884,105 @@ export function clearSignalPublicationStoreForTests(): void {
     fs.unlinkSync(filePath);
   }
 }
+
+export function getAllSignalsForCloudSnapshot(limit = MAX_STORED_SIGNALS): PublishedResearchSignal[] {
+  const store = readStore();
+  const clamped = Math.max(1, Math.min(MAX_STORED_SIGNALS, Math.round(limit)));
+  return store.signals.slice(0, clamped);
+}
+
+function isValidCloudSignalRecord(raw: unknown): raw is PublishedResearchSignal {
+  if (!raw || typeof raw !== 'object') return false;
+  const s = raw as Partial<PublishedResearchSignal>;
+  return (
+    typeof s.signalId === 'string' &&
+    s.signalId.length > 0 &&
+    typeof s.canonicalAssetId === 'string' &&
+    typeof s.preferredExchange === 'string' &&
+    typeof s.preferredSymbol === 'string' &&
+    typeof s.timeframe === 'string' &&
+    (s.direction === 'LONG' || s.direction === 'SHORT') &&
+    typeof s.state === 'string' &&
+    typeof s.publishedAt === 'string' &&
+    typeof s.updatedAt === 'string' &&
+    typeof s.referenceEntry === 'number' &&
+    Number.isFinite(s.referenceEntry) &&
+    typeof s.stopLossReference === 'number' &&
+    Number.isFinite(s.stopLossReference) &&
+    Array.isArray(s.targets)
+  );
+}
+
+export function restoreSignalsFromCloudSnapshot(incomingSignals: unknown[]): {
+  restoredCount: number;
+  upgradedCount: number;
+  totalCount: number;
+} {
+  if (!Array.isArray(incomingSignals) || incomingSignals.length === 0) {
+    const existing = readStore();
+    return { restoredCount: 0, upgradedCount: 0, totalCount: existing.signals.length };
+  }
+
+  const store = readStore();
+  const byId = new Map<string, PublishedResearchSignal>();
+  for (const sig of store.signals) {
+    byId.set(sig.signalId, sig);
+  }
+
+  let restoredCount = 0;
+  let upgradedCount = 0;
+
+  for (const candidate of incomingSignals.slice(0, MAX_STORED_SIGNALS)) {
+    if (!isValidCloudSignalRecord(candidate)) continue;
+
+    const normalized: PublishedResearchSignal = {
+      ...candidate,
+      stateHistory: Array.isArray(candidate.stateHistory) ? [...candidate.stateHistory] : [],
+      targets: candidate.targets.map((t) => ({ ...t })),
+      disclaimer: candidate.disclaimer || SIGNAL_DISCLAIMER,
+      signal_approved: false,
+      execution_enabled: false,
+    };
+
+    const existing = byId.get(normalized.signalId);
+    if (!existing) {
+      byId.set(normalized.signalId, normalized);
+      restoredCount += 1;
+      continue;
+    }
+
+    const cloudHistoryLen = normalized.stateHistory.length;
+    const localHistoryLen = Array.isArray(existing.stateHistory) ? existing.stateHistory.length : 0;
+    const cloudUpdatedMs = Date.parse(normalized.updatedAt);
+    const localUpdatedMs = Date.parse(existing.updatedAt);
+
+    const cloudIsNewer =
+      cloudHistoryLen > localHistoryLen ||
+      (cloudHistoryLen === localHistoryLen &&
+        Number.isFinite(cloudUpdatedMs) &&
+        (!Number.isFinite(localUpdatedMs) || cloudUpdatedMs > localUpdatedMs));
+
+    if (cloudIsNewer) {
+      byId.set(normalized.signalId, normalized);
+      upgradedCount += 1;
+    }
+  }
+
+  if (restoredCount > 0 || upgradedCount > 0) {
+    store.signals = Array.from(byId.values())
+      .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
+      .slice(0, MAX_STORED_SIGNALS);
+    writeStore(store);
+    realtimeEventBus.emit({
+      type: 'scorecard:dirty',
+      data: { reason: 'cloud_restore', emittedAt: new Date().toISOString() },
+    });
+  }
+
+  return {
+    restoredCount,
+    upgradedCount,
+    totalCount: store.signals.length,
+  };
+}
+

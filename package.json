@@ -10,22 +10,28 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/engines.test.ts tests/adapters.test.ts tests/phase3.test.ts tests/phase4.test.ts tests/phase5.test.ts tests/phase6.test.ts tests/phase7.test.ts tests/phaseB.test.ts tests/phaseC.test.ts tests/phaseD.test.ts tests/phaseE.test.ts tests/phaseF.test.ts tests/phaseG.test.ts tests/phaseH.test.ts tests/phaseI.test.ts tests/phaseJ.test.ts"
+    "test": "tsx --test tests/engines.test.ts tests/adapters.test.ts tests/phase3.test.ts tests/phase4.test.ts tests/phase5.test.ts tests/phase6.test.ts tests/phase7.test.ts tests/phaseB.test.ts tests/phaseC.test.ts tests/phaseD.test.ts tests/phaseE.test.ts tests/phaseF.test.ts tests/phaseG.test.ts tests/phaseH.test.ts tests/phaseI.test.ts tests/phaseJ.test.ts tests/cloudRestore.test.ts tests/realtimeWs.test.ts tests/performanceDigest.test.ts tests/signalReplay.test.ts"
   },
   "dependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^2.4.0",
     "@resvg/resvg-js": "^2.6.2",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
+    "eslint": "^10.17.0",
     "express": "^4.21.2",
+    "firebase": "^13.5.1",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "vite": "^8.3.0"
+    "vite": "^8.3.0",
+    "ws": "^8.23.3"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -34,6 +40,6 @@
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "vite-plugin-pwa": "^2.0.0"
   }
 }

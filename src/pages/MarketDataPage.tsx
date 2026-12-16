@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { CandlestickChart } from '../components/CandlestickChart.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
+import { useAppState } from '../context/AppContext.tsx';
 import {
   SUPPORTED_EXCHANGES,
   type ExchangeId,
@@ -19,6 +20,10 @@ import {
   formatUsdCompact,
   formatUtcIso,
 } from '../utils/format.ts';
+
+function extractCanonicalAsset(sym: string): string {
+  return sym.toUpperCase().trim().replace(/-?USDT(-SWAP)?$/, '');
+}
 
 interface MarketDataPageProps {
   initialExchange: ExchangeId;
@@ -42,6 +47,7 @@ export const MarketDataPage: React.FC<MarketDataPageProps> = ({
   settings,
   onOpenAnalysis,
 }) => {
+  const { liveTicks, wsConnectionState, subscribeMarketFeed } = useAppState();
   const [exchange, setExchange] = useState<ExchangeId>(initialExchange);
   const [symbol, setSymbol] = useState<string>(initialSymbol);
   const [timeframe, setTimeframe] = useState<Timeframe>(settings.defaultTimeframe);
@@ -77,14 +83,44 @@ export const MarketDataPage: React.FC<MarketDataPageProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialExchange, initialSymbol]);
 
+  // Subscribe active symbol & exchange to real-time WebSocket stream
+  useEffect(() => {
+    const targetExchange = bundle?.exchange ?? exchange;
+    const targetAsset = bundle?.contract?.canonicalAssetId ?? extractCanonicalAsset(bundle?.exchangeSymbol ?? symbol);
+    if (targetAsset) {
+      subscribeMarketFeed(targetAsset, targetExchange);
+    }
+  }, [bundle?.exchange, bundle?.exchangeSymbol, bundle?.contract?.canonicalAssetId, exchange, symbol, subscribeMarketFeed]);
+
+  const activeCanonical = bundle
+    ? bundle.contract?.canonicalAssetId ?? extractCanonicalAsset(bundle.exchangeSymbol)
+    : extractCanonicalAsset(symbol);
+  const liveTick = bundle ? liveTicks[`${bundle.exchange}:${activeCanonical}`] ?? null : null;
+  const effectiveLastPrice = liveTick?.lastPrice ?? bundle?.ticker?.lastPrice ?? null;
+  const effectiveBidPrice = liveTick?.bidPrice ?? bundle?.ticker?.bidPrice ?? null;
+  const effectiveAskPrice = liveTick?.askPrice ?? bundle?.ticker?.askPrice ?? null;
+  const effectiveSpreadBps = liveTick?.spreadBps ?? bundle?.ticker?.spreadBps ?? null;
+
   return (
     <div className="space-y-5">
       <div className="bg-[#0C1425] border border-[#1E2E4A] rounded p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h1 className="text-lg font-semibold text-slate-100">Multi-Exchange Public Market Data</h1>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-lg font-semibold text-slate-100">Multi-Exchange Public Market Data</h1>
+              {wsConnectionState === 'connected' && (
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-emerald-300">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  {liveTick
+                    ? liveTick.transport === 'WEBSOCKET'
+                      ? 'LIVE WS STREAM'
+                      : 'LIVE REST STREAM'
+                    : 'WS CONNECTED'}
+                </span>
+              )}
+            </div>
             <p className="text-xs text-slate-400">
-              On-demand REST snapshots only (WebSocket streaming planned for a future phase). Every value displays its exchange source and UTC/local timestamp.
+              Live WebSocket &amp; verified exchange ticks combined with REST depth, candles, funding, and open interest. Every value displays its exchange source and UTC/local timestamp.
             </p>
           </div>
           {bundle && (
@@ -184,21 +220,30 @@ export const MarketDataPage: React.FC<MarketDataPageProps> = ({
           {/* Ticker + Funding + OI Metrics */}
           <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-3 text-xs">
             <div className="bg-[#0C1425] border border-[#1E2E4A] rounded p-3">
-              <div className="text-slate-400">Last / Mark Price</div>
+              <div className="flex items-center justify-between gap-1 text-slate-400">
+                <span>Last / Mark Price</span>
+                {liveTick && (
+                  <span className="text-[10px] font-mono text-emerald-300">
+                    {liveTick.transport === 'WEBSOCKET' ? 'WS' : 'LIVE'}
+                  </span>
+                )}
+              </div>
               <div className="mt-1 text-lg font-semibold tabular text-slate-100">
-                {formatPrice(bundle.ticker?.lastPrice)}
+                {formatPrice(effectiveLastPrice)}
               </div>
               <div className="text-[11px] text-slate-400 tabular mt-1">
-                Mark: {formatPrice(bundle.ticker?.markPrice)} · Idx: {formatPrice(bundle.ticker?.indexPrice)}
+                {liveTick
+                  ? `Tick: ${formatTimestamp(liveTick.receivedAt, settings.timezone)}`
+                  : `Mark: ${formatPrice(bundle.ticker?.markPrice)} · Idx: ${formatPrice(bundle.ticker?.indexPrice)}`}
               </div>
             </div>
             <div className="bg-[#0C1425] border border-[#1E2E4A] rounded p-3">
               <div className="text-slate-400">Bid / Ask</div>
               <div className="mt-1 text-sm font-semibold tabular text-slate-100">
-                {formatPrice(bundle.ticker?.bidPrice)} / {formatPrice(bundle.ticker?.askPrice)}
+                {formatPrice(effectiveBidPrice)} / {formatPrice(effectiveAskPrice)}
               </div>
               <div className="text-[11px] text-slate-400 tabular mt-1">
-                Spread: {formatBps(bundle.ticker?.spreadBps)}
+                Spread: {formatBps(effectiveSpreadBps)}
               </div>
             </div>
             <div className="bg-[#0C1425] border border-[#1E2E4A] rounded p-3">

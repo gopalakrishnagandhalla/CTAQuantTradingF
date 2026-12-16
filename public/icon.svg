@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#080E1A" />
+  <rect x="20" y="20" width="472" height="472" rx="80" fill="#0C1425" stroke="#1E2E4A" stroke-width="8" />
+  <!-- Target crosshair ring -->
+  <circle cx="256" cy="256" r="148" fill="none" stroke="#1A2C4E" stroke-width="10" />
+  <circle cx="256" cy="256" r="110" fill="none" stroke="#14B8A6" stroke-opacity="0.28" stroke-width="4" stroke-dasharray="14 10" />
+  <!-- Bullish candlesticks -->
+  <line x1="168" y1="220" x2="168" y2="348" stroke="#64748B" stroke-width="10" stroke-linecap="round" />
+  <rect x="148" y="252" width="40" height="68" rx="6" fill="#38BDF8" />
+  <line x1="256" y1="168" x2="256" y2="330" stroke="#94A3B8" stroke-width="10" stroke-linecap="round" />
+  <rect x="236" y="198" width="40" height="96" rx="6" fill="#14B8A6" />
+  <line x1="344" y1="124" x2="344" y2="280" stroke="#A7F3D0" stroke-width="10" stroke-linecap="round" />
+  <rect x="324" y="152" width="40" height="92" rx="6" fill="#34D399" />
+  <!-- Target level line -->
+  <line x1="128" y1="152" x2="384" y2="152" stroke="#34D399" stroke-width="6" stroke-dasharray="10 8" stroke-linecap="round" />
+</svg>

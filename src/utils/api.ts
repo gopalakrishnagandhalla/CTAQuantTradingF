@@ -15,6 +15,8 @@ import type {
   CanonicalInstrumentMap,
   DatabaseHealthReport,
   DeploymentConfigSummary,
+  DigestDispatchResult,
+  DigestPeriod,
   DiscoveredAsset,
   ExchangeId,
   FullAnalysisReport,
@@ -27,6 +29,7 @@ import type {
   NormalizedContract,
   PaperTrade,
   PaperTradeUnrealizedSnapshot,
+  PerformanceDigestReport,
   PrimaryTimeframe,
   ProviderFailureEvent,
   ProviderHealthMetric,
@@ -40,6 +43,7 @@ import type {
   SignalNotificationRecord,
   SignalNotificationsResponse,
   SignalPublicationAuditRecord,
+  SignalReplayReport,
   SignalStoreSummary,
   StoredAutoSignalConfig,
   StrategyEvaluationResult,
@@ -604,6 +608,12 @@ export const api = {
       execution_enabled: false;
     }>(baseUrl, `/signals/published/${encodeURIComponent(signalId)}`),
 
+  getSignalReplay: (baseUrl: string, signalId: string) =>
+    apiRequest<SignalReplayReport>(
+      baseUrl,
+      `/signals/published/${encodeURIComponent(signalId)}/replay`
+    ),
+
   getSignalPublicationAudit: (
     baseUrl: string,
     params?: { outcome?: SignalPublicationAuditRecord['outcome']; limit?: number }
@@ -743,4 +753,106 @@ export const api = {
     const suffix = q.toString() ? `?${q.toString()}` : '';
     return apiRequest<TelegramSignalScorecardReport>(baseUrl, `/signals/scorecard${suffix}`);
   },
+
+  getPerformanceDigestPreview: (
+    baseUrl: string,
+    params?: {
+      period?: DigestPeriod;
+      scope?: TelegramScorecardScope;
+      riskPerSignalUsdt?: number;
+    }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.period) q.set('period', params.period);
+    if (params?.scope) q.set('scope', params.scope);
+    if (params?.riskPerSignalUsdt !== undefined) {
+      q.set('riskPerSignalUsdt', String(params.riskPerSignalUsdt));
+    }
+    const suffix = q.toString() ? `?${q.toString()}` : '';
+    return apiRequest<PerformanceDigestReport>(baseUrl, `/signals/digest/preview${suffix}`);
+  },
+
+  getPerformanceDigestCardUrl: (
+    baseUrl: string,
+    params?: {
+      period?: DigestPeriod;
+      scope?: TelegramScorecardScope;
+      riskPerSignalUsdt?: number;
+      isTest?: boolean;
+      cacheBust?: number;
+    }
+  ) => {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const q = new URLSearchParams();
+    q.set('period', params?.period ?? 'DAILY');
+    if (params?.scope) q.set('scope', params.scope);
+    if (params?.riskPerSignalUsdt !== undefined) {
+      q.set('riskPerSignalUsdt', String(params.riskPerSignalUsdt));
+    }
+    if (params?.isTest) q.set('isTest', 'true');
+    if (params?.cacheBust !== undefined) q.set('_t', String(params.cacheBust));
+    return `${cleanBase}/api/signals/digest/card.png?${q.toString()}`;
+  },
+
+  sendPerformanceDigest: (
+    baseUrl: string,
+    payload: {
+      period: DigestPeriod;
+      scope?: TelegramScorecardScope;
+      riskPerSignalUsdt?: number;
+      deliverTelegram?: boolean;
+      isTest?: boolean;
+    }
+  ) =>
+    apiRequest<DigestDispatchResult>(baseUrl, '/signals/digest/send', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Cloud Database Snapshot & Non-Destructive Restore
+  getCloudSnapshot: (baseUrl: string) =>
+    apiRequest<{
+      signals: PublishedResearchSignal[];
+      notifications: SignalNotificationRecord[];
+      paperTrades: PaperTrade[];
+      autoSignalConfig: StoredAutoSignalConfig;
+      hasCustomAutoSignalConfig: boolean;
+      serverSnapshotAt: string;
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, '/cloud/snapshot'),
+
+  restoreCloudSnapshot: (
+    baseUrl: string,
+    payload: {
+      signals?: PublishedResearchSignal[];
+      notifications?: SignalNotificationRecord[];
+      paperTrades?: PaperTrade[];
+      autoSignalConfig?: StoredAutoSignalConfig | null;
+    }
+  ) =>
+    apiRequest<{
+      restored: {
+        signals: { restoredCount: number; upgradedCount: number; totalCount: number };
+        notifications: { restoredCount: number; upgradedCount: number; totalCount: number };
+        paperTrades: { restoredCount: number; upgradedCount: number; totalCount: number };
+        autoSignalConfigRestored: boolean;
+      };
+      snapshot: {
+        signals: PublishedResearchSignal[];
+        notifications: SignalNotificationRecord[];
+        paperTrades: PaperTrade[];
+        autoSignalConfig: StoredAutoSignalConfig;
+        hasCustomAutoSignalConfig: boolean;
+        serverSnapshotAt: string;
+        signal_approved: false;
+        execution_enabled: false;
+      };
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, '/cloud/restore', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
+

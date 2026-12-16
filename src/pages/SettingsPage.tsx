@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, Plus, RotateCcw, Save, Sliders, X } from 'lucide-react';
+import { Activity, Cloud, CloudOff, LogIn, LogOut, Plus, RefreshCw, RotateCcw, Save, Sliders, X } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
+import { useAppState } from '../context/AppContext.tsx';
+import { useFirebaseAuth } from '../context/FirebaseAuthContext.tsx';
+import { saveCloudAutoSignalConfig } from '../services/cloudSync.ts';
 import {
   EXCHANGE_LABELS,
   SUPPORTED_EXCHANGES,
@@ -56,6 +59,7 @@ const SIGNAL_ALERT_EVENT_LABELS: Record<SignalAlertEventType, string> = {
   SIGNAL_EXPIRED: 'Signal expired',
   SCANNER_FAILURE: 'Scanner failure',
   DATA_QUALITY_FAILURE: 'Data-quality failure',
+  PERFORMANCE_DIGEST: 'Performance digest summary card',
 };
 const ALERT_TYPE_LABELS: Record<AlertType, string> = {
   NEW_RESEARCH_CANDIDATE: 'New research candidate',
@@ -69,8 +73,19 @@ const ALERT_TYPE_LABELS: Record<AlertType, string> = {
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) => {
   const [activeTab, setActiveTab] = useState<'SIGNAL_ENGINE' | 'WORKSPACE'>('SIGNAL_ENGINE');
+  const { user, authReady, signingIn, cloudStatus, lastCloudSyncAt, signInWithGoogle, signOutCloud } =
+    useFirebaseAuth();
+  const {
+    watchlist,
+    journal,
+    paperTrades,
+    cloudSignals,
+    cloudNotifications,
+    lastSyncSummary,
+    syncCloudNow,
+  } = useAppState();
 
-  // Workspace (browser-local) settings state
+  // Workspace settings state
   const [draft, setDraft] = useState<UserSettings>(settings);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -78,7 +93,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
   const [testingApi, setTestingApi] = useState(false);
   const [apiTestResult, setApiTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
-  // Automated Signal Engine (server-persisted) config state
+  // Automated Signal Engine (server-persisted + cloud-backed) config state
   const [storedSignalCfg, setStoredSignalCfg] = useState<StoredAutoSignalConfig | null>(null);
   const [signalDraft, setSignalDraft] = useState<AutoSignalConfig | null>(null);
   const [signalLoading, setSignalLoading] = useState(false);
@@ -87,6 +102,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
   const [signalError, setSignalError] = useState<string | null>(null);
   const [newWatchlistCoin, setNewWatchlistCoin] = useState('');
   const [confirmSignalReset, setConfirmSignalReset] = useState(false);
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
 
   const loadSignalConfig = async () => {
     setSignalLoading(true);
@@ -115,10 +134,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
     setSignalSavedMsg(null);
     try {
       const updated = await api.saveSignalConfig(settings.apiBaseUrl, signalDraft);
+      if (user?.uid) {
+        void saveCloudAutoSignalConfig(user.uid, updated).catch(() => {});
+      }
       setStoredSignalCfg(updated);
       setSignalDraft(updated.config);
       setSignalSavedMsg(
-        `Automated Signal Engine configuration saved to server (v${updated.configVersion} · hash ${updated.configHash}).`
+        `Automated Signal Engine configuration saved${user ? ' to server & cloud' : ' to server'} (v${updated.configVersion} · hash ${updated.configHash}).`
       );
       setTimeout(() => setSignalSavedMsg(null), 4000);
     } catch (err: unknown) {
@@ -134,6 +156,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
     setSignalError(null);
     try {
       const reset = await api.resetSignalConfig(settings.apiBaseUrl);
+      if (user?.uid) {
+        void saveCloudAutoSignalConfig(user.uid, reset).catch(() => {});
+      }
       setStoredSignalCfg(reset);
       setSignalDraft(reset.config);
       setSignalSavedMsg(`Restored default signal engine configuration (v${reset.configVersion} · ${reset.configHash}).`);
@@ -241,7 +266,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
         <div>
           <h1 className="text-lg font-semibold text-slate-100">Platform &amp; Automated Signal Engine Settings</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Configure validated server-persisted signal strategy parameters (scanning, 10-condition strategy rules, execution-quality filters, risk &amp; notifications) and browser-local display preferences.
+            Configure validated signal strategy parameters (scanning, 10-condition strategy rules, execution-quality filters, risk &amp; notifications) and cross-device cloud sync preferences.
           </p>
         </div>
         <div className="flex items-center gap-2 text-xs">
@@ -272,6 +297,91 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
           </div>
         </div>
       </div>
+
+      {/* ALWAYS-ON CLOUD DATABASE & CROSS-DEVICE SYNC PANEL */}
+      <section className="bg-[#0C1425] border border-[#1E2E4A] rounded p-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-1 min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            {cloudStatus === 'offline' || cloudStatus === 'error' ? (
+              <CloudOff className="w-4 h-4 text-rose-400 shrink-0" />
+            ) : (
+              <Cloud className="w-4 h-4 text-teal-400 shrink-0" />
+            )}
+            <h2 className="text-sm font-semibold text-slate-100">Always-On Cloud Database &amp; Cross-Device Sync</h2>
+            <StatusBadge
+              label={
+                user
+                  ? cloudStatus === 'synced'
+                    ? 'CLOUD SYNCED'
+                    : cloudStatus === 'syncing'
+                      ? 'SYNCING'
+                      : cloudStatus === 'offline'
+                        ? 'OFFLINE'
+                        : 'SYNC READY'
+                  : 'LOCAL ONLY'
+              }
+              tone={
+                user
+                  ? cloudStatus === 'error' || cloudStatus === 'offline'
+                    ? 'fail'
+                    : cloudStatus === 'syncing'
+                      ? 'warn'
+                      : 'pass'
+                  : 'neutral'
+              }
+            />
+          </div>
+          {user ? (
+            <p className="text-xs text-slate-300">
+              Signed in as <span className="font-medium text-teal-300">{user.displayName ?? user.email}</span>
+              {user.email ? ` (${user.email})` : ''} · Cloud records:{' '}
+              <span className="font-mono text-slate-200">
+                {cloudSignals.length} signals · {cloudNotifications.length} alerts · {watchlist.length} watchlist · {journal.length} journal · {paperTrades.length} paper trades
+              </span>
+              {lastCloudSyncAt ? ` · Last sync ${formatTimestamp(lastCloudSyncAt, settings.timezone)}` : ''}
+              {lastSyncSummary ? ` · ${lastSyncSummary}` : ''}
+            </p>
+          ) : (
+            <p className="text-xs text-slate-400">
+              Sign in with Google to permanently sync automated signals, Telegram alert history, paper trades, watchlists, and research journals to Cloud Firestore across devices and server restarts.
+            </p>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {user ? (
+            <>
+              <button
+                type="button"
+                onClick={() => void syncCloudNow()}
+                disabled={cloudStatus === 'syncing'}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#132038] hover:bg-[#1C2E52] disabled:opacity-50 border border-[#243656] text-teal-300 rounded cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${cloudStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                <span>{cloudStatus === 'syncing' ? 'Syncing...' : 'Sync Now'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void signOutCloud()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#132038] hover:bg-[#1C2E52] border border-[#243656] text-slate-300 rounded cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Sign Out</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={!authReady || signingIn}
+              onClick={() => void signInWithGoogle()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-slate-950 rounded cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span>{signingIn ? 'Signing In...' : 'Sign in with Google'}</span>
+            </button>
+          )}
+        </div>
+      </section>
 
       {/* TAB 1: SERVER-PERSISTED AUTOMATED SIGNAL ENGINE CONFIG (PHASE B) */}
       {activeTab === 'SIGNAL_ENGINE' && (

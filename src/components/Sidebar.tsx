@@ -22,6 +22,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { useFirebaseAuth } from '../context/FirebaseAuthContext.tsx';
 
 export type NavSectionId =
   | 'overview'
@@ -90,6 +91,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   mobileOpen,
   onCloseMobile,
 }) => {
+  const { user, cloudStatus } = useFirebaseAuth();
+
   const renderNav = (isMobile: boolean) => (
     <div className="flex flex-col h-full bg-[#0A1120] border-r border-[#1A2844]">
       <div className="flex items-center justify-between px-4 h-14 border-b border-[#1A2844] shrink-0">
@@ -160,9 +163,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </nav>
 
       {(!collapsed || isMobile) && (
-        <div className="px-4 py-3 border-t border-[#1A2844] text-[11px] text-slate-400 leading-snug shrink-0">
+        <div className="px-4 py-3 border-t border-[#1A2844] text-[11px] text-slate-400 leading-snug shrink-0 space-y-1">
           <div className="font-medium text-slate-300">Research-Only Mode</div>
-          <div className="mt-0.5 text-slate-500">Live execution disabled · No trading keys</div>
+          <div className="text-slate-500">Live execution disabled · No trading keys</div>
+          <div className="pt-1 border-t border-[#1A2844]/70 truncate">
+            {user ? (
+              <span className={cloudStatus === 'error' || cloudStatus === 'offline' ? 'text-rose-300' : 'text-emerald-300'}>
+                Cloud Sync: {user.email ?? 'Signed In'}
+              </span>
+            ) : (
+              <span className="text-slate-500">Local mode · Sign in for cloud sync</span>
+            )}
+          </div>
         </div>
       )}
     </div>

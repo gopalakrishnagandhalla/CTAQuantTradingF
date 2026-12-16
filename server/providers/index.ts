@@ -303,6 +303,10 @@ export async function fetchTickerForExchange(
 ): Promise<{
   markPrice: number | null;
   lastPrice: number | null;
+  bidPrice: number | null;
+  askPrice: number | null;
+  spreadBps: number | null;
+  exchangeTimestamp: number | null;
   fundingRate: number | null;
   source: string | null;
   fetchedAt: string;
@@ -318,6 +322,10 @@ export async function fetchTickerForExchange(
       return {
         markPrice: tRes.ticker?.markPrice ?? tRes.ticker?.lastPrice ?? null,
         lastPrice: tRes.ticker?.lastPrice ?? null,
+        bidPrice: tRes.ticker?.bidPrice ?? null,
+        askPrice: tRes.ticker?.askPrice ?? null,
+        spreadBps: tRes.ticker?.spreadBps ?? null,
+        exchangeTimestamp: tRes.ticker?.exchangeTimestamp ?? null,
         fundingRate: fRes.funding?.fundingRate ?? null,
         source: tRes.ticker?.source ?? null,
         fetchedAt: tRes.ticker?.fetchedAt ?? fetchedAt,
@@ -329,6 +337,10 @@ export async function fetchTickerForExchange(
       return {
         markPrice: res.ticker?.markPrice ?? res.ticker?.lastPrice ?? null,
         lastPrice: res.ticker?.lastPrice ?? null,
+        bidPrice: res.ticker?.bidPrice ?? null,
+        askPrice: res.ticker?.askPrice ?? null,
+        spreadBps: res.ticker?.spreadBps ?? null,
+        exchangeTimestamp: res.ticker?.exchangeTimestamp ?? null,
         fundingRate: res.funding?.fundingRate ?? null,
         source: res.ticker?.source ?? null,
         fetchedAt: res.ticker?.fetchedAt ?? fetchedAt,
@@ -340,6 +352,10 @@ export async function fetchTickerForExchange(
       return {
         markPrice: res.ticker?.markPrice ?? res.ticker?.lastPrice ?? null,
         lastPrice: res.ticker?.lastPrice ?? null,
+        bidPrice: res.ticker?.bidPrice ?? null,
+        askPrice: res.ticker?.askPrice ?? null,
+        spreadBps: res.ticker?.spreadBps ?? null,
+        exchangeTimestamp: res.ticker?.exchangeTimestamp ?? null,
         fundingRate: res.funding?.fundingRate ?? null,
         source: res.ticker?.source ?? null,
         fetchedAt: res.ticker?.fetchedAt ?? fetchedAt,
@@ -351,6 +367,10 @@ export async function fetchTickerForExchange(
       return {
         markPrice: res.ticker?.markPrice ?? res.ticker?.lastPrice ?? null,
         lastPrice: res.ticker?.lastPrice ?? null,
+        bidPrice: res.ticker?.bidPrice ?? null,
+        askPrice: res.ticker?.askPrice ?? null,
+        spreadBps: res.ticker?.spreadBps ?? null,
+        exchangeTimestamp: res.ticker?.exchangeTimestamp ?? null,
         fundingRate: res.funding?.fundingRate ?? null,
         source: res.ticker?.source ?? null,
         fetchedAt: res.ticker?.fetchedAt ?? fetchedAt,

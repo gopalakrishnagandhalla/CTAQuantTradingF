@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ArrowUpRight, PlayCircle, RefreshCw } from 'lucide-react';
 import type { NavSectionId } from '../components/Sidebar.tsx';
+import { TelegramDigestPanel } from '../components/TelegramDigestPanel.tsx';
 import { TelegramSignalScorecardWidget } from '../components/TelegramSignalScorecardWidget.tsx';
 import { ActionButton, ErrorBanner } from '../components/ui.tsx';
+import { useAppState } from '../context/AppContext.tsx';
 import {
   SUPPORTED_EXCHANGES,
   type AutomatedSignalPerformanceReport,
@@ -35,6 +37,7 @@ export const TelegramScorecardPage: React.FC<TelegramScorecardPageProps> = ({
   settings,
   onNavigate,
 }) => {
+  const { signalPushVersion, wsConnectionState } = useAppState();
   const [profile, setProfile] = useState<'ALL' | CandidateProfileTag>('ALL');
   const [direction, setDirection] = useState<'ALL' | 'LONG' | 'SHORT'>('ALL');
   const [timeframe, setTimeframe] = useState<'ALL' | PrimaryTimeframe>('ALL');
@@ -70,7 +73,7 @@ export const TelegramScorecardPage: React.FC<TelegramScorecardPageProps> = ({
 
   useEffect(() => {
     void loadBreakdowns();
-  }, [loadBreakdowns, refreshKey]);
+  }, [loadBreakdowns, refreshKey, signalPushVersion]);
 
   const handleRunLifecycleCheck = async () => {
     setRunningMonitor(true);
@@ -265,8 +268,22 @@ export const TelegramScorecardPage: React.FC<TelegramScorecardPageProps> = ({
             )}
           </div>
 
-          <div className="text-[11px] text-slate-500 font-mono">
-            Dataset: TELEGRAM_AUTOMATED_SIGNAL_SCORECARD · Segregated
+          <div className="flex items-center gap-3 text-[11px] font-mono">
+            <span className="text-slate-500">
+              Dataset: TELEGRAM_AUTOMATED_SIGNAL_SCORECARD · Segregated
+            </span>
+            <span
+              className={`inline-flex items-center gap-1.5 ${
+                wsConnectionState === 'connected' ? 'text-emerald-300' : 'text-amber-300'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  wsConnectionState === 'connected' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                }`}
+              />
+              {wsConnectionState === 'connected' ? 'Live WS Sync' : `WS ${wsConnectionState.toUpperCase()}`}
+            </span>
           </div>
         </div>
       </div>
@@ -299,6 +316,13 @@ export const TelegramScorecardPage: React.FC<TelegramScorecardPageProps> = ({
           exchange: exchange === 'ALL' ? undefined : exchange,
         }}
         onOpenSignalCenter={() => onNavigate('signal-center')}
+      />
+
+      {/* Automated Daily / Weekly Telegram Performance Digest */}
+      <TelegramDigestPanel
+        apiBaseUrl={settings.apiBaseUrl}
+        refreshKey={refreshKey}
+        onDigestDispatched={() => setRefreshKey((k) => k + 1)}
       />
 
       {/* Segmented Attribution Breakdowns */}

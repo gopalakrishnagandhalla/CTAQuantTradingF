@@ -7,6 +7,7 @@ import { classifyTelegramTargetId } from '../server/engines/alerts.ts';
 import { renderSignalChartPng } from '../server/engines/signalChartRenderer.ts';
 import {
   clearSignalNotificationsForTests,
+  dispatchAutomatedSignalNotification,
   dispatchLifecycleTransitionAlerts,
   dispatchPublishedSignalAlerts,
   dispatchSystemFailureAlert,
@@ -262,7 +263,7 @@ test('Phase I Signal Notifier: enforces research-only copy, filters promotional 
     assert.equal(lifeRecs.length, 5);
     assert.ok(lifeRecs.every((r) => r.deliveryStatus === 'DELIVERED'));
 
-    // 8 & 9: SCANNER_FAILURE & DATA_QUALITY_FAILURE
+    // 8, 9 & 10: SCANNER_FAILURE, DATA_QUALITY_FAILURE & PERFORMANCE_DIGEST
     const scanFail = await dispatchSystemFailureAlert({
       eventType: 'SCANNER_FAILURE',
       scopeKey: 'BOTH:15m',
@@ -279,14 +280,29 @@ test('Phase I Signal Notifier: enforces research-only copy, filters promotional 
       config: cfg,
       nowMs: t0 + 120_000,
     });
+    const digestNote = await dispatchAutomatedSignalNotification({
+      eventType: 'PERFORMANCE_DIGEST',
+      dedupeKey: 'DIGEST:DAILY:2026-06-20',
+      signalId: null,
+      canonicalAssetId: 'DAILY',
+      exchange: 'okx',
+      exchangeSymbol: 'DIGEST-DAILY',
+      timeframe: '1d',
+      direction: null,
+      headline: 'Synthetic daily performance digest',
+      details: ['Hit Rate: 75.0% | Net R: +2.00R'],
+      config: cfg,
+      nowMs: t0 + 120_000,
+    });
     assert.equal(scanFail.deliveryStatus, 'DELIVERED');
     assert.equal(dqFail.deliveryStatus, 'DELIVERED');
+    assert.equal(digestNote.deliveryStatus, 'DELIVERED');
 
-    assert.equal(sentMessages.length, 9);
+    assert.equal(sentMessages.length, 10);
 
     const listed = listSignalNotifications({ limit: 50 });
-    assert.equal(listed.summary.total, 9);
-    assert.equal(listed.summary.delivered, 9);
+    assert.equal(listed.summary.total, 10);
+    assert.equal(listed.summary.delivered, 10);
     for (const ev of ALL_SIGNAL_ALERT_EVENTS) {
       assert.equal(listed.summary.byEventType[ev as SignalAlertEventType], 1, `Expected 1 record for ${ev}`);
     }

@@ -17,6 +17,7 @@ import type {
 } from '../../src/types/market.ts';
 import { fetchCandlesForExchange } from '../providers/index.ts';
 import { redactSensitiveTokens, safeFetchJson } from '../providers/http.ts';
+import { realtimeEventBus } from '../realtime/eventBus.ts';
 import {
   ALL_SIGNAL_ALERT_EVENTS,
   DEFAULT_AUTO_SIGNAL_CONFIG,
@@ -114,6 +115,22 @@ function writeStore(store: PersistedSignalNotificationsStore): void {
   fs.renameSync(tmpPath, filePath);
 }
 
+function emitNotificationRealtime(
+  notification: SignalNotificationRecord,
+  notifications: SignalNotificationRecord[]
+): void {
+  realtimeEventBus.emit({
+    type: 'notification:created',
+    data: {
+      notification,
+      summary: buildSummary(notifications),
+      emittedAt: new Date().toISOString(),
+      signal_approved: false,
+      execution_enabled: false,
+    },
+  });
+}
+
 export function clearSignalNotificationsForTests(): void {
   const filePath = getStorePath();
   if (fs.existsSync(filePath)) {
@@ -170,6 +187,8 @@ function eventVisualBadge(eventType: SignalAlertEventType): { icon: string; labe
       return { icon: '⏳', label: 'SIGNAL ENTRY WINDOW EXPIRED' };
     case 'SCANNER_FAILURE':
       return { icon: '🚨', label: 'SCANNER WORKER ALERT' };
+    case 'PERFORMANCE_DIGEST':
+      return { icon: '📊', label: 'TELEGRAM PERFORMANCE DIGEST' };
     case 'DATA_QUALITY_FAILURE':
     default:
       return { icon: '🛡️', label: 'DATA QUALITY GATE ALERT' };
@@ -469,6 +488,7 @@ export async function dispatchAutomatedSignalNotification(
     );
     store.notifications.unshift(rec);
     writeStore(store);
+    emitNotificationRealtime(rec, store.notifications);
     return rec;
   }
 
@@ -487,6 +507,7 @@ export async function dispatchAutomatedSignalNotification(
       );
       store.notifications.unshift(rec);
       writeStore(store);
+      emitNotificationRealtime(rec, store.notifications);
       return rec;
     }
     store.dedupeLedger[input.dedupeKey] = { sentAtMs: nowMs, cooldownMs: dedupeWindowMs };
@@ -499,6 +520,7 @@ export async function dispatchAutomatedSignalNotification(
     const rec = makeBaseRecord('INTERNAL_LOG', 'LOGGED_TELEGRAM_OFF', 1, nowIso, null);
     store.notifications.unshift(rec);
     writeStore(store);
+    emitNotificationRealtime(rec, store.notifications);
     return rec;
   }
 
@@ -513,6 +535,7 @@ export async function dispatchAutomatedSignalNotification(
     );
     store.notifications.unshift(rec);
     writeStore(store);
+    emitNotificationRealtime(rec, store.notifications);
     return rec;
   }
 
@@ -531,6 +554,7 @@ export async function dispatchAutomatedSignalNotification(
   );
   store.notifications.unshift(rec);
   writeStore(store);
+  emitNotificationRealtime(rec, store.notifications);
   return rec;
 }
 
@@ -898,6 +922,7 @@ export async function retrySignalNotification(
   };
   store.notifications[idx] = updated;
   writeStore(store);
+  emitNotificationRealtime(updated, store.notifications);
   return updated;
 }
 
@@ -976,3 +1001,105 @@ export function listSignalNotifications(options?: {
     execution_enabled: false,
   };
 }
+
+export function getAllSignalNotificationsForCloudSnapshot(limit = 200): SignalNotificationRecord[] {
+  const store = readStore();
+  const clamped = Math.max(1, Math.min(MAX_SIGNAL_NOTIFICATIONS, Math.round(limit)));
+  return store.notifications.slice(0, clamped);
+}
+
+function isValidCloudNotificationRecord(raw: unknown): raw is SignalNotificationRecord {
+  if (!raw || typeof raw !== 'object') return false;
+  const n = raw as Partial<SignalNotificationRecord>;
+  return (
+    typeof n.notificationId === 'string' &&
+    n.notificationId.length > 0 &&
+    typeof n.eventType === 'string' &&
+    typeof n.dedupeKey === 'string' &&
+    (n.deliveryChannel === 'TELEGRAM' || n.deliveryChannel === 'INTERNAL_LOG') &&
+    typeof n.deliveryStatus === 'string' &&
+    typeof n.createdAt === 'string' &&
+    typeof n.message === 'string'
+  );
+}
+
+export function restoreSignalNotificationsFromCloudSnapshot(incoming: unknown[]): {
+  restoredCount: number;
+  upgradedCount: number;
+  totalCount: number;
+} {
+  if (!Array.isArray(incoming) || incoming.length === 0) {
+    const existing = readStore();
+    return { restoredCount: 0, upgradedCount: 0, totalCount: existing.notifications.length };
+  }
+
+  const store = readStore();
+  const byId = new Map<string, SignalNotificationRecord>();
+  for (const n of store.notifications) {
+    byId.set(n.notificationId, n);
+  }
+
+  let restoredCount = 0;
+  let upgradedCount = 0;
+  const nowMs = Date.now();
+
+  for (const raw of incoming.slice(0, MAX_SIGNAL_NOTIFICATIONS)) {
+    if (!isValidCloudNotificationRecord(raw)) continue;
+
+    const normalized: SignalNotificationRecord = {
+      ...raw,
+      researchOnly: true,
+      signal_approved: false,
+      execution_enabled: false,
+    };
+
+    const existing = byId.get(normalized.notificationId);
+    if (!existing) {
+      byId.set(normalized.notificationId, normalized);
+      restoredCount += 1;
+    } else {
+      const cloudDeliveredUpgrade =
+        normalized.deliveryStatus === 'DELIVERED' && existing.deliveryStatus !== 'DELIVERED';
+      const cloudMoreAttempts = (normalized.attempts ?? 0) > (existing.attempts ?? 0);
+      const cloudAttemptMs = normalized.lastAttemptAt ? Date.parse(normalized.lastAttemptAt) : 0;
+      const localAttemptMs = existing.lastAttemptAt ? Date.parse(existing.lastAttemptAt) : 0;
+
+      if (cloudDeliveredUpgrade || cloudMoreAttempts || cloudAttemptMs > localAttemptMs) {
+        byId.set(normalized.notificationId, normalized);
+        upgradedCount += 1;
+      }
+    }
+
+    // Hydrate dedupe ledger for recent non-test notifications so restored events are not re-sent after server restart
+    if (
+      !normalized.isTest &&
+      normalized.dedupeKey &&
+      (normalized.deliveryStatus === 'DELIVERED' || normalized.deliveryStatus === 'LOGGED_TELEGRAM_OFF')
+    ) {
+      const createdMs = Date.parse(normalized.createdAt);
+      if (Number.isFinite(createdMs) && nowMs - createdMs < SIGNAL_EVENT_DEDUPE_MS) {
+        const currentDedupe = store.dedupeLedger[normalized.dedupeKey];
+        if (!currentDedupe || currentDedupe.sentAtMs < createdMs) {
+          store.dedupeLedger[normalized.dedupeKey] = {
+            sentAtMs: createdMs,
+            cooldownMs: SIGNAL_EVENT_DEDUPE_MS,
+          };
+        }
+      }
+    }
+  }
+
+  if (restoredCount > 0 || upgradedCount > 0) {
+    store.notifications = Array.from(byId.values())
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, MAX_SIGNAL_NOTIFICATIONS);
+    writeStore(store);
+  }
+
+  return {
+    restoredCount,
+    upgradedCount,
+    totalCount: store.notifications.length,
+  };
+}
+

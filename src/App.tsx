@@ -1,7 +1,10 @@
 import React, { useState } from 'react';
+import { MobileBottomNav } from './components/MobileBottomNav.tsx';
+import { OfflineIndicator } from './components/PWAControls.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { AppProvider, useAppState } from './context/AppContext.tsx';
+import { FirebaseAuthProvider, useFirebaseAuth } from './context/FirebaseAuthContext.tsx';
 import { AnalysisLabPage } from './pages/AnalysisLabPage.tsx';
 import { AlertsPage } from './pages/AlertsPage.tsx';
 import { AutomatedSignalCenterPage } from './pages/AutomatedSignalCenterPage.tsx';
@@ -21,6 +24,20 @@ import { SystemStatusPage } from './pages/SystemStatusPage.tsx';
 import { TelegramScorecardPage } from './pages/TelegramScorecardPage.tsx';
 import { WatchlistPage } from './pages/WatchlistPage.tsx';
 
+function formatBoundaryMessage(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw) as { error?: string; operationType?: string; path?: string };
+    if (parsed && typeof parsed.error === 'string') {
+      const op = parsed.operationType ? ` (${parsed.operationType})` : '';
+      const path = parsed.path ? ` on ${parsed.path}` : '';
+      return `Cloud sync error${op}${path}: ${parsed.error}`;
+    }
+  } catch {
+    // plain message
+  }
+  return raw || 'Unexpected interface error';
+}
+
 class AppErrorBoundary extends React.Component<
   { children: React.ReactNode },
   { hasError: boolean; message: string }
@@ -31,7 +48,10 @@ class AppErrorBoundary extends React.Component<
   }
 
   static getDerivedStateFromError(error: Error) {
-    return { hasError: true, message: error.message || 'Unexpected interface error' };
+    return {
+      hasError: true,
+      message: formatBoundaryMessage(error.message || 'Unexpected interface error'),
+    };
   }
 
   render() {
@@ -40,7 +60,7 @@ class AppErrorBoundary extends React.Component<
         <div className="min-h-screen bg-[#080E1A] text-slate-100 flex items-center justify-center p-6">
           <div className="max-w-md w-full bg-[#0C1425] border border-rose-500/40 rounded p-5 space-y-3">
             <h1 className="text-base font-semibold text-rose-300">Terminal View Error</h1>
-            <p className="text-xs text-slate-300">{this.state.message}</p>
+            <p className="text-xs text-slate-300 leading-relaxed">{this.state.message}</p>
             <button
               type="button"
               onClick={() => this.setState({ hasError: false, message: '' })}
@@ -59,6 +79,7 @@ class AppErrorBoundary extends React.Component<
 function TerminalShell() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const { authError, clearAuthError } = useFirebaseAuth();
 
   const {
     activeSection,
@@ -120,10 +141,12 @@ function TerminalShell() {
     openInAnalysis,
     openInMarketData,
     openInCompare,
+    syncCloudNow,
   } = useAppState();
 
   const handleGlobalRefresh = () => {
     refreshSystemStatus();
+    void syncCloudNow();
     if (activeSection === 'discovery') fetchDiscovery(true);
     if (activeSection === 'futures-universe') fetchContracts(true);
     if (activeSection === 'instrument-mapping') fetchMappings(1, true);
@@ -149,7 +172,20 @@ function TerminalShell() {
           refreshing={systemLoading || discoveryLoading || contractsLoading || mappingLoading}
         />
 
-        <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
+        {authError && (
+          <div className="bg-rose-950/50 border-b border-rose-500/40 px-4 lg:px-6 py-2 flex items-center justify-between gap-3 text-xs text-rose-200">
+            <span>Cloud Authentication / Sync Notice: {authError}</span>
+            <button
+              type="button"
+              onClick={clearAuthError}
+              className="px-2 py-0.5 text-[11px] bg-rose-900/60 hover:bg-rose-800/70 border border-rose-500/40 rounded cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        <main className="flex-1 p-4 pb-16 lg:p-6 lg:pb-6 max-w-[1600px] w-full mx-auto">
           {activeSection === 'overview' && (
             <OverviewPage
               systemStatus={systemStatus}
@@ -364,6 +400,13 @@ function TerminalShell() {
           )}
         </main>
       </div>
+
+      <OfflineIndicator />
+      <MobileBottomNav
+        activeSection={activeSection}
+        onSelect={navigate}
+        onOpenMenu={() => setMobileMenuOpen(true)}
+      />
     </div>
   );
 }
@@ -371,9 +414,11 @@ function TerminalShell() {
 export default function App() {
   return (
     <AppErrorBoundary>
-      <AppProvider>
-        <TerminalShell />
-      </AppProvider>
+      <FirebaseAuthProvider>
+        <AppProvider>
+          <TerminalShell />
+        </AppProvider>
+      </FirebaseAuthProvider>
     </AppErrorBoundary>
   );
 }

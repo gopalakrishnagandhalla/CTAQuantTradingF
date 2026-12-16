@@ -35,6 +35,7 @@ export const ALL_SIGNAL_ALERT_EVENTS: SignalAlertEventType[] = [
   'SIGNAL_EXPIRED',
   'SCANNER_FAILURE',
   'DATA_QUALITY_FAILURE',
+  'PERFORMANCE_DIGEST',
 ];
 
 export const DEFAULT_AUTO_SIGNAL_CONFIG: AutoSignalConfig = {
@@ -93,6 +94,17 @@ export const DEFAULT_AUTO_SIGNAL_CONFIG: AutoSignalConfig = {
       SIGNAL_EXPIRED: true,
       SCANNER_FAILURE: true,
       DATA_QUALITY_FAILURE: true,
+      PERFORMANCE_DIGEST: true,
+    },
+    digest: {
+      dailyEnabled: false,
+      dailyHourUtc: 0,
+      weeklyEnabled: false,
+      weeklyDayUtc: 1,
+      weeklyHourUtc: 0,
+      riskPerSignalUsdt: 100,
+      scope: 'ALL_AUTOMATED',
+      includeZeroActivity: true,
     },
   },
 };
@@ -466,6 +478,57 @@ export function validateAutoSignalConfig(raw: unknown): {
       }
     }
   }
+  if (nt.digest && typeof nt.digest === 'object') {
+    const dg = nt.digest as Record<string, unknown>;
+    if (dg.dailyEnabled !== undefined) {
+      base.notifications.digest.dailyEnabled = Boolean(dg.dailyEnabled);
+    }
+    if (dg.dailyHourUtc !== undefined) {
+      const h = Number(dg.dailyHourUtc);
+      if (!Number.isInteger(h) || h < 0 || h > 23) {
+        errors.push('notifications.digest.dailyHourUtc must be an integer between 0 and 23');
+      } else {
+        base.notifications.digest.dailyHourUtc = h;
+      }
+    }
+    if (dg.weeklyEnabled !== undefined) {
+      base.notifications.digest.weeklyEnabled = Boolean(dg.weeklyEnabled);
+    }
+    if (dg.weeklyDayUtc !== undefined) {
+      const d = Number(dg.weeklyDayUtc);
+      if (!Number.isInteger(d) || d < 0 || d > 6) {
+        errors.push('notifications.digest.weeklyDayUtc must be an integer between 0 (Sun) and 6 (Sat)');
+      } else {
+        base.notifications.digest.weeklyDayUtc = d;
+      }
+    }
+    if (dg.weeklyHourUtc !== undefined) {
+      const wh = Number(dg.weeklyHourUtc);
+      if (!Number.isInteger(wh) || wh < 0 || wh > 23) {
+        errors.push('notifications.digest.weeklyHourUtc must be an integer between 0 and 23');
+      } else {
+        base.notifications.digest.weeklyHourUtc = wh;
+      }
+    }
+    if (dg.riskPerSignalUsdt !== undefined) {
+      const risk = Number(dg.riskPerSignalUsdt);
+      if (!Number.isFinite(risk) || risk < 10 || risk > 100_000) {
+        errors.push('notifications.digest.riskPerSignalUsdt must be between 10 and 100000');
+      } else {
+        base.notifications.digest.riskPerSignalUsdt = Math.round(risk * 100) / 100;
+      }
+    }
+    if (dg.scope !== undefined) {
+      if (dg.scope !== 'ALL_AUTOMATED' && dg.scope !== 'TELEGRAM_DELIVERED') {
+        errors.push('notifications.digest.scope must be ALL_AUTOMATED or TELEGRAM_DELIVERED');
+      } else {
+        base.notifications.digest.scope = dg.scope;
+      }
+    }
+    if (dg.includeZeroActivity !== undefined) {
+      base.notifications.digest.includeZeroActivity = Boolean(dg.includeZeroActivity);
+    }
+  }
 
   return {
     valid: errors.length === 0,
@@ -554,6 +617,15 @@ export function saveAutoSignalConfig(raw: unknown): {
           ? ((incomingObj.notifications as Record<string, unknown>).alertEvents as Record<string, unknown>)
           : {}),
       },
+      digest: {
+        ...current.config.notifications.digest,
+        ...(typeof incomingObj.notifications === 'object' &&
+        incomingObj.notifications &&
+        typeof (incomingObj.notifications as Record<string, unknown>).digest === 'object' &&
+        (incomingObj.notifications as Record<string, unknown>).digest
+          ? ((incomingObj.notifications as Record<string, unknown>).digest as Record<string, unknown>)
+          : {}),
+      },
     },
   };
 
@@ -591,3 +663,57 @@ export function resetAutoSignalConfig(): StoredAutoSignalConfig {
   writeStoredConfig(stored);
   return stored;
 }
+
+export function hasCustomSavedAutoSignalConfig(): boolean {
+  try {
+    return fs.existsSync(getConfigFilePath());
+  } catch {
+    return false;
+  }
+}
+
+export function restoreAutoSignalConfigFromCloud(incoming: unknown): {
+  restored: boolean;
+  stored: StoredAutoSignalConfig;
+} {
+  const current = loadAutoSignalConfig();
+  const hasLocalFile = hasCustomSavedAutoSignalConfig();
+
+  if (!incoming || typeof incoming !== 'object') {
+    return { restored: false, stored: current };
+  }
+
+  const candidate = incoming as Partial<StoredAutoSignalConfig>;
+  const rawConfig = candidate.config ?? incoming;
+  const validated = validateAutoSignalConfig(rawConfig);
+  if (!validated.valid) {
+    return { restored: false, stored: current };
+  }
+
+  const cloudVersion =
+    typeof candidate.configVersion === 'number' && Number.isFinite(candidate.configVersion)
+      ? Math.max(1, Math.round(candidate.configVersion))
+      : 1;
+  const cloudHash = computeAutoSignalConfigHash(validated.config);
+
+  const shouldRestore =
+    (!hasLocalFile && cloudHash !== current.configHash) ||
+    (cloudVersion > current.configVersion && cloudHash !== current.configHash);
+
+  if (!shouldRestore) {
+    return { restored: false, stored: current };
+  }
+
+  const stored: StoredAutoSignalConfig = {
+    config: validated.config,
+    configVersion: Math.max(cloudVersion, current.configVersion + 1),
+    configHash: cloudHash,
+    updatedAt: new Date().toISOString(),
+    storageType: 'SERVER_PERSISTENT',
+    executionEnabled: false,
+    signalApprovedDefault: false,
+  };
+  writeStoredConfig(stored);
+  return { restored: true, stored };
+}
+

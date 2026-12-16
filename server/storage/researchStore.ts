@@ -7,6 +7,7 @@ import type {
   PaperTradeUnrealizedSnapshot,
   PrimaryTimeframe,
 } from '../../src/types/market.ts';
+import { realtimeEventBus } from '../realtime/eventBus.ts';
 
 let customResearchDir: string | null = null;
 
@@ -185,6 +186,15 @@ export function createPaperTradeRecord(input: CreatePaperTradeInput): PaperTrade
   const existing = listPaperTrades();
   const next = [record, ...existing];
   atomicWriteJson(resolveStoreFile('paper-trades.json'), next);
+  realtimeEventBus.emit({
+    type: 'paper:updated',
+    data: {
+      trade: record,
+      action: 'CREATED',
+      emittedAt: new Date().toISOString(),
+      execution_enabled: false,
+    },
+  });
   return record;
 }
 
@@ -253,6 +263,15 @@ export function closePaperTradeRecord(params: {
 
   trades[idx] = updated;
   atomicWriteJson(resolveStoreFile('paper-trades.json'), trades);
+  realtimeEventBus.emit({
+    type: 'paper:updated',
+    data: {
+      trade: updated,
+      action: 'CLOSED',
+      emittedAt: new Date().toISOString(),
+      execution_enabled: false,
+    },
+  });
   return updated;
 }
 
@@ -286,6 +305,15 @@ export function updatePaperTradeJournal(
 
   trades[idx] = updated;
   atomicWriteJson(resolveStoreFile('paper-trades.json'), trades);
+  realtimeEventBus.emit({
+    type: 'paper:updated',
+    data: {
+      trade: updated,
+      action: 'JOURNAL_UPDATED',
+      emittedAt: new Date().toISOString(),
+      execution_enabled: false,
+    },
+  });
   return updated;
 }
 
@@ -404,3 +432,97 @@ export function getResearchStorageSummary(): {
     backtestRunCount: runs.length,
   };
 }
+
+function isValidCloudPaperTrade(raw: unknown): raw is PaperTrade {
+  if (!raw || typeof raw !== 'object') return false;
+  const t = raw as Partial<PaperTrade>;
+  return (
+    typeof t.id === 'string' &&
+    t.id.length > 0 &&
+    typeof t.canonicalAssetId === 'string' &&
+    typeof t.exchange === 'string' &&
+    typeof t.exchangeSymbol === 'string' &&
+    typeof t.timeframe === 'string' &&
+    (t.direction === 'LONG' || t.direction === 'SHORT') &&
+    typeof t.entryPrice === 'number' &&
+    Number.isFinite(t.entryPrice) &&
+    t.entryPrice > 0 &&
+    typeof t.stopLoss === 'number' &&
+    Number.isFinite(t.stopLoss) &&
+    t.stopLoss > 0 &&
+    typeof t.targetPrice === 'number' &&
+    Number.isFinite(t.targetPrice) &&
+    t.targetPrice > 0 &&
+    typeof t.positionSizeUsdt === 'number' &&
+    Number.isFinite(t.positionSizeUsdt) &&
+    t.positionSizeUsdt > 0 &&
+    typeof t.entryTimestamp === 'string'
+  );
+}
+
+export function restorePaperTradesFromCloudSnapshot(incoming: unknown[]): {
+  restoredCount: number;
+  upgradedCount: number;
+  totalCount: number;
+} {
+  if (!Array.isArray(incoming) || incoming.length === 0) {
+    const current = listPaperTrades();
+    return { restoredCount: 0, upgradedCount: 0, totalCount: current.length };
+  }
+
+  const current = listPaperTrades();
+  const byId = new Map<string, PaperTrade>();
+  for (const t of current) {
+    byId.set(t.id, t);
+  }
+
+  let restoredCount = 0;
+  let upgradedCount = 0;
+
+  for (const raw of incoming.slice(0, 250)) {
+    if (!isValidCloudPaperTrade(raw)) continue;
+    const normalized: PaperTrade = {
+      ...raw,
+      baseQuantity:
+        typeof raw.baseQuantity === 'number' && Number.isFinite(raw.baseQuantity)
+          ? raw.baseQuantity
+          : raw.positionSizeUsdt / raw.entryPrice,
+      storageType: 'SERVER_PERSISTENT',
+      execution_enabled: false,
+    };
+
+    const existing = byId.get(normalized.id);
+    if (!existing) {
+      byId.set(normalized.id, normalized);
+      restoredCount += 1;
+      continue;
+    }
+
+    const cloudClosedUpgrade = existing.outcome === 'OPEN' && normalized.outcome !== 'OPEN';
+    const cloudReviewedMs = normalized.reviewedAt ? Date.parse(normalized.reviewedAt) : 0;
+    const localReviewedMs = existing.reviewedAt ? Date.parse(existing.reviewedAt) : 0;
+    const cloudHasMoreJournal =
+      cloudReviewedMs > localReviewedMs ||
+      (!existing.reviewNotes && Boolean(normalized.reviewNotes)) ||
+      (!existing.lessonsLearned && Boolean(normalized.lessonsLearned));
+
+    if (cloudClosedUpgrade || cloudHasMoreJournal) {
+      byId.set(normalized.id, normalized);
+      upgradedCount += 1;
+    }
+  }
+
+  const next = Array.from(byId.values()).sort(
+    (a, b) => Date.parse(b.entryTimestamp) - Date.parse(a.entryTimestamp)
+  );
+  if (restoredCount > 0 || upgradedCount > 0) {
+    atomicWriteJson(resolveStoreFile('paper-trades.json'), next);
+  }
+
+  return {
+    restoredCount,
+    upgradedCount,
+    totalCount: next.length,
+  };
+}
+

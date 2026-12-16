@@ -16,8 +16,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import { AutomatedSignalPerformancePanel } from '../components/AutomatedSignalPerformancePanel.tsx';
+import { LiveSignalProximityBar } from '../components/LiveSignalProximityBar.tsx';
+import { TelegramDigestPanel } from '../components/TelegramDigestPanel.tsx';
 import { TelegramSignalScorecardWidget } from '../components/TelegramSignalScorecardWidget.tsx';
 import { ActionButton, ErrorBanner, TerminalCard } from '../components/ui.tsx';
+import { useAppState } from '../context/AppContext.tsx';
+import { useFirebaseAuth } from '../context/FirebaseAuthContext.tsx';
+import { saveCloudAutoSignalConfig } from '../services/cloudSync.ts';
 import type {
   ActiveSignalCooldown,
   AutomatedPipelineRunResult,
@@ -86,6 +91,7 @@ const SIGNAL_ALERT_EVENT_META: Array<{
   { id: 'SIGNAL_EXPIRED', label: 'Signal Expired', description: 'Entry window elapsed without triggering entry' },
   { id: 'SCANNER_FAILURE', label: 'Scanner Failure', description: 'Background scan worker cycle failed or threw an exception' },
   { id: 'DATA_QUALITY_FAILURE', label: 'Data Quality Failure', description: 'Candidate blocked due to missing or stale closed candles' },
+  { id: 'PERFORMANCE_DIGEST', label: 'Performance Digest Card', description: 'Scheduled daily / weekly Telegram Scorecard PNG summary card' },
 ];
 
 const SCAN_INTERVALS: Array<{ sec: ScanIntervalSec; label: string }> = [
@@ -149,6 +155,17 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
   onOpenAnalysis,
   onCompareAsset,
 }) => {
+  const { user } = useFirebaseAuth();
+  const {
+    syncCloudNow,
+    wsConnectionState,
+    liveTicks,
+    liveSignalsSnapshot,
+    signalPushVersion,
+    notificationPushVersion,
+    latestWorkerCycle,
+    subscribeMarketFeed,
+  } = useAppState();
   const [activeTab, setActiveTab] = useState<CenterTab>('signals');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -209,8 +226,10 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
   } | null>(null);
   const [auditFilter, setAuditFilter] = useState<'ALL' | SignalPublicationAuditRecord['outcome']>('ALL');
 
-  const refreshAll = useCallback(async () => {
-    setLoading(true);
+  const refreshAll = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+    }
     try {
       const [pubRes, audRes, pipeRes, monRes, workRes, cfgRes, ntfRes] = await Promise.all([
         api.getPublishedSignals(settings.apiBaseUrl, { limit: 100 }),
@@ -239,7 +258,9 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to load Automated Signal Center data');
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, [settings.apiBaseUrl]);
 
@@ -247,14 +268,52 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
     void refreshAll();
   }, [refreshAll]);
 
-  // Auto-refresh live signal feed every 20s while the backend scanner is scheduled
+  // Subscribe live exchange tickers for all currently active signals
   useEffect(() => {
-    if (!workerStatus?.schedulerActive) return;
+    for (const sig of signals) {
+      if (ACTIVE_STATE_SET.has(sig.state)) {
+        subscribeMarketFeed(sig.canonicalAssetId, sig.preferredExchange);
+      }
+    }
+  }, [signals, subscribeMarketFeed]);
+
+  // Apply instant WebSocket snapshot when signal lifecycle/publication pushes arrive
+  useEffect(() => {
+    if (liveSignalsSnapshot && liveSignalsSnapshot.length > 0) {
+      setSignals(liveSignalsSnapshot);
+    }
+  }, [liveSignalsSnapshot]);
+
+  // Auto-refresh seamlessly whenever the server pushes signal, notification, or worker cycle events
+  const lastHandledPushRef = useRef<{ sig: number; notif: number; cycleAt: string | null }>({
+    sig: signalPushVersion,
+    notif: notificationPushVersion,
+    cycleAt: latestWorkerCycle?.completedAt ?? null,
+  });
+  useEffect(() => {
+    const cycleAt = latestWorkerCycle?.completedAt ?? null;
+    if (
+      signalPushVersion !== lastHandledPushRef.current.sig ||
+      notificationPushVersion !== lastHandledPushRef.current.notif ||
+      (cycleAt && cycleAt !== lastHandledPushRef.current.cycleAt)
+    ) {
+      lastHandledPushRef.current = {
+        sig: signalPushVersion,
+        notif: notificationPushVersion,
+        cycleAt,
+      };
+      void refreshAll(true);
+    }
+  }, [signalPushVersion, notificationPushVersion, latestWorkerCycle, refreshAll]);
+
+  // Fallback polling only when WebSocket is disconnected while scanner is active
+  useEffect(() => {
+    if (!workerStatus?.schedulerActive || wsConnectionState === 'connected') return;
     const id = window.setInterval(() => {
-      void refreshAll();
+      void refreshAll(true);
     }, 20_000);
     return () => window.clearInterval(id);
-  }, [workerStatus?.schedulerActive, refreshAll]);
+  }, [workerStatus?.schedulerActive, wsConnectionState, refreshAll]);
 
   const filteredSignals = useMemo(() => {
     const query = assetSearch.trim().toUpperCase();
@@ -311,6 +370,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
         `Pipeline ${run.pipelineRunId} (${tf}) completed: ${run.evaluatedCount} evaluated · ${run.qualifiedCount} qualified · ${run.publication?.publishedCount ?? 0} newly published.`
       );
       await refreshAll();
+      void syncCloudNow();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Automated signal pipeline failed');
     } finally {
@@ -329,6 +389,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
         `Lifecycle monitor ${mon.monitorRunId}: checked ${mon.signalsChecked} active · ${mon.transitionsCount} transition(s) · ${mon.ambiguousCount} ambiguous · ${mon.expiredCount} expired.`
       );
       await refreshAll();
+      void syncCloudNow();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Signal lifecycle monitor failed');
     } finally {
@@ -347,6 +408,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
         `Worker cycle ${res.cycle.cycleId} finished (${res.cycle.status}) · evaluated ${res.cycle.evaluatedAssets} assets.`
       );
       await refreshAll();
+      void syncCloudNow();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Worker cycle trigger failed');
     } finally {
@@ -391,6 +453,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
       setCloseReason('');
       setNotice(`Signal ${signalId} archived cleanly to CLOSED.`);
       await refreshAll();
+      void syncCloudNow();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Manual signal archival close failed');
     } finally {
@@ -404,6 +467,9 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
     setNotice(null);
     try {
       const saved = await api.saveSignalConfig(settings.apiBaseUrl, nextConfig);
+      if (user?.uid) {
+        void saveCloudAutoSignalConfig(user.uid, saved).catch(() => {});
+      }
       setStoredConfig(saved);
       setDraftConfig(saved.config);
       setNotice(successMessage);
@@ -425,6 +491,9 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
     setError(null);
     try {
       const reset = await api.resetSignalConfig(settings.apiBaseUrl);
+      if (user?.uid) {
+        void saveCloudAutoSignalConfig(user.uid, reset).catch(() => {});
+      }
       setStoredConfig(reset);
       setDraftConfig(reset.config);
       setNotice(`Configuration reset to safe defaults (version ${reset.configVersion}).`);
@@ -484,6 +553,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
       );
       const ntfRes = await api.getSignalNotifications(settings.apiBaseUrl, { limit: 100 });
       setNotificationsData(ntfRes);
+      void syncCloudNow();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to dispatch test signal notification');
     } finally {
@@ -499,6 +569,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
       setNotice(`Retry for ${notificationId} completed: ${res.record.deliveryStatus}.`);
       const ntfRes = await api.getSignalNotifications(settings.apiBaseUrl, { limit: 100 });
       setNotificationsData(ntfRes);
+      void syncCloudNow();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Retry failed');
     } finally {
@@ -512,6 +583,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
       const res = await api.runSignalExpiryCheck(settings.apiBaseUrl);
       setNotice(`Expiry sweep completed: ${res.expiredCount} pre-entry signal(s) expired.`);
       await refreshAll();
+      void syncCloudNow();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Signal expiry check failed');
     }
@@ -572,6 +644,19 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                   </span>
                 </>
               )}
+              <span aria-hidden="true">·</span>
+              <span
+                className={`inline-flex items-center gap-1.5 font-mono ${
+                  wsConnectionState === 'connected' ? 'text-emerald-300' : 'text-amber-300'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    wsConnectionState === 'connected' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                  }`}
+                />
+                {wsConnectionState === 'connected' ? 'LIVE WS PUSH' : `WS ${wsConnectionState.toUpperCase()}`}
+              </span>
             </div>
           </div>
 
@@ -613,7 +698,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
               {!triggeringWorker && <Play className="w-3.5 h-3.5" />}
               Trigger Worker Cycle
             </ActionButton>
-            <ActionButton variant="ghost" onClick={refreshAll} loading={loading}>
+            <ActionButton variant="ghost" onClick={() => void refreshAll(false)} loading={loading}>
               {!loading && <RefreshCw className="w-3.5 h-3.5" />}
               Refresh
             </ActionButton>
@@ -695,7 +780,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
         </div>
       </div>
 
-      {error && <ErrorBanner title="Signal Center Error" message={error} onRetry={refreshAll} />}
+      {error && <ErrorBanner title="Signal Center Error" message={error} onRetry={() => void refreshAll(false)} />}
       {notice && (
         <div className="bg-[#0C1425] border border-teal-500/35 rounded px-4 py-2.5 text-xs text-teal-200 flex items-center justify-between gap-3">
           <span>{notice}</span>
@@ -831,6 +916,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                       <th className="py-2.5 px-3 font-medium text-right">Entry Zone</th>
                       <th className="py-2.5 px-3 font-medium text-right">Stop Ref</th>
                       <th className="py-2.5 px-3 font-medium text-right">T1 / T2 / T3</th>
+                      <th className="py-2.5 px-3 font-medium">Live Price &amp; T1–T3 / SL</th>
                       <th className="py-2.5 px-3 font-medium text-right">R:R</th>
                       <th className="py-2.5 px-3 font-medium">Published</th>
                     </tr>
@@ -838,6 +924,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                   <tbody className="divide-y divide-[#15223D]">
                     {filteredSignals.map((sig) => {
                       const isSelected = selectedSignal?.signalId === sig.signalId;
+                      const isActive = ACTIVE_STATE_SET.has(sig.state);
                       const t1 = sig.targets.find((t) => t.level === 'T1')?.price;
                       const t2 = sig.targets.find((t) => t.level === 'T2')?.price;
                       const t3 = sig.targets.find((t) => t.level === 'T3')?.price;
@@ -882,6 +969,21 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                           <td className="py-2.5 px-3 text-right font-mono tabular text-slate-300 whitespace-nowrap">
                             {t1 !== undefined ? formatPrice(t1) : '—'} / {t2 !== undefined ? formatPrice(t2) : '—'} /{' '}
                             {t3 !== undefined ? formatPrice(t3) : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            {isActive ? (
+                              <LiveSignalProximityBar signal={sig} liveTicks={liveTicks} compact />
+                            ) : (
+                              <div className="text-[11px] font-mono text-slate-400 tabular-nums">
+                                <div>{sig.resolvedOutcome ?? sig.state}</div>
+                                <div className="text-slate-500">
+                                  Obs{' '}
+                                  {formatPrice(
+                                    sig.highestObservedPrice ?? sig.entryObservedPrice ?? sig.referenceEntry
+                                  )}
+                                </div>
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular text-teal-300 whitespace-nowrap">
                             1:{sig.riskRewardRatio.toFixed(2)}
@@ -990,6 +1092,10 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                     </div>
                   </div>
                 </div>
+
+                {ACTIVE_STATE_SET.has(selectedSignal.state) && (
+                  <LiveSignalProximityBar signal={selectedSignal} liveTicks={liveTicks} />
+                )}
 
                 {/* Live Telegram Channel Chart Photo Preview (Candles + Entry Zone + SL + T1/T2/T3) */}
                 <div className="pb-4 border-b border-[#1A2844] space-y-2">
@@ -1375,7 +1481,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
             >
               <form onSubmit={handleSendTestNotification} className="space-y-3 text-xs">
                 <div>
-                  <label className="block text-slate-400 mb-1">Event Type (1 of 9)</label>
+                  <label className="block text-slate-400 mb-1">Event Type (1 of 10)</label>
                   <select
                     value={testEventType}
                     onChange={(e) => setTestEventType(e.target.value as SignalAlertEventType)}
@@ -1453,6 +1559,12 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
             </TerminalCard>
           </div>
 
+          {/* Automated Daily / Weekly Telegram Performance Digest */}
+          <TelegramDigestPanel
+            apiBaseUrl={settings.apiBaseUrl}
+            onDigestDispatched={() => void refreshAll(true)}
+          />
+
           {/* Persistent Notification Delivery Audit Log */}
           <TerminalCard
             title={`Automated Signal Notification History (${filteredNotifications.length})`}
@@ -1465,7 +1577,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                   onChange={(e) => setEventFilter(e.target.value as 'ALL' | SignalAlertEventType)}
                   className="px-2 py-1 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-200"
                 >
-                  <option value="ALL">All 9 Events</option>
+                  <option value="ALL">All 10 Events</option>
                   {SIGNAL_ALERT_EVENT_META.map((ev) => (
                     <option key={ev.id} value={ev.id}>
                       {ev.id}

@@ -10,15 +10,18 @@ import type {
   WorkerLockInfo,
   WorkerStatusSnapshot,
 } from '../../src/types/market.ts';
+import { checkAndDispatchScheduledDigests } from '../engines/performanceDigest.ts';
 import { runSignalLifecycleMonitorCycle } from '../engines/signalLifecycleMonitor.ts';
 import { dispatchSystemFailureAlert } from '../engines/signalNotifier.ts';
 import { runAutomatedSignalPipeline } from '../engines/signalPipeline.ts';
 import { marketStreamManager } from '../providers/streamManager.ts';
+import { realtimeEventBus } from '../realtime/eventBus.ts';
 import {
   computeAutoSignalConfigHash,
   loadAutoSignalConfig,
   saveAutoSignalConfig,
 } from '../storage/signalConfigStore.ts';
+import { listPublishedSignals } from '../storage/signalPublicationStore.ts';
 
 interface PersistedLockFile {
   lockId: string;
@@ -188,12 +191,20 @@ async function defaultPhaseECycleExecutor(context: {
     );
   }
 
-  // Refresh REST fallback ticks for any degraded streaming feeds
+  // Ensure real-time market stream covers active published signals + candidate assets when active
   const streamBefore = marketStreamManager.getStatus();
+  const activeSignals = listPublishedSignals({ activeOnly: true, limit: 15 }).signals;
+  const activeSignalAssets = activeSignals.map((s) => s.canonicalAssetId);
+  const candidateAssets = pipeline.candidates.slice(0, 4).map((c) => c.canonicalAssetId);
   if (streamBefore.active) {
+    if (activeSignalAssets.length > 0) {
+      marketStreamManager.ensureAssetsSubscribed(activeSignalAssets, config.scanning.selectedExchanges, {
+        enableFallbackPoll: true,
+      });
+    }
     const fallback = await marketStreamManager.refreshRestFallbackTicks(
       config.scanning.selectedExchanges,
-      pipeline.candidates.slice(0, 4).map((c) => c.canonicalAssetId)
+      Array.from(new Set([...activeSignalAssets, ...candidateAssets])).slice(0, 6)
     );
     if (fallback.updated > 0) {
       notes.push(`Refreshed ${fallback.updated} REST fallback ticker(s) for degraded WebSocket venues`);
@@ -473,9 +484,13 @@ export class BackgroundScanWorker {
 
     if (options?.startStreams) {
       const updatedCfg = loadAutoSignalConfig().config;
+      const activeAssets = listPublishedSignals({ activeOnly: true, limit: 15 }).signals.map(
+        (s) => s.canonicalAssetId
+      );
       marketStreamManager.start({
         exchanges: updatedCfg.scanning.selectedExchanges,
-        canonicalAssets: updatedCfg.scanning.majorWatchlist,
+        canonicalAssets: Array.from(new Set([...activeAssets, ...updatedCfg.scanning.majorWatchlist])).slice(0, 15),
+        enableFallbackPoll: true,
       });
     }
 
@@ -630,6 +645,15 @@ export class BackgroundScanWorker {
       this.lastCycleAt = summary.completedAt;
       this.lastHeartbeatAt = summary.completedAt;
       this.recordCycle(summary);
+      await checkAndDispatchScheduledDigests(completedMs, config).catch(() => undefined);
+      realtimeEventBus.emit({
+        type: 'worker:cycle',
+        data: {
+          workerStatus: this.getStatus(),
+          cycle: summary,
+          emittedAt: summary.completedAt,
+        },
+      });
       return { executed: true, skippedLocked: false, cycle: summary };
     } catch (err) {
       const completedMs = Date.now();
