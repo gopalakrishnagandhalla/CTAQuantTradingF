@@ -4,9 +4,11 @@ import type {
   CheckStatus,
   ConfluenceResult,
   DataQualityReport,
+  EarlySetupDetectionResult,
   FundingConfig,
   FundingConfirmationResult,
   FundingSnapshot,
+  HierarchicalMarketRegimeResult,
   IndependentVerificationResult,
   LiquidityAnalysisResult,
   LiquidityConfig,
@@ -14,11 +16,13 @@ import type {
   MarketRegimeAssessment,
   MarketStructureResult,
   MtfConfirmationResult,
+  MtfLiquidityAlignmentResult,
   MultiTargetRiskPlan,
   NormalizedContract,
   OhlcvCandle,
   OrderBookSnapshot,
   PrimaryTimeframe,
+  RegimePolicyMode,
   ResearchSetupResult,
   TechnicalAnalysisResult,
   Timeframe,
@@ -30,7 +34,12 @@ import { validateMarketDataQuality } from './dataQuality.ts';
 import { evaluateFundingConfirmation } from './funding.ts';
 import { computeEmaDirectionalBias, computeEmaSeries, runTechnicalAnalysis } from './indicators.ts';
 import { evaluateLiquidityAndSlippage } from './liquidity.ts';
-import { evaluateMarketRegime, isDirectionAllowedInRegime } from './marketRegime.ts';
+import {
+  evaluateHierarchicalMarketRegime,
+  evaluateMarketRegime,
+  isDirectionAllowedInHierarchicalRegime,
+  isDirectionAllowedInRegime,
+} from './marketRegime.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
 import { validateMultiTargetRiskGeometry } from './riskGeometryEngine.ts';
 import { validateRiskGeometryAndReward } from './riskSetup.ts';
@@ -45,8 +54,12 @@ export interface VerifierInputSnapshot {
   technical: TechnicalAnalysisResult | null;
   structure?: MarketStructureResult | null;
   marketRegime?: MarketRegimeAssessment | null;
+  hierarchicalRegime?: HierarchicalMarketRegimeResult | null;
+  regimePolicy?: RegimePolicyMode;
   liquidityIntelligence?: LiquidityIntelligenceResult | null;
+  mtfLiquidity?: MtfLiquidityAlignmentResult | null;
   entryPrecision?: EntryPrecisionResult | null;
+  earlySetup?: EarlySetupDetectionResult | null;
   mtf: MtfConfirmationResult;
   liquidity: LiquidityAnalysisResult;
   funding: FundingConfirmationResult;
@@ -64,6 +77,14 @@ export interface VerifierInputSnapshot {
     lowerError?: string | null;
     primaryError?: string | null;
     higherError?: string | null;
+  };
+  rawRegimeCandles?: {
+    candles15m?: OhlcvCandle[] | null;
+    candles1h?: OhlcvCandle[] | null;
+    candles4h?: OhlcvCandle[] | null;
+    error15m?: string | null;
+    error1h?: string | null;
+    error4h?: string | null;
   };
   rawOrderBook?: OrderBookSnapshot | null;
   rawFunding?: FundingSnapshot | null;
@@ -844,6 +865,59 @@ export function runIndependentResearchVerification(
     detail: regimeDetail,
   });
 
+  // E3b. Hierarchical 15M/1H/4H Market Regime Policy Audit (when rawRegimeCandles or hierarchicalRegime provided)
+  if (input.hierarchicalRegime || input.rawRegimeCandles) {
+    const policyMode = input.regimePolicy ?? input.hierarchicalRegime?.policyMode ?? 'BALANCED';
+    let hierStatus: CheckStatus = 'PASS';
+    let hierDetail = 'Hierarchical 15M/1H/4H regime aligned';
+
+    const recomputedHier = input.rawRegimeCandles
+      ? evaluateHierarchicalMarketRegime({
+          candles15m: input.rawRegimeCandles.candles15m,
+          candles1h: input.rawRegimeCandles.candles1h,
+          candles4h: input.rawRegimeCandles.candles4h,
+          error15m: input.rawRegimeCandles.error15m,
+          error1h: input.rawRegimeCandles.error1h,
+          error4h: input.rawRegimeCandles.error4h,
+          policyMode,
+          nowMs,
+        })
+      : input.hierarchicalRegime!;
+
+    if (
+      input.hierarchicalRegime &&
+      (input.hierarchicalRegime.decision !== recomputedHier.decision ||
+        input.hierarchicalRegime.policyMode !== recomputedHier.policyMode ||
+        input.hierarchicalRegime.tf15m.assessment.regime !== recomputedHier.tf15m.assessment.regime ||
+        input.hierarchicalRegime.tf1h.assessment.regime !== recomputedHier.tf1h.assessment.regime ||
+        input.hierarchicalRegime.tf4h.assessment.regime !== recomputedHier.tf4h.assessment.regime)
+    ) {
+      hierStatus = 'FAIL';
+      hierDetail = `Hierarchical regime mismatch: recomputed=${recomputedHier.decision} (${recomputedHier.tf15m.assessment.regime}/${recomputedHier.tf1h.assessment.regime}/${recomputedHier.tf4h.assessment.regime}) vs upstream=${input.hierarchicalRegime.decision}`;
+    } else if (recomputedHier.dataStatus === 'BLOCKED') {
+      hierStatus = 'BLOCKED';
+      hierDetail = recomputedHier.blockingReasons[0] ?? recomputedHier.reason;
+    } else if (candidateDirection !== 'NONE') {
+      const gate = isDirectionAllowedInHierarchicalRegime(recomputedHier, candidateDirection, {
+        entryPrecision: input.entryPrecision,
+      });
+      hierStatus = gate.allowed ? 'PASS' : gate.status;
+      hierDetail = gate.reason;
+    } else if (!recomputedHier.effectiveAllowed) {
+      hierStatus = 'FAIL';
+      hierDetail = recomputedHier.reason;
+    } else {
+      hierDetail = `${recomputedHier.decision} (${policyMode}) · 15M=${recomputedHier.tf15m.assessment.regime}, 1H=${recomputedHier.tf1h.assessment.regime}, 4H=${recomputedHier.tf4h.assessment.regime}`;
+    }
+
+    extendedChecks.push({
+      id: 'hierarchical_mtf_regime',
+      label: 'Extended C2. Hierarchical 15M/1H/4H Market Regime',
+      status: hierStatus,
+      detail: hierDetail,
+    });
+  }
+
   // E4. Liquidity Intelligence Conditions (when supplied)
   if (input.liquidityIntelligence) {
     const liqIntel = input.liquidityIntelligence;
@@ -867,10 +941,11 @@ export function runIndependentResearchVerification(
   // E5. Entry Precision Readiness (when supplied)
   if (input.entryPrecision) {
     const ep = input.entryPrecision;
+    const lateBlocked = Boolean(ep.lateEntry?.isLateEntry);
     const epStatus: CheckStatus =
       candidateDirection === 'NONE'
         ? 'UNAVAILABLE'
-        : ep.entryReady && ep.state === 'ENTRY_READY'
+        : ep.entryReady && ep.state === 'ENTRY_READY' && !lateBlocked
           ? 'PASS'
           : ep.status === 'BLOCKED'
             ? 'BLOCKED'
@@ -881,8 +956,44 @@ export function runIndependentResearchVerification(
       status: epStatus,
       detail:
         epStatus === 'PASS'
-          ? `Entry precision confirmed state=ENTRY_READY for ${candidateDirection}`
-          : `Entry precision not ready (state=${ep.state}): ${ep.reasons[0] ?? 'missing confirmation'}`,
+          ? `Entry precision confirmed state=ENTRY_READY (${ep.earlySetupState ?? 'ENTRY_READY'}) for ${candidateDirection}`
+          : lateBlocked
+            ? `Late entry / anti-chasing filter rejected ${candidateDirection}: ${ep.lateEntry?.reasons[0] ?? 'Missed entry'}`
+            : `Entry precision not ready (state=${ep.state}): ${ep.reasons[0] ?? 'missing confirmation'}`,
+    });
+  }
+
+  // E5b. Early Setup & SMC Anti-Chasing Audit (when supplied)
+  if (input.earlySetup) {
+    const es = input.earlySetup;
+    let esStatus: CheckStatus = 'PASS';
+    let esDetail = `EarlySetup=${es.state} · Quality ${es.setupQuality.score}/100 (Grade ${es.setupQuality.grade})`;
+
+    if (es.blockingReasons.length > 0 && candidateDirection === 'NONE') {
+      esStatus = 'BLOCKED';
+      esDetail = es.blockingReasons[0];
+    } else if (candidateDirection === 'NONE') {
+      esStatus = 'FAIL';
+      esDetail = `Early setup only (${es.state}) — no confirmed research candidate`;
+    } else if (es.isEarlySetupOnly || !es.isConfirmedSignalCandidate) {
+      esStatus = 'FAIL';
+      esDetail = `Setup state ${es.state} is NOT a confirmed research signal (sweep/CHOCH-alone or incomplete trigger)`;
+    } else if (es.lateEntry.isLateEntry) {
+      esStatus = 'FAIL';
+      esDetail = `Anti-chasing filter rejected ${candidateDirection}: ${es.lateEntry.reasons[0] ?? 'Late entry'}`;
+    } else if (es.failedBreakoutDetected || es.failedRetestDetected) {
+      esStatus = 'FAIL';
+      esDetail = `Failed breakout or failed retest detected on completed candles`;
+    } else if (es.hierarchicalRegimeDecision === 'BLOCKED' || es.blockingReasons.length > 0) {
+      esStatus = 'FAIL';
+      esDetail = es.blockingReasons[0] ?? 'Hierarchical regime or SMC gate blocked setup';
+    }
+
+    extendedChecks.push({
+      id: 'early_setup_smc_audit',
+      label: 'Extended H. Early Setup & Anti-Chasing Audit',
+      status: esStatus,
+      detail: esDetail,
     });
   }
 

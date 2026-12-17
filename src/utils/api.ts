@@ -18,6 +18,7 @@ import type {
   DigestDispatchResult,
   DigestPeriod,
   DiscoveredAsset,
+  EarlySetupAlertRecord,
   ExchangeId,
   FullAnalysisReport,
   HistoricalDatasetSummary,
@@ -34,15 +35,19 @@ import type {
   ProviderFailureEvent,
   ProviderHealthMetric,
   PublishedResearchSignal,
+  RegimePolicyMode,
   ScanIntervalSec,
   ScanProfileMode,
   ScannerRunResult,
   SignalAlertEventType,
+  SignalAuditOutcomeBucket,
   SignalLifecycleState,
+  SignalLossCauseLabel,
   SignalNotificationDeliveryStatus,
   SignalNotificationRecord,
   SignalNotificationsResponse,
   SignalPublicationAuditRecord,
+  SignalQualityAuditReport,
   SignalReplayReport,
   SignalStoreSummary,
   StoredAutoSignalConfig,
@@ -195,6 +200,7 @@ export const api = {
       exchange: ExchangeId;
       exchangeSymbol: string;
       timeframe: PrimaryTimeframe;
+      regimePolicy?: RegimePolicyMode;
       settings: UserSettings;
     }
   ) =>
@@ -204,6 +210,7 @@ export const api = {
         exchange: payload.exchange,
         exchangeSymbol: payload.exchangeSymbol,
         timeframe: payload.timeframe,
+        ...(payload.regimePolicy ? { regimePolicy: payload.regimePolicy } : {}),
         riskRewardReference: payload.settings.riskRewardReference,
         testNotionalUsdt: payload.settings.testNotionalUsdt,
         maxSpreadBps: payload.settings.maxSpreadBps,
@@ -550,6 +557,7 @@ export const api = {
     payload?: {
       profile?: ScanProfileMode;
       timeframe?: PrimaryTimeframe;
+      regimePolicy?: RegimePolicyMode;
       maxEvaluations?: number;
       forceRefresh?: boolean;
     }
@@ -726,6 +734,21 @@ export const api = {
       method: 'POST',
     }),
 
+  // Separated Early Setup Watchlist Alerts (non-signal watch only)
+  getEarlySetupAlerts: (baseUrl: string, params?: { asset?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.asset) q.set('asset', params.asset);
+    if (params?.limit) q.set('limit', String(params.limit));
+    const suffix = q.toString() ? `?${q.toString()}` : '';
+    return apiRequest<{
+      alerts: EarlySetupAlertRecord[];
+      totalCount: number;
+      separatedFromConfirmedSignals: true;
+      signal_approved: false;
+      execution_enabled: false;
+    }>(baseUrl, `/signals/early-setups${suffix}`);
+  },
+
   // Phase J — Segregated Automated Signal Performance Tracking
   getSignalPerformance: (
     baseUrl: string,
@@ -743,6 +766,32 @@ export const api = {
     if (params?.exchange) q.set('exchange', params.exchange);
     const suffix = q.toString() ? `?${q.toString()}` : '';
     return apiRequest<AutomatedSignalPerformanceReport>(baseUrl, `/signals/performance${suffix}`);
+  },
+
+  getSignalQualityAudit: (
+    baseUrl: string,
+    params?: {
+      outcomeBucket?: SignalAuditOutcomeBucket;
+      lossCause?: SignalLossCauseLabel;
+      profile?: CandidateProfileTag;
+      direction?: 'LONG' | 'SHORT';
+      timeframe?: PrimaryTimeframe;
+      exchange?: ExchangeId;
+      search?: string;
+      limit?: number;
+    }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.outcomeBucket) q.set('outcomeBucket', params.outcomeBucket);
+    if (params?.lossCause) q.set('lossCause', params.lossCause);
+    if (params?.profile) q.set('profile', params.profile);
+    if (params?.direction) q.set('direction', params.direction);
+    if (params?.timeframe) q.set('timeframe', params.timeframe);
+    if (params?.exchange) q.set('exchange', params.exchange);
+    if (params?.search) q.set('search', params.search);
+    if (params?.limit !== undefined) q.set('limit', String(params.limit));
+    const suffix = q.toString() ? `?${q.toString()}` : '';
+    return apiRequest<SignalQualityAuditReport>(baseUrl, `/signals/quality-audit${suffix}`);
   },
 
   getTelegramSignalScorecard: (

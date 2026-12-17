@@ -156,17 +156,20 @@ function applyExpirySweepInMemory(store: PersistedSignalStore, nowMs: number): n
 
 export function expireStaleSignals(nowMs = Date.now()): {
   expiredCount: number;
+  expiredSignals: PublishedResearchSignal[];
   summary: SignalStoreSummary;
 } {
   const store = readStore();
   const prevExpiredIds = new Set(store.signals.filter((s) => s.state === 'EXPIRED').map((s) => s.signalId));
   const expiredCount = applyExpirySweepInMemory(store, nowMs);
   const summary = buildSummaryFromStore(store, nowMs);
+  const expiredSignals: PublishedResearchSignal[] = [];
   if (expiredCount > 0) {
     writeStore(store);
     const emittedAt = new Date(nowMs).toISOString();
     for (const sig of store.signals) {
       if (sig.state === 'EXPIRED' && !prevExpiredIds.has(sig.signalId)) {
+        expiredSignals.push(sig);
         realtimeEventBus.emit({
           type: 'signal:lifecycle',
           data: {
@@ -186,6 +189,7 @@ export function expireStaleSignals(nowMs = Date.now()): {
   }
   return {
     expiredCount,
+    expiredSignals,
     summary,
   };
 }
@@ -538,10 +542,23 @@ export function publishPipelineRunSignals(
     const expiresAt = rp.expiresAt ?? new Date(nowMs + expiryMs).toISOString();
     const cooldownUntil = new Date(nowMs + cooldownMs).toISOString();
 
+    const preferredVenueEntry = cand.bestVenue?.venues.find(
+      (v) => v.exchange === cand.preferredExchange
+    );
     const researchMeta = {
       marketRegime: cand.marketRegime?.regime,
       regimeConfidence: cand.marketRegime?.confidenceScore,
+      hierarchicalRegimePolicy: cand.hierarchicalRegime?.policyMode,
+      hierarchicalRegimeDecision: cand.hierarchicalRegime?.decision,
+      regime15m: cand.hierarchicalRegime?.tf15m.assessment.regime,
+      regime1h: cand.hierarchicalRegime?.tf1h.assessment.regime,
+      regime4h: cand.hierarchicalRegime?.tf4h.assessment.regime,
+      htfAlignment: cand.hierarchicalRegime?.htfAlignment,
+      strictConfirmationRequired: cand.hierarchicalRegime?.strictConfirmationRequired,
       entryPrecisionState: cand.entryPrecision?.state,
+      earlySetupState: cand.earlySetup?.state ?? cand.entryPrecision?.earlySetupState,
+      setupQualityScore: cand.earlySetup?.setupQuality.score,
+      setupQualityGrade: cand.earlySetup?.setupQuality.grade,
       entryStrategy: `${cand.strategyEvaluation.configSnapshot.structureConfirmationMode}_${direction}`,
       liquiditySweepDetected: (cand.liquidityIntelligence?.sweeps.length ?? 0) > 0,
       stopHuntDetected: (cand.liquidityIntelligence?.stopHunts.length ?? 0) > 0,
@@ -550,6 +567,17 @@ export function publishPipelineRunSignals(
       riskPerTradePct: rp.positionSizing?.riskPerTradePct ?? cfg.risk.riskPerTradePct,
       instrumentVerified: cand.verification.instrumentIdentityVerified ?? true,
       structuralTargetsOnly: rp.structuralTargetsOnly ?? true,
+      entryDeviationPct: rp.entryDeviationPct ?? cand.entryPrecision?.entryDeviationPct ?? null,
+      atrPct: cand.marketRegime?.supportingEvidence.atrRelativePct ?? null,
+      bbWidthPct: cand.marketRegime?.supportingEvidence.bbWidthPct ?? null,
+      visibleDepthUsdt: preferredVenueEntry?.visibleDepthUsdt ?? null,
+      bosConfirmed: cand.entryPrecision?.bosConfirmed ?? undefined,
+      chochConfirmed: cand.entryPrecision?.chochConfirmed ?? undefined,
+      lateEntryDetected: cand.entryPrecision?.lateEntry?.isLateEntry ?? cand.earlySetup?.lateEntry?.isLateEntry ?? false,
+      failedBreakoutDetected: cand.earlySetup?.failedBreakoutDetected ?? false,
+      failedRetestDetected: cand.earlySetup?.failedRetestDetected ?? false,
+      opposingChochDetected: false,
+      structuralInvalidated: false,
     };
 
     const published: PublishedResearchSignal = {

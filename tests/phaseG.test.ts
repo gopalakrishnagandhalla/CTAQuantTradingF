@@ -199,6 +199,7 @@ function makeQualifiedCandidate(
   const lower = buildSyntheticTrendCandles({ count: 90, timeframe: '5m', direction: dir, nowMs });
   const primary = buildSyntheticTrendCandles({ count: 110, timeframe, direction: dir, nowMs });
   const higher = buildSyntheticTrendCandles({ count: 90, timeframe: '1h', direction: dir, nowMs });
+  const candles4h = buildSyntheticTrendCandles({ count: 110, timeframe: '4h', direction: dir, nowMs });
   const mid = primary[primary.length - 1].close;
 
   const descriptor: AutomatedCandidateDescriptor = {
@@ -233,6 +234,7 @@ function makeQualifiedCandidate(
     lowerCandles: lower,
     primaryCandles: primary,
     higherCandles: higher,
+    candles4h,
     venueSnapshots: [makeVenueSnapshot('okx', base, mid, nowMs)],
     nowMs,
   });

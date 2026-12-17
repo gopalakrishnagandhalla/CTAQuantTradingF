@@ -14,6 +14,7 @@ import type {
   PipelineCandidateOutcome,
   PipelineStageCheck,
   PrimaryTimeframe,
+  RegimePolicyMode,
   ScanProfileMode,
 } from '../../src/types/market.ts';
 import {
@@ -36,18 +37,28 @@ import { validateMarketDataQuality } from './dataQuality.ts';
 import { evaluateEntryPrecision } from './entryPrecision.ts';
 import { evaluateFundingConfirmation } from './funding.ts';
 import { runTechnicalAnalysis } from './indicators.ts';
-import { analyzeLiquidityIntelligence, evaluateLiquidityAndSlippage } from './liquidity.ts';
-import { evaluateMarketRegime, isDirectionAllowedInRegime } from './marketRegime.ts';
+import {
+  analyzeLiquidityIntelligence,
+  evaluateLiquidityAndSlippage,
+  smcConfigToLiquidityIntelConfig,
+} from './liquidity.ts';
+import {
+  evaluateHierarchicalMarketRegime,
+  evaluateMarketRegime,
+  isDirectionAllowedInHierarchicalRegime,
+  isDirectionAllowedInRegime,
+} from './marketRegime.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
 import { buildCanonicalInstrumentMapping } from './normalization.ts';
 import { buildMultiTargetRiskPlan } from './riskGeometryEngine.ts';
 import { buildResearchSetup } from './riskSetup.ts';
-import { evaluateSignalStrategy } from './signalStrategy.ts';
+import { detectEarlySetupLayer, evaluateSignalStrategy } from './signalStrategy.ts';
 import {
   dispatchPublishedSignalAlerts,
   dispatchSystemFailureAlert,
+  recordEarlySetupAlerts,
 } from './signalNotifier.ts';
-import { analyzeMarketStructure } from './structure.ts';
+import { analyzeMarketStructure, smcConfigToStructureOptions } from './structure.ts';
 import { rankBestExecutionVenue, type VenueSnapshotInput } from './venueSelector.ts';
 import { runIndependentResearchVerification } from './verifier.ts';
 
@@ -59,9 +70,16 @@ export interface CandidatePipelineSnapshotInput {
   lowerCandles: OhlcvCandle[];
   primaryCandles: OhlcvCandle[];
   higherCandles: OhlcvCandle[];
+  candles15m?: OhlcvCandle[];
+  candles1h?: OhlcvCandle[];
+  candles4h?: OhlcvCandle[];
   lowerError?: string | null;
   primaryError?: string | null;
   higherError?: string | null;
+  error15m?: string | null;
+  error1h?: string | null;
+  error4h?: string | null;
+  regimePolicy?: RegimePolicyMode;
   venueSnapshots: VenueSnapshotInput[];
   config?: AutoSignalConfig;
   nowMs?: number;
@@ -129,9 +147,11 @@ export function evaluateCandidatePipelineFromSnapshot(
 
   // Fail closed: do not run indicators, regime, or market structure if primary closed candles fail data quality
   const technical = dataQuality.passed ? runTechnicalAnalysis(validClosedCandles) : null;
-  const structure = dataQuality.passed ? analyzeMarketStructure(validClosedCandles) : null;
+  const structure = dataQuality.passed
+    ? analyzeMarketStructure(validClosedCandles, smcConfigToStructureOptions(config.strategy.smc))
+    : null;
 
-  // Phase 2: Dedicated Market Regime Detection Engine
+  // Phase 2: Dedicated Single-TF & Hierarchical 15M/1H/4H Market Regime Engine
   const marketRegime = evaluateMarketRegime({
     closedCandles: validClosedCandles,
     technical,
@@ -141,16 +161,57 @@ export function evaluateCandidatePipelineFromSnapshot(
     enforceFreshness: false,
   });
 
+  const mtfStack = MTF_STACKS[input.timeframe];
+  const resolveStackSeries = (tf: '15m' | '1h' | '4h') => {
+    if (input.timeframe === tf) {
+      return { candles: input.primaryCandles, error: input.primaryError };
+    }
+    if (mtfStack.lower === tf) {
+      return { candles: input.lowerCandles, error: input.lowerError };
+    }
+    if (mtfStack.higher === tf) {
+      return { candles: input.higherCandles, error: input.higherError };
+    }
+    return { candles: undefined, error: undefined };
+  };
+
+  const s15 = resolveStackSeries('15m');
+  const s1h = resolveStackSeries('1h');
+  const s4h = resolveStackSeries('4h');
+
+  const rawCandles15m = input.candles15m ?? s15.candles;
+  const rawCandles1h = input.candles1h ?? s1h.candles;
+  const rawCandles4h = input.candles4h ?? s4h.candles;
+  const rawError15m = input.error15m ?? s15.error;
+  const rawError1h = input.error1h ?? s1h.error;
+  const rawError4h = input.error4h ?? s4h.error;
+
+  const regimePolicy: RegimePolicyMode =
+    input.regimePolicy ?? config.strategy.regimePolicy ?? 'BALANCED';
+
+  const hierarchicalRegime = evaluateHierarchicalMarketRegime({
+    candles15m: rawCandles15m,
+    candles1h: rawCandles1h,
+    candles4h: rawCandles4h,
+    error15m: rawError15m,
+    error1h: rawError1h,
+    error4h: rawError4h,
+    policyMode: regimePolicy,
+    nowMs,
+  });
+
   // Stage 2: Initial MTF evaluation (direction-neutral bias snapshot so Strategy can inspect higher/primary trend)
   const initialDirectionHint: CandidateDirection =
-    technical && structure && marketRegime.directionalSuitable
+    technical && structure && marketRegime.directionalSuitable && hierarchicalRegime.effectiveAllowed
       ? technical.trend.directionalBias === 'BULLISH' &&
         structure.structureBias === 'BULLISH' &&
-        marketRegime.allowedDirections.includes('LONG')
+        marketRegime.allowedDirections.includes('LONG') &&
+        hierarchicalRegime.allowedDirections.includes('LONG')
         ? 'LONG'
         : technical.trend.directionalBias === 'BEARISH' &&
             structure.structureBias === 'BEARISH' &&
-            marketRegime.allowedDirections.includes('SHORT')
+            marketRegime.allowedDirections.includes('SHORT') &&
+            hierarchicalRegime.allowedDirections.includes('SHORT')
           ? 'SHORT'
           : 'NONE'
       : 'NONE';
@@ -176,14 +237,33 @@ export function evaluateCandidatePipelineFromSnapshot(
     structure,
     mtf: initialMtf,
     confluence: initialConfluence,
+    marketRegime,
+    hierarchicalRegime,
     config,
     nowMs,
   });
 
-  const regimeDirectionCheck =
+  const singleRegimeCheck =
     strategyEvaluation.status === 'PASS'
       ? isDirectionAllowedInRegime(marketRegime, strategyEvaluation.candidateDirection)
       : { allowed: false, reason: 'Strategy did not produce directional setup' };
+
+  const hierPreCheck =
+    strategyEvaluation.status === 'PASS'
+      ? isDirectionAllowedInHierarchicalRegime(hierarchicalRegime, strategyEvaluation.candidateDirection)
+      : {
+          allowed: false,
+          status: hierarchicalRegime.status,
+          reason:
+            hierarchicalRegime.dataStatus === 'BLOCKED' || !hierarchicalRegime.effectiveAllowed
+              ? hierarchicalRegime.reason
+              : 'Strategy did not produce directional setup',
+        };
+
+  const regimeDirectionCheck = {
+    allowed: singleRegimeCheck.allowed && hierPreCheck.allowed,
+    reason: !hierPreCheck.allowed ? hierPreCheck.reason : singleRegimeCheck.reason,
+  };
 
   const resolvedDirection: CandidateDirection =
     strategyEvaluation.status === 'PASS' && regimeDirectionCheck.allowed
@@ -241,33 +321,24 @@ export function evaluateCandidatePipelineFromSnapshot(
   selectedFunding = chosenSnap?.funding ?? null;
 
   const liquidity = evaluateLiquidityAndSlippage(selectedOrderBook, resolvedDirection, liquidityConfig, nowMs);
+  const liqIntelCfg = smcConfigToLiquidityIntelConfig(config.strategy.smc);
   const liquidityIntelligence = analyzeLiquidityIntelligence({
     closedCandles: validClosedCandles,
     structure,
     orderBook: selectedOrderBook,
     candidateDirection: resolvedDirection,
+    candles15m: rawCandles15m,
+    candles1h: rawCandles1h,
+    candles4h: rawCandles4h,
+    config: liqIntelCfg,
     nowMs,
   });
   liquidity.intelligence = liquidityIntelligence;
+  const mtfLiquidity = liquidityIntelligence.mtfLiquidity ?? null;
 
   const funding = evaluateFundingConfirmation(selectedFunding, resolvedDirection, fundingConfig, nowMs);
 
-  // Phase 4: Entry Precision Engine (do not proceed on raw strategy pass unless ENTRY_READY)
-  const entryPrecision = evaluateEntryPrecision({
-    candidateDirection: resolvedDirection,
-    closedCandles: validClosedCandles,
-    technical,
-    structure,
-    mtf,
-    marketRegime,
-    liquidityIntelligence,
-    currentMarketPrice: liquidity.midPrice,
-    timeframe: input.timeframe,
-    config,
-    nowMs,
-  });
-
-  // Stage 5: Upgraded Phase 5 Multi-Target Structural Risk Geometry, Position Sizing & Exposure Caps
+  // Stage 5 Risk Plan computed before Entry Precision / Early Setup so live R:R & anti-chasing guards have exact targets
   const setup = buildResearchSetup({
     technical,
     structure,
@@ -287,12 +358,59 @@ export function evaluateCandidatePipelineFromSnapshot(
     nowMs,
   });
 
+  // Phase 4 + SMC Phase 2: Entry Precision & Early Setup Layer
+  const entryPrecision = evaluateEntryPrecision({
+    candidateDirection: resolvedDirection,
+    closedCandles: validClosedCandles,
+    technical,
+    structure,
+    mtf,
+    marketRegime,
+    hierarchicalRegime,
+    liquidityIntelligence,
+    mtfLiquidity,
+    riskPlan,
+    minRiskReward: rk.minRiskReward,
+    currentMarketPrice: liquidity.midPrice,
+    timeframe: input.timeframe,
+    config,
+    nowMs,
+  });
+
+  const earlySetup = detectEarlySetupLayer({
+    closedCandles: validClosedCandles,
+    technical,
+    structure,
+    mtf,
+    marketRegime,
+    hierarchicalRegime,
+    liquidityIntelligence,
+    mtfLiquidity,
+    entryPrecision,
+    riskPlan,
+    candidateDirection: resolvedDirection,
+    strategyPassed: strategyEvaluation.status === 'PASS',
+    longPassedCount: strategyEvaluation.longEvaluation.passedCount,
+    shortPassedCount: strategyEvaluation.shortEvaluation.passedCount,
+    currentMarketPrice: liquidity.midPrice,
+    minRiskReward: rk.minRiskReward,
+    config,
+    nowMs,
+  });
+
+  const hierarchicalStrictCheck =
+    resolvedDirection !== 'NONE'
+      ? isDirectionAllowedInHierarchicalRegime(hierarchicalRegime, resolvedDirection, {
+          entryPrecision,
+        })
+      : { allowed: false, status: hierarchicalRegime.status, reason: hierarchicalRegime.reason };
+
   const setupDirectionMatches =
     resolvedDirection === 'NONE' || (setup.exists && setup.direction === resolvedDirection);
   const effectiveSetupStatus: CheckStatus =
     resolvedDirection === 'NONE'
       ? 'UNAVAILABLE'
-      : !entryPrecision.entryReady
+      : !entryPrecision.entryReady || earlySetup.lateEntry.isLateEntry
         ? entryPrecision.status
         : setup.status === 'PASS' && setupDirectionMatches && riskPlan.status === 'PASS'
           ? 'PASS'
@@ -313,8 +431,12 @@ export function evaluateCandidatePipelineFromSnapshot(
       technical,
       structure,
       marketRegime,
+      hierarchicalRegime,
+      regimePolicy,
       liquidityIntelligence,
+      mtfLiquidity,
       entryPrecision: resolvedDirection !== 'NONE' ? entryPrecision : undefined,
+      earlySetup: resolvedDirection !== 'NONE' ? earlySetup : undefined,
       mtf,
       liquidity,
       funding,
@@ -331,6 +453,14 @@ export function evaluateCandidatePipelineFromSnapshot(
         lowerError: input.lowerError,
         primaryError: input.primaryError,
         higherError: input.higherError,
+      },
+      rawRegimeCandles: {
+        candles15m: rawCandles15m,
+        candles1h: rawCandles1h,
+        candles4h: rawCandles4h,
+        error15m: rawError15m,
+        error1h: rawError1h,
+        error4h: rawError4h,
       },
       rawOrderBook: selectedOrderBook,
       rawFunding: selectedFunding,
@@ -450,11 +580,28 @@ export function evaluateCandidatePipelineFromSnapshot(
   if (riskPlan.status === 'BLOCKED') blockingReasons.push(...riskPlan.blockingReasons);
   if (riskPlan.status === 'FAIL') rejectionReasons.push(...riskPlan.rejectionReasons);
   if (effectiveSetupStatus === 'FAIL') rejectionReasons.push(...setup.rejectionReasons);
+  if (hierarchicalRegime.dataStatus === 'BLOCKED') {
+    blockingReasons.push(...hierarchicalRegime.blockingReasons);
+  } else if (!hierarchicalRegime.effectiveAllowed) {
+    rejectionReasons.push(...hierarchicalRegime.blockingReasons);
+  }
   if (strategyEvaluation.status === 'PASS' && !regimeDirectionCheck.allowed) {
     rejectionReasons.push(regimeDirectionCheck.reason);
   }
+  if (resolvedDirection !== 'NONE' && !hierarchicalStrictCheck.allowed) {
+    rejectionReasons.push(hierarchicalStrictCheck.reason);
+  }
   if (resolvedDirection !== 'NONE' && !entryPrecision.entryReady) {
     rejectionReasons.push(`Entry Precision [${entryPrecision.state}]: ${entryPrecision.reasons[0] ?? 'Not ENTRY_READY'}`);
+  }
+  if (resolvedDirection !== 'NONE' && earlySetup.lateEntry.isLateEntry) {
+    rejectionReasons.push(...earlySetup.lateEntry.reasons);
+  }
+  if (resolvedDirection !== 'NONE' && (earlySetup.failedBreakoutDetected || earlySetup.failedRetestDetected)) {
+    rejectionReasons.push(...earlySetup.blockingReasons);
+  }
+  if (resolvedDirection !== 'NONE' && mtfLiquidity && mtfLiquidity.status === 'FAIL') {
+    rejectionReasons.push(...mtfLiquidity.reasons);
   }
   if (resolvedDirection !== 'NONE' && liquidityIntelligence.zoneValidation.status === 'FAIL') {
     rejectionReasons.push(...liquidityIntelligence.zoneValidation.notes);
@@ -468,10 +615,18 @@ export function evaluateCandidatePipelineFromSnapshot(
   const allMandatoryPassed =
     dataQuality.passed &&
     marketRegime.directionalSuitable &&
+    hierarchicalRegime.effectiveAllowed &&
+    hierarchicalRegime.dataStatus === 'PASS' &&
     strategyEvaluation.status === 'PASS' &&
     regimeDirectionCheck.allowed &&
+    hierarchicalStrictCheck.allowed &&
     (resolvedDirection === 'LONG' || resolvedDirection === 'SHORT') &&
     entryPrecision.entryReady &&
+    earlySetup.isConfirmedSignalCandidate &&
+    !earlySetup.lateEntry.isLateEntry &&
+    !earlySetup.failedBreakoutDetected &&
+    !earlySetup.failedRetestDetected &&
+    (!mtfLiquidity || mtfLiquidity.status !== 'FAIL') &&
     confluenceCheckStatus === 'PASS' &&
     mtf.checkStatus === 'PASS' &&
     venueSelectionStatus === 'PASS' &&
@@ -488,6 +643,7 @@ export function evaluateCandidatePipelineFromSnapshot(
     overallOutcome = 'QUALIFIED_RESEARCH_CANDIDATE';
   } else if (
     dataQualityStatus === 'BLOCKED' ||
+    hierarchicalRegime.dataStatus === 'BLOCKED' ||
     strategyEvaluation.status === 'BLOCKED' ||
     (resolvedDirection !== 'NONE' &&
       (mtf.checkStatus === 'BLOCKED' ||
@@ -552,8 +708,11 @@ export function evaluateCandidatePipelineFromSnapshot(
     rejectionReasons: uniqueRejection,
     strategyEvaluation,
     marketRegime,
+    hierarchicalRegime,
     liquidityIntelligence,
+    mtfLiquidity: mtfLiquidity ?? undefined,
     entryPrecision,
+    earlySetup,
     bestVenue,
     riskPlan,
     verification,
@@ -575,6 +734,7 @@ function choosePrimaryAnalysisExchange(candidate: AutomatedCandidateDescriptor):
 
 export interface AutomatedPipelineRunOverrides extends DiscoveryRunOverrides {
   timeframe?: PrimaryTimeframe;
+  regimePolicy?: RegimePolicyMode;
   maxEvaluations?: number;
   publishSignals?: boolean;
 }
@@ -582,8 +742,8 @@ export interface AutomatedPipelineRunOverrides extends DiscoveryRunOverrides {
 /**
  * Live end-to-end Phase E Automated Signal Pipeline:
  * 1. Runs Phase D automated candidate discovery (Profile A + Profile B)
- * 2. Fetches closed OHLCV stacks (lower/primary/higher) + live 4-exchange execution snapshots
- * 3. Runs Strategy → MTF → Preferred Venue → Liquidity/Slippage/Funding → Risk → Confluence → Independent Verifier
+ * 2. Fetches closed OHLCV stacks (lower/primary/higher + 15m/1h/4h regime matrix) + live 4-exchange execution snapshots
+ * 3. Runs Strategy → Hierarchical Regime → MTF → Preferred Venue → Liquidity/Slippage/Funding → Risk → Confluence → Independent Verifier
  * 4. Fails closed on any missing/stale/failed mandatory condition and never enables execution.
  */
 export async function runAutomatedSignalPipeline(
@@ -606,6 +766,10 @@ export async function runAutomatedSignalPipeline(
       ...(overrides?.selectedExchanges && overrides.selectedExchanges.length > 0
         ? { selectedExchanges: overrides.selectedExchanges }
         : {}),
+    },
+    strategy: {
+      ...stored.config.strategy,
+      ...(overrides?.regimePolicy ? { regimePolicy: overrides.regimePolicy } : {}),
     },
   };
 
@@ -689,11 +853,31 @@ export async function runAutomatedSignalPipeline(
 
     const mapping = mapByCanonical.get(cand.canonicalAssetId) ?? null;
 
-    // Fetch lower & higher MTF OHLCV stacks on the confirmed analysis exchange
-    const [lowerRes, higherRes] = await Promise.all([
+    // Fetch lower & higher MTF OHLCV stacks plus any missing 15m/1h/4h regime TFs cleanly (without duplicating fetches)
+    const fetchIfNeeded = (tf: '15m' | '1h' | '4h') => {
+      if (tf === timeframe) return Promise.resolve(primaryRes);
+      if (tf === stack.lower || tf === stack.higher) return Promise.resolve(null);
+      return fetchCandlesForExchange(analysisExchange, analysisSymbol, tf, 160);
+    };
+
+    const [lowerRes, higherRes, extra15mRes, extra1hRes, extra4hRes] = await Promise.all([
       fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.lower, 160),
       fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.higher, 160),
+      fetchIfNeeded('15m'),
+      fetchIfNeeded('1h'),
+      fetchIfNeeded('4h'),
     ]);
+
+    const pickTfRes = (tf: '15m' | '1h' | '4h', extra: typeof extra15mRes) => {
+      if (timeframe === tf) return primaryRes;
+      if (stack.lower === tf) return lowerRes;
+      if (stack.higher === tf) return higherRes;
+      return extra ?? { candles: [], error: `Failed to resolve ${tf} candles`, fetchedAt: '', source: '' };
+    };
+
+    const res15m = pickTfRes('15m', extra15mRes);
+    const res1h = pickTfRes('1h', extra1hRes);
+    const res4h = pickTfRes('4h', extra4hRes);
 
     // Fetch live venue execution snapshots across verified exchanges (always fetch analysis exchange; fetch all verified exchanges when primary candles succeeded)
     const exchangesToProbe: ExchangeId[] =
@@ -730,9 +914,16 @@ export async function runAutomatedSignalPipeline(
       lowerCandles: lowerRes.candles,
       primaryCandles: primaryRes.candles,
       higherCandles: higherRes.candles,
+      candles15m: res15m.candles,
+      candles1h: res1h.candles,
+      candles4h: res4h.candles,
       lowerError: lowerRes.error,
       primaryError: primaryRes.error,
       higherError: higherRes.error,
+      error15m: res15m.error,
+      error1h: res1h.error,
+      error4h: res4h.error,
+      regimePolicy: effectiveConfig.strategy.regimePolicy,
       venueSnapshots,
       config: effectiveConfig,
     });
@@ -801,6 +992,9 @@ export async function runAutomatedSignalPipeline(
         nowMs: completedMs,
       });
     }
+
+    // Record developing Early Setups separately from confirmed signals (never published into signal-store or Telegram signal stream)
+    recordEarlySetupAlerts(evaluatedCandidates, completedMs);
 
     const dqBlocked = evaluatedCandidates.filter((c) => c.dataQualityStatus !== 'PASS');
     if (dqBlocked.length > 0) {

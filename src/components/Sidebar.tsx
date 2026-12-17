@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Compass,
   Database,
+  FileSearch2,
   FlaskConical,
   GitCompare,
   Layers,
@@ -40,6 +41,7 @@ export type NavSectionId =
   | 'backtesting'
   | 'telegram-scorecard'
   | 'performance'
+  | 'signal-audit'
   | 'alerts'
   | 'system-status'
   | 'settings';
@@ -67,6 +69,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'backtesting', label: 'Backtesting', group: 'Evaluation', icon: LineChart },
   { id: 'telegram-scorecard', label: 'Telegram Scorecard', group: 'Evaluation', icon: Target },
   { id: 'performance', label: 'Performance Analytics', group: 'Evaluation', icon: BarChart3 },
+  { id: 'signal-audit', label: 'Signal Quality Audit', group: 'Evaluation', icon: FileSearch2 },
   { id: 'alerts', label: 'Alerts', group: 'Operations', icon: Bell },
   { id: 'system-status', label: 'System Status', group: 'Operations', icon: Server },
   { id: 'settings', label: 'Settings', group: 'Operations', icon: Settings },

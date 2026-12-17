@@ -20,6 +20,7 @@ import { PaperTradingPage } from './pages/PaperTradingPage.tsx';
 import { PerformancePage } from './pages/PerformancePage.tsx';
 import { ScannerPage } from './pages/ScannerPage.tsx';
 import { SettingsPage } from './pages/SettingsPage.tsx';
+import { SignalAuditPage } from './pages/SignalAuditPage.tsx';
 import { SystemStatusPage } from './pages/SystemStatusPage.tsx';
 import { TelegramScorecardPage } from './pages/TelegramScorecardPage.tsx';
 import { WatchlistPage } from './pages/WatchlistPage.tsx';
@@ -380,6 +381,13 @@ function TerminalShell() {
               paperUnrealized={paperUnrealized}
               lastBacktest={lastBacktest}
               backtestHistory={backtestHistory}
+            />
+          )}
+
+          {activeSection === 'signal-audit' && (
+            <SignalAuditPage
+              settings={settings}
+              onInspectSignalCenter={() => navigate('signal-center')}
             />
           )}
 

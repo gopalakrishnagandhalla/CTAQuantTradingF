@@ -6,6 +6,7 @@ import type {
   MultiExchangeComparisonReport,
   MultiExchangeComparisonRow,
   PrimaryTimeframe,
+  RegimePolicyMode,
 } from '../../src/types/market.ts';
 import { SUPPORTED_EXCHANGES } from '../../src/types/market.ts';
 import {
@@ -13,6 +14,7 @@ import {
   fetchMarketDataBundle,
   getAllExchangeContracts,
 } from '../providers/index.ts';
+import { loadAutoSignalConfig } from '../storage/signalConfigStore.ts';
 import { evaluateConfluence } from './confluence.ts';
 import { validateMarketDataQuality } from './dataQuality.ts';
 import { evaluateEntryPrecision } from './entryPrecision.ts';
@@ -22,12 +24,15 @@ import {
   analyzeLiquidityIntelligence,
   DEFAULT_LIQUIDITY_CONFIG,
   evaluateLiquidityAndSlippage,
+  evaluateMtfLiquidityAlignment,
+  smcConfigToLiquidityIntelConfig,
 } from './liquidity.ts';
-import { evaluateMarketRegime } from './marketRegime.ts';
+import { evaluateHierarchicalMarketRegime, evaluateMarketRegime } from './marketRegime.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
 import { buildCanonicalInstrumentMapping } from './normalization.ts';
 import { buildResearchSetup } from './riskSetup.ts';
-import { analyzeMarketStructure } from './structure.ts';
+import { detectEarlySetupLayer } from './signalStrategy.ts';
+import { analyzeMarketStructure, smcConfigToStructureOptions } from './structure.ts';
 import { runIndependentResearchVerification } from './verifier.ts';
 
 // In-memory recent analysis audit ring buffer (volatile server runtime memory, clearly labeled)
@@ -42,19 +47,45 @@ export async function runFullInstrumentAnalysis(params: {
   exchange: ExchangeId;
   exchangeSymbol: string;
   timeframe: PrimaryTimeframe;
+  regimePolicy?: RegimePolicyMode;
   riskRewardReference?: number;
   liquidityConfig?: LiquidityConfig;
   fundingConfig?: FundingConfig;
 }): Promise<FullAnalysisReport> {
+  const config = loadAutoSignalConfig().config;
   const liquidityCfg = params.liquidityConfig ?? DEFAULT_LIQUIDITY_CONFIG;
   const fundingCfg = params.fundingConfig ?? DEFAULT_FUNDING_CONFIG;
   const stack = MTF_STACKS[params.timeframe];
+  const policyMode: RegimePolicyMode =
+    params.regimePolicy ?? config.strategy.regimePolicy ?? 'BALANCED';
 
-  const [bundle, lowerRes, higherRes] = await Promise.all([
+  const fetchRegimeExtra = (tf: '15m' | '1h' | '4h') => {
+    if (tf === params.timeframe || tf === stack.lower || tf === stack.higher) {
+      return Promise.resolve(null);
+    }
+    return fetchCandlesForExchange(params.exchange, params.exchangeSymbol, tf, 160);
+  };
+
+  const [bundle, lowerRes, higherRes, extra15m, extra1h, extra4h] = await Promise.all([
     fetchMarketDataBundle(params.exchange, params.exchangeSymbol, params.timeframe, 240),
     fetchCandlesForExchange(params.exchange, params.exchangeSymbol, stack.lower, 160),
     fetchCandlesForExchange(params.exchange, params.exchangeSymbol, stack.higher, 160),
+    fetchRegimeExtra('15m'),
+    fetchRegimeExtra('1h'),
+    fetchRegimeExtra('4h'),
   ]);
+
+  const primaryError = bundle.providerErrors.length > 0 ? bundle.providerErrors[0] : null;
+  const resolveRegimeTf = (tf: '15m' | '1h' | '4h', extra: typeof extra15m) => {
+    if (params.timeframe === tf) return { candles: bundle.candles, error: primaryError };
+    if (stack.lower === tf) return { candles: lowerRes.candles, error: lowerRes.error };
+    if (stack.higher === tf) return { candles: higherRes.candles, error: higherRes.error };
+    return { candles: extra?.candles ?? [], error: extra?.error ?? null };
+  };
+
+  const regime15mInput = resolveRegimeTf('15m', extra15m);
+  const regime1hInput = resolveRegimeTf('1h', extra1h);
+  const regime4hInput = resolveRegimeTf('4h', extra4h);
 
   const nowMs = Date.now();
   const { report: dataQuality, validClosedCandles } = validateMarketDataQuality(bundle.candles, {
@@ -70,7 +101,9 @@ export async function runFullInstrumentAnalysis(params: {
 
   // Fail closed: if primary candle data quality fails, do NOT run technical analysis or create a candidate
   const technical = dataQuality.passed ? runTechnicalAnalysis(validClosedCandles) : null;
-  const structure = dataQuality.passed ? analyzeMarketStructure(validClosedCandles) : null;
+  const structure = dataQuality.passed
+    ? analyzeMarketStructure(validClosedCandles, smcConfigToStructureOptions(config.strategy.smc))
+    : null;
 
   const marketRegime = evaluateMarketRegime({
     closedCandles: validClosedCandles,
@@ -79,6 +112,17 @@ export async function runFullInstrumentAnalysis(params: {
     timeframe: params.timeframe,
     nowMs,
     enforceFreshness: false,
+  });
+
+  const hierarchicalRegime = evaluateHierarchicalMarketRegime({
+    candles15m: regime15mInput.candles,
+    candles1h: regime1hInput.candles,
+    candles4h: regime4hInput.candles,
+    error15m: regime15mInput.error,
+    error1h: regime1hInput.error,
+    error4h: regime4hInput.error,
+    policyMode,
+    nowMs,
   });
 
   const setup = buildResearchSetup({
@@ -105,11 +149,25 @@ export async function runFullInstrumentAnalysis(params: {
   });
 
   const liquidity = evaluateLiquidityAndSlippage(bundle.orderBook, candidateDirection, liquidityCfg, nowMs);
+  const liqIntelCfg = smcConfigToLiquidityIntelConfig(config.strategy.smc);
+  const mtfLiquidity = evaluateMtfLiquidityAlignment({
+    candidateDirection,
+    candles15m: regime15mInput.candles,
+    candles1h: regime1hInput.candles,
+    candles4h: regime4hInput.candles,
+    equalLevelTolerancePct: liqIntelCfg.equalLevelTolerancePct,
+    sweepLookbackBars: liqIntelCfg.sweepLookbackBars,
+    nowMs,
+  });
   const liquidityIntelligence = analyzeLiquidityIntelligence({
     closedCandles: validClosedCandles,
     structure,
     orderBook: bundle.orderBook,
     candidateDirection,
+    candles15m: regime15mInput.candles,
+    candles1h: regime1hInput.candles,
+    candles4h: regime4hInput.candles,
+    config: liqIntelCfg,
     nowMs,
   });
   liquidity.intelligence = liquidityIntelligence;
@@ -121,9 +179,31 @@ export async function runFullInstrumentAnalysis(params: {
     structure,
     mtf,
     marketRegime,
+    hierarchicalRegime,
     liquidityIntelligence,
+    mtfLiquidity,
+    minRiskReward: params.riskRewardReference ?? 3,
     currentMarketPrice: liquidity.midPrice,
     timeframe: params.timeframe,
+    config,
+    nowMs,
+  });
+
+  const earlySetup = detectEarlySetupLayer({
+    closedCandles: validClosedCandles,
+    technical,
+    structure,
+    mtf,
+    marketRegime,
+    hierarchicalRegime,
+    liquidityIntelligence,
+    mtfLiquidity,
+    entryPrecision,
+    candidateDirection,
+    strategyPassed: setup.status === 'PASS' && entryPrecision.entryReady,
+    currentMarketPrice: liquidity.midPrice,
+    minRiskReward: params.riskRewardReference ?? 3,
+    config,
     nowMs,
   });
 
@@ -140,7 +220,10 @@ export async function runFullInstrumentAnalysis(params: {
       technical,
       structure,
       marketRegime,
+      hierarchicalRegime,
+      regimePolicy: policyMode,
       liquidityIntelligence,
+      mtfLiquidity,
       mtf,
       liquidity,
       funding,
@@ -154,8 +237,16 @@ export async function runFullInstrumentAnalysis(params: {
         primary: bundle.candles,
         higher: higherRes.candles,
         lowerError: lowerRes.error,
-        primaryError: bundle.providerErrors.length > 0 ? bundle.providerErrors[0] : null,
+        primaryError: primaryError,
         higherError: higherRes.error,
+      },
+      rawRegimeCandles: {
+        candles15m: regime15mInput.candles,
+        candles1h: regime1hInput.candles,
+        candles4h: regime4hInput.candles,
+        error15m: regime15mInput.error,
+        error1h: regime1hInput.error,
+        error4h: regime4hInput.error,
       },
       rawOrderBook: bundle.orderBook,
       rawFunding: bundle.funding,
@@ -176,8 +267,11 @@ export async function runFullInstrumentAnalysis(params: {
     technical,
     structure,
     marketRegime,
+    hierarchicalRegime,
     liquidityIntelligence,
+    mtfLiquidity,
     entryPrecision,
+    earlySetup,
     mtf,
     liquidity,
     funding,

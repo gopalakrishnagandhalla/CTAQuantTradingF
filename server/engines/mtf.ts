@@ -1,14 +1,81 @@
 import type {
   CandidateDirection,
   CheckStatus,
+  MarketStructureResult,
   MtfConfirmationResult,
   OhlcvCandle,
   PrimaryTimeframe,
+  TechnicalAnalysisResult,
   Timeframe,
   TimeframeBiasSummary,
 } from '../../src/types/market.ts';
 import { validateMarketDataQuality } from './dataQuality.ts';
 import { runTechnicalAnalysis } from './indicators.ts';
+import { analyzeMarketStructure } from './structure.ts';
+
+export const HIERARCHICAL_REGIME_TIMEFRAMES = ['15m', '1h', '4h'] as const;
+export type HierarchicalRegimeTimeframe = (typeof HIERARCHICAL_REGIME_TIMEFRAMES)[number];
+
+export interface HierarchicalTimeframeContext {
+  timeframe: HierarchicalRegimeTimeframe;
+  dataQualityStatus: 'PASS' | 'BLOCKED' | 'FAIL';
+  closedCandles: OhlcvCandle[];
+  latestCloseTime: number | null;
+  ageMs: number | null;
+  technical: TechnicalAnalysisResult | null;
+  structure: MarketStructureResult | null;
+  blockingReasons: string[];
+}
+
+export function evaluateHierarchicalTimeframeContext(params: {
+  timeframe: HierarchicalRegimeTimeframe;
+  candles?: OhlcvCandle[] | null;
+  providerError?: string | null;
+  nowMs?: number;
+}): HierarchicalTimeframeContext {
+  const nowMs = params.nowMs ?? Date.now();
+  const safeCandles = Array.isArray(params.candles) ? params.candles : [];
+  const { report, validClosedCandles } = validateMarketDataQuality(safeCandles, {
+    timeframe: params.timeframe,
+    minClosedCandles: 60,
+    providerErrors: params.providerError ? [params.providerError] : [],
+    nowMs,
+  });
+
+  const latestCloseTime =
+    validClosedCandles.length > 0
+      ? validClosedCandles[validClosedCandles.length - 1].closeTime
+      : safeCandles.filter((c) => c.isClosed).slice(-1)[0]?.closeTime ?? null;
+
+  if (!report.passed || validClosedCandles.length < 60) {
+    const staleCheck = report.checks.find((c) => c.code === 'CANDLE_FRESHNESS' && c.status !== 'PASS');
+    return {
+      timeframe: params.timeframe,
+      dataQualityStatus:
+        report.closedCandlesCount >= 60 && staleCheck ? 'FAIL' : 'BLOCKED',
+      closedCandles: validClosedCandles,
+      latestCloseTime,
+      ageMs: report.latestClosedCandleAgeMs,
+      technical: null,
+      structure: null,
+      blockingReasons:
+        report.blockingReasons.length > 0
+          ? report.blockingReasons
+          : [`${params.timeframe.toUpperCase()} failed closed-candle data quality checks`],
+    };
+  }
+
+  return {
+    timeframe: params.timeframe,
+    dataQualityStatus: 'PASS',
+    closedCandles: validClosedCandles,
+    latestCloseTime,
+    ageMs: report.latestClosedCandleAgeMs,
+    technical: runTechnicalAnalysis(validClosedCandles),
+    structure: analyzeMarketStructure(validClosedCandles),
+    blockingReasons: [],
+  };
+}
 
 export const MTF_STACKS: Record<
   PrimaryTimeframe,

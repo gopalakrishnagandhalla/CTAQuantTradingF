@@ -1,6 +1,7 @@
 import type {
   CandidateDirection,
   CheckStatus,
+  DirectionalBias,
   LiquidityAnalysisResult,
   LiquidityConfig,
   LiquidityIntelligenceResult,
@@ -8,11 +9,14 @@ import type {
   LiquiditySweepEvent,
   LiquidityZoneValidation,
   MarketStructureResult,
+  MtfLiquidityAlignmentResult,
+  MtfLiquidityTimeframeSummary,
   OhlcvCandle,
   OrderBookAbsorptionMetrics,
   OrderBookImbalanceMetrics,
   OrderBookLevel,
   OrderBookSnapshot,
+  SmcConfig,
   StopHuntPattern,
 } from '../../src/types/market.ts';
 import { analyzeMarketStructure } from './structure.ts';
@@ -608,12 +612,270 @@ export function computeOrderBookImbalance(
   };
 }
 
+export interface LiquidityIntelligenceConfig {
+  equalLevelTolerancePct: number;
+  sweepLookbackBars: number;
+  sweepMinWickToBodyRatio: number;
+  opposingPoolMaxProximityPct: number;
+}
+
+export const DEFAULT_LIQUIDITY_INTEL_CONFIG: LiquidityIntelligenceConfig = {
+  equalLevelTolerancePct: 0.18,
+  sweepLookbackBars: 12,
+  sweepMinWickToBodyRatio: 1.1,
+  opposingPoolMaxProximityPct: 0.25,
+};
+
+export function smcConfigToLiquidityIntelConfig(smc?: Partial<SmcConfig>): LiquidityIntelligenceConfig {
+  return {
+    equalLevelTolerancePct: smc?.equalLevelTolerancePct ?? 0.18,
+    sweepLookbackBars: smc?.sweepLookbackBars ?? 12,
+    sweepMinWickToBodyRatio: smc?.sweepMinWickToBodyRatio ?? 1.1,
+    opposingPoolMaxProximityPct: 0.25,
+  };
+}
+
 export interface AnalyzeLiquidityIntelligenceInput {
   closedCandles: OhlcvCandle[];
   structure?: MarketStructureResult | null;
   orderBook?: OrderBookSnapshot | null;
   candidateDirection?: CandidateDirection;
+  config?: Partial<LiquidityIntelligenceConfig>;
+  candles15m?: OhlcvCandle[] | null;
+  candles1h?: OhlcvCandle[] | null;
+  candles4h?: OhlcvCandle[] | null;
   nowMs?: number;
+}
+
+function summarizeTimeframeLiquidity(params: {
+  timeframe: '15m' | '1h' | '4h';
+  candles?: OhlcvCandle[] | null;
+  candidateDirection: CandidateDirection;
+  equalTolerancePct: number;
+  sweepLookbackBars: number;
+}): MtfLiquidityTimeframeSummary {
+  const closed = (params.candles ?? []).filter((c) => c.isClosed);
+  if (closed.length < 20) {
+    return {
+      timeframe: params.timeframe,
+      dataStatus: 'BLOCKED',
+      closedCandleCount: closed.length,
+      equalHighsCount: 0,
+      equalLowsCount: 0,
+      nearestBuySidePool: null,
+      nearestSellSidePool: null,
+      recentAlignedSweep: false,
+      recentOpposingSweep: false,
+      bias: 'BLOCKED',
+      notes: [`${params.timeframe} liquidity blocked (${closed.length} closed bars < 20 required)`],
+    };
+  }
+
+  const struct = analyzeMarketStructure(closed, {
+    equalLevelTolerancePct: params.equalTolerancePct,
+    sweepLookbackBars: params.sweepLookbackBars,
+  });
+  const bsl = clusterSwingPools(struct.swingPoints, 'BUY_SIDE', params.equalTolerancePct / 100);
+  const ssl = clusterSwingPools(struct.swingPoints, 'SELL_SIDE', params.equalTolerancePct / 100);
+  const lastPrice = closed[closed.length - 1].close;
+
+  const nearestBuy =
+    [...bsl.equalPools, ...bsl.singlePools]
+      .filter((p) => p.referencePrice > lastPrice)
+      .sort((a, b) => a.referencePrice - b.referencePrice)[0]?.referencePrice ?? null;
+  const nearestSell =
+    [...ssl.equalPools, ...ssl.singlePools]
+      .filter((p) => p.referencePrice < lastPrice)
+      .sort((a, b) => b.referencePrice - a.referencePrice)[0]?.referencePrice ?? null;
+
+  const tail = closed.slice(-Math.min(closed.length, params.sweepLookbackBars));
+  let sweptLowReclaimed = false;
+  let sweptHighReclaimed = false;
+  const allBsl = [...bsl.equalPools, ...bsl.singlePools];
+  const allSsl = [...ssl.equalPools, ...ssl.singlePools];
+
+  for (const bar of tail) {
+    for (const p of allSsl) {
+      const pTime = Number(p.id.split('-').pop() ?? 0);
+      if (pTime < bar.openTime && bar.low < p.priceLow && bar.close > p.priceLow) {
+        sweptLowReclaimed = true;
+      }
+    }
+    for (const p of allBsl) {
+      const pTime = Number(p.id.split('-').pop() ?? 0);
+      if (pTime < bar.openTime && bar.high > p.priceHigh && bar.close < p.priceHigh) {
+        sweptHighReclaimed = true;
+      }
+    }
+  }
+
+  const recentAlignedSweep =
+    params.candidateDirection === 'LONG'
+      ? sweptLowReclaimed
+      : params.candidateDirection === 'SHORT'
+        ? sweptHighReclaimed
+        : false;
+  const recentOpposingSweep =
+    params.candidateDirection === 'LONG'
+      ? sweptHighReclaimed
+      : params.candidateDirection === 'SHORT'
+        ? sweptLowReclaimed
+        : false;
+
+  const notes: string[] = [];
+  if (bsl.equalPools.length > 0) notes.push(`${bsl.equalPools.length} EqH`);
+  if (ssl.equalPools.length > 0) notes.push(`${ssl.equalPools.length} EqL`);
+  if (sweptLowReclaimed) notes.push('SSL sweep reclaimed');
+  if (sweptHighReclaimed) notes.push('BSL sweep reclaimed');
+  if (notes.length === 0) notes.push(`Structure=${struct.structureBias}`);
+
+  return {
+    timeframe: params.timeframe,
+    dataStatus: closed.length >= 60 ? 'PASS' : 'PASS',
+    closedCandleCount: closed.length,
+    equalHighsCount: bsl.equalPools.length,
+    equalLowsCount: ssl.equalPools.length,
+    nearestBuySidePool: nearestBuy,
+    nearestSellSidePool: nearestSell,
+    recentAlignedSweep,
+    recentOpposingSweep,
+    bias: struct.structureBias,
+    notes,
+  };
+}
+
+export function evaluateMtfLiquidityAlignment(params: {
+  candidateDirection: CandidateDirection;
+  candles15m?: OhlcvCandle[] | null;
+  candles1h?: OhlcvCandle[] | null;
+  candles4h?: OhlcvCandle[] | null;
+  equalLevelTolerancePct?: number;
+  sweepLookbackBars?: number;
+  nowMs?: number;
+}): MtfLiquidityAlignmentResult {
+  const evaluatedAt = new Date(params.nowMs ?? Date.now()).toISOString();
+  const tol = params.equalLevelTolerancePct ?? 0.18;
+  const look = params.sweepLookbackBars ?? 12;
+
+  const tf15m = summarizeTimeframeLiquidity({
+    timeframe: '15m',
+    candles: params.candles15m,
+    candidateDirection: params.candidateDirection,
+    equalTolerancePct: tol,
+    sweepLookbackBars: look,
+  });
+  const tf1h = summarizeTimeframeLiquidity({
+    timeframe: '1h',
+    candles: params.candles1h,
+    candidateDirection: params.candidateDirection,
+    equalTolerancePct: tol,
+    sweepLookbackBars: look,
+  });
+  const tf4h = summarizeTimeframeLiquidity({
+    timeframe: '4h',
+    candles: params.candles4h,
+    candidateDirection: params.candidateDirection,
+    equalTolerancePct: tol,
+    sweepLookbackBars: look,
+  });
+
+  if (tf15m.dataStatus === 'BLOCKED' || tf1h.dataStatus === 'BLOCKED' || tf4h.dataStatus === 'BLOCKED') {
+    const blockedTfs = [tf15m, tf1h, tf4h].filter((t) => t.dataStatus === 'BLOCKED').map((t) => t.timeframe);
+    return {
+      status: 'UNAVAILABLE',
+      candidateDirection: params.candidateDirection,
+      alignment: 'UNAVAILABLE',
+      alignedForDirection: false,
+      opposingHtfPoolAhead: false,
+      htfSweepConfirmed: false,
+      tf15m,
+      tf1h,
+      tf4h,
+      reasons: [`Multi-timeframe liquidity unavailable for: ${blockedTfs.join(', ')}`],
+      evaluatedAt,
+    };
+  }
+
+  const lastPrice15m =
+    (params.candles15m ?? []).filter((c) => c.isClosed).slice(-1)[0]?.close ?? null;
+  const checkProximityOpposing = (poolPrice: number | null, side: 'LONG' | 'SHORT'): boolean => {
+    if (!lastPrice15m || !poolPrice) return false;
+    const distPct = Math.abs(poolPrice - lastPrice15m) / lastPrice15m;
+    return side === 'LONG'
+      ? poolPrice > lastPrice15m && distPct <= 0.004
+      : poolPrice < lastPrice15m && distPct <= 0.004;
+  };
+
+  const opposingHtfPoolAhead =
+    params.candidateDirection === 'LONG'
+      ? checkProximityOpposing(tf1h.nearestBuySidePool, 'LONG') ||
+        checkProximityOpposing(tf4h.nearestBuySidePool, 'LONG')
+      : params.candidateDirection === 'SHORT'
+        ? checkProximityOpposing(tf1h.nearestSellSidePool, 'SHORT') ||
+          checkProximityOpposing(tf4h.nearestSellSidePool, 'SHORT')
+        : false;
+
+  const expectedBias: DirectionalBias | null =
+    params.candidateDirection === 'LONG'
+      ? 'BULLISH'
+      : params.candidateDirection === 'SHORT'
+        ? 'BEARISH'
+        : null;
+  const opposingBias: DirectionalBias | null =
+    params.candidateDirection === 'LONG'
+      ? 'BEARISH'
+      : params.candidateDirection === 'SHORT'
+        ? 'BULLISH'
+        : null;
+
+  const tf4hOpposes = opposingBias !== null && tf4h.bias === opposingBias;
+  const tf1hOpposes = opposingBias !== null && tf1h.bias === opposingBias;
+  const htfSweepConfirmed = tf1h.recentAlignedSweep || tf4h.recentAlignedSweep;
+
+  const reasons: string[] = [];
+  let alignment: MtfLiquidityAlignmentResult['alignment'] = 'PARTIAL_ALIGNMENT';
+  let status: CheckStatus = 'PASS';
+
+  if (!expectedBias) {
+    alignment =
+      tf15m.bias === 'BULLISH' && tf1h.bias === 'BULLISH' && tf4h.bias === 'BULLISH'
+        ? 'ALIGNED_BULLISH'
+        : tf15m.bias === 'BEARISH' && tf1h.bias === 'BEARISH' && tf4h.bias === 'BEARISH'
+          ? 'ALIGNED_BEARISH'
+          : 'PARTIAL_ALIGNMENT';
+    status = 'UNAVAILABLE';
+    reasons.push(`MTF Liquidity snapshot: 15m=${tf15m.bias}, 1h=${tf1h.bias}, 4h=${tf4h.bias}`);
+  } else if (tf4hOpposes || tf1hOpposes || opposingHtfPoolAhead) {
+    alignment = 'CONFLICTING_HTF_LIQUIDITY';
+    status = 'FAIL';
+    if (tf4hOpposes) reasons.push(`4H liquidity structure bias (${tf4h.bias}) opposes ${params.candidateDirection}`);
+    if (tf1hOpposes) reasons.push(`1H liquidity structure bias (${tf1h.bias}) opposes ${params.candidateDirection}`);
+    if (opposingHtfPoolAhead) reasons.push('Immediate opposing 1H/4H liquidity pool sits within 0.40% ahead of entry');
+  } else if (tf1h.bias === expectedBias && tf4h.bias === expectedBias) {
+    alignment = expectedBias === 'BULLISH' ? 'ALIGNED_BULLISH' : 'ALIGNED_BEARISH';
+    status = 'PASS';
+    reasons.push(
+      `15m/1h/4h liquidity aligned ${expectedBias}${htfSweepConfirmed ? ' with HTF reclaimed sweep confirmation' : ''}`
+    );
+  } else {
+    alignment = 'PARTIAL_ALIGNMENT';
+    status = 'PASS';
+    reasons.push(`Partial MTF liquidity alignment (1h=${tf1h.bias}, 4h=${tf4h.bias}, no opposing HTF obstruction)`);
+  }
+
+  return {
+    status,
+    candidateDirection: params.candidateDirection,
+    alignment,
+    alignedForDirection: status === 'PASS' && !tf4hOpposes && !tf1hOpposes && !opposingHtfPoolAhead,
+    opposingHtfPoolAhead,
+    htfSweepConfirmed,
+    tf15m,
+    tf1h,
+    tf4h,
+    reasons,
+    evaluatedAt,
+  };
 }
 
 export function analyzeLiquidityIntelligence(
@@ -621,8 +883,22 @@ export function analyzeLiquidityIntelligence(
 ): LiquidityIntelligenceResult {
   const evaluatedAt = new Date(input.nowMs ?? Date.now()).toISOString();
   const closedCandles = input.closedCandles.filter((c) => c.isClosed);
+  const liqCfg: LiquidityIntelligenceConfig = {
+    equalLevelTolerancePct: input.config?.equalLevelTolerancePct ?? DEFAULT_LIQUIDITY_INTEL_CONFIG.equalLevelTolerancePct,
+    sweepLookbackBars: input.config?.sweepLookbackBars ?? DEFAULT_LIQUIDITY_INTEL_CONFIG.sweepLookbackBars,
+    sweepMinWickToBodyRatio: input.config?.sweepMinWickToBodyRatio ?? DEFAULT_LIQUIDITY_INTEL_CONFIG.sweepMinWickToBodyRatio,
+    opposingPoolMaxProximityPct:
+      input.config?.opposingPoolMaxProximityPct ?? DEFAULT_LIQUIDITY_INTEL_CONFIG.opposingPoolMaxProximityPct,
+  };
+
   const structure =
-    input.structure ?? (closedCandles.length >= 10 ? analyzeMarketStructure(closedCandles) : null);
+    input.structure ??
+    (closedCandles.length >= 10
+      ? analyzeMarketStructure(closedCandles, {
+          equalLevelTolerancePct: liqCfg.equalLevelTolerancePct,
+          sweepLookbackBars: liqCfg.sweepLookbackBars,
+        })
+      : null);
 
   const imbalance = computeOrderBookImbalance(input.orderBook ?? null, 12);
 
@@ -653,8 +929,9 @@ export function analyzeLiquidityIntelligence(
     };
   }
 
-  const bslClustered = clusterSwingPools(structure.swingPoints, 'BUY_SIDE');
-  const sslClustered = clusterSwingPools(structure.swingPoints, 'SELL_SIDE');
+  const tolRatio = liqCfg.equalLevelTolerancePct / 100;
+  const bslClustered = clusterSwingPools(structure.swingPoints, 'BUY_SIDE', tolRatio);
+  const sslClustered = clusterSwingPools(structure.swingPoints, 'SELL_SIDE', tolRatio);
 
   const buySideLiquidity = [...bslClustered.equalPools, ...bslClustered.singlePools];
   const sellSideLiquidity = [...sslClustered.equalPools, ...sslClustered.singlePools];
@@ -667,13 +944,14 @@ export function analyzeLiquidityIntelligence(
       ? volTail.reduce((acc, c) => acc + c.volume, 0) / volTail.length
       : 0;
 
-  // Inspect recent 12 closed candles for liquidity sweeps & stop-hunt patterns
+  // Inspect recent configurable lookback closed candles for liquidity sweeps (reclaimed vs failed expansion) & stop hunts
   const sweeps: LiquiditySweepEvent[] = [];
   const stopHunts: StopHuntPattern[] = [];
-  const sweepStart = Math.max(0, closedCandles.length - 12);
+  const sweepStart = Math.max(0, closedCandles.length - liqCfg.sweepLookbackBars);
 
   for (let i = sweepStart; i < closedCandles.length; i += 1) {
     const candle = closedCandles[i];
+    const nextCandle = i + 1 < closedCandles.length ? closedCandles[i + 1] : null;
     const relVol = avgVol > 0 ? candle.volume / avgVol : 1;
     const body = Math.max(Math.abs(candle.close - candle.open), candle.close * 1e-6);
 
@@ -683,10 +961,18 @@ export function analyzeLiquidityIntelligence(
       if (poolTime >= candle.openTime) continue;
 
       if (candle.high > pool.priceHigh && candle.close < pool.priceHigh) {
-        pool.swept = true;
-        pool.sweptAtTime = candle.openTime;
         const upperWick = candle.high - Math.max(candle.open, candle.close);
         const wickToBodyRatio = Number((upperWick / body).toFixed(2));
+        // Invalidate reclaimed sweep if immediately following closed bar expanded cleanly above the swept extreme
+        const invalidatedImmediately =
+          nextCandle !== null && nextCandle.close > candle.high;
+        const reclaimed = !invalidatedImmediately;
+        const rejectionConfirmed =
+          reclaimed && wickToBodyRatio >= liqCfg.sweepMinWickToBodyRatio && candle.close < pool.priceHigh;
+
+        pool.swept = reclaimed;
+        pool.sweptAtTime = reclaimed ? candle.openTime : null;
+
         sweeps.push({
           side: 'BUY_SIDE',
           poolId: pool.id,
@@ -694,12 +980,21 @@ export function analyzeLiquidityIntelligence(
           wickExtreme: candle.high,
           closePrice: candle.close,
           candleOpenTime: candle.openTime,
-          reclaimed: true,
+          reclaimed,
+          rejectionConfirmed,
+          sweepOutcome: reclaimed
+            ? rejectionConfirmed
+              ? 'RECLAIMED'
+              : 'REJECTED_AT_LEVEL'
+            : 'FAILED_EXPANSION',
+          wickToBodyRatio,
           volumeExpansion: relVol >= 1.2,
-          description: `Candle pierced buy-side liquidity (${pool.priceHigh.toFixed(4)}) to ${candle.high.toFixed(4)} and closed back below at ${candle.close.toFixed(4)}`,
+          description: reclaimed
+            ? `Candle pierced buy-side liquidity (${pool.priceHigh.toFixed(4)}) to ${candle.high.toFixed(4)} and closed back below at ${candle.close.toFixed(4)}`
+            : `Buy-side sweep attempt at ${pool.priceHigh.toFixed(4)} invalidated by immediate expansion above wick extreme`,
         });
 
-        if (wickToBodyRatio >= 1.4 && relVol >= 1.1) {
+        if (reclaimed && wickToBodyRatio >= Math.max(1.4, liqCfg.sweepMinWickToBodyRatio) && relVol >= 1.1) {
           stopHunts.push({
             detected: true,
             directionBias: 'BEARISH_REVERSAL',
@@ -712,6 +1007,24 @@ export function analyzeLiquidityIntelligence(
             description: `Observable bearish rejection after sweeping buy-side level ${pool.priceHigh.toFixed(4)} (wick/body ${wickToBodyRatio}x, rVol ${relVol.toFixed(2)}x).`,
           });
         }
+      } else if (candle.high > pool.priceHigh && candle.close >= pool.priceHigh) {
+        // Record un-reclaimed breakout / failed sweep for transparency without marking reclaimed=true
+        const upperWick = candle.high - Math.max(candle.open, candle.close);
+        const wickToBodyRatio = Number((upperWick / body).toFixed(2));
+        sweeps.push({
+          side: 'BUY_SIDE',
+          poolId: pool.id,
+          sweptLevel: pool.priceHigh,
+          wickExtreme: candle.high,
+          closePrice: candle.close,
+          candleOpenTime: candle.openTime,
+          reclaimed: false,
+          rejectionConfirmed: false,
+          sweepOutcome: 'FAILED_EXPANSION',
+          wickToBodyRatio,
+          volumeExpansion: relVol >= 1.2,
+          description: `Candle expanded above buy-side level ${pool.priceHigh.toFixed(4)} and closed at ${candle.close.toFixed(4)} without reclaiming below.`,
+        });
       }
     }
 
@@ -720,10 +1033,17 @@ export function analyzeLiquidityIntelligence(
       if (poolTime >= candle.openTime) continue;
 
       if (candle.low < pool.priceLow && candle.close > pool.priceLow) {
-        pool.swept = true;
-        pool.sweptAtTime = candle.openTime;
         const lowerWick = Math.min(candle.open, candle.close) - candle.low;
         const wickToBodyRatio = Number((lowerWick / body).toFixed(2));
+        const invalidatedImmediately =
+          nextCandle !== null && nextCandle.close < candle.low;
+        const reclaimed = !invalidatedImmediately;
+        const rejectionConfirmed =
+          reclaimed && wickToBodyRatio >= liqCfg.sweepMinWickToBodyRatio && candle.close > pool.priceLow;
+
+        pool.swept = reclaimed;
+        pool.sweptAtTime = reclaimed ? candle.openTime : null;
+
         sweeps.push({
           side: 'SELL_SIDE',
           poolId: pool.id,
@@ -731,12 +1051,21 @@ export function analyzeLiquidityIntelligence(
           wickExtreme: candle.low,
           closePrice: candle.close,
           candleOpenTime: candle.openTime,
-          reclaimed: true,
+          reclaimed,
+          rejectionConfirmed,
+          sweepOutcome: reclaimed
+            ? rejectionConfirmed
+              ? 'RECLAIMED'
+              : 'REJECTED_AT_LEVEL'
+            : 'FAILED_EXPANSION',
+          wickToBodyRatio,
           volumeExpansion: relVol >= 1.2,
-          description: `Candle pierced sell-side liquidity (${pool.priceLow.toFixed(4)}) to ${candle.low.toFixed(4)} and closed back above at ${candle.close.toFixed(4)}`,
+          description: reclaimed
+            ? `Candle pierced sell-side liquidity (${pool.priceLow.toFixed(4)}) to ${candle.low.toFixed(4)} and closed back above at ${candle.close.toFixed(4)}`
+            : `Sell-side sweep attempt at ${pool.priceLow.toFixed(4)} invalidated by immediate expansion below wick extreme`,
         });
 
-        if (wickToBodyRatio >= 1.4 && relVol >= 1.1) {
+        if (reclaimed && wickToBodyRatio >= Math.max(1.4, liqCfg.sweepMinWickToBodyRatio) && relVol >= 1.1) {
           stopHunts.push({
             detected: true,
             directionBias: 'BULLISH_REVERSAL',
@@ -749,6 +1078,23 @@ export function analyzeLiquidityIntelligence(
             description: `Observable bullish rejection after sweeping sell-side level ${pool.priceLow.toFixed(4)} (wick/body ${wickToBodyRatio}x, rVol ${relVol.toFixed(2)}x).`,
           });
         }
+      } else if (candle.low < pool.priceLow && candle.close <= pool.priceLow) {
+        const lowerWick = Math.min(candle.open, candle.close) - candle.low;
+        const wickToBodyRatio = Number((lowerWick / body).toFixed(2));
+        sweeps.push({
+          side: 'SELL_SIDE',
+          poolId: pool.id,
+          sweptLevel: pool.priceLow,
+          wickExtreme: candle.low,
+          closePrice: candle.close,
+          candleOpenTime: candle.openTime,
+          reclaimed: false,
+          rejectionConfirmed: false,
+          sweepOutcome: 'FAILED_EXPANSION',
+          wickToBodyRatio,
+          volumeExpansion: relVol >= 1.2,
+          description: `Candle expanded below sell-side level ${pool.priceLow.toFixed(4)} and closed at ${candle.close.toFixed(4)} without reclaiming above.`,
+        });
       }
     }
   }
@@ -799,13 +1145,14 @@ export function analyzeLiquidityIntelligence(
     (candidateDirection === 'LONG' && sweeps.some((s) => s.side === 'SELL_SIDE' && s.reclaimed)) ||
     (candidateDirection === 'SHORT' && sweeps.some((s) => s.side === 'BUY_SIDE' && s.reclaimed));
 
+  const maxProxRatio = liqCfg.opposingPoolMaxProximityPct / 100;
   const immediateOpposingConflict =
     (candidateDirection === 'LONG' &&
       buySideLiquidity.some(
         (p) =>
           !p.swept &&
           p.referencePrice > lastPrice &&
-          (p.referencePrice - lastPrice) / lastPrice <= 0.0025 &&
+          (p.referencePrice - lastPrice) / lastPrice <= maxProxRatio &&
           p.touchCount >= 2
       )) ||
     (candidateDirection === 'SHORT' &&
@@ -813,9 +1160,22 @@ export function analyzeLiquidityIntelligence(
         (p) =>
           !p.swept &&
           p.referencePrice < lastPrice &&
-          (lastPrice - p.referencePrice) / lastPrice <= 0.0025 &&
+          (lastPrice - p.referencePrice) / lastPrice <= maxProxRatio &&
           p.touchCount >= 2
       ));
+
+  const mtfLiquidity =
+    input.candles15m || input.candles1h || input.candles4h
+      ? evaluateMtfLiquidityAlignment({
+          candidateDirection,
+          candles15m: input.candles15m,
+          candles1h: input.candles1h,
+          candles4h: input.candles4h,
+          equalLevelTolerancePct: liqCfg.equalLevelTolerancePct,
+          sweepLookbackBars: liqCfg.sweepLookbackBars,
+          nowMs: input.nowMs,
+        })
+      : undefined;
 
   const notes: string[] = [];
   if (bslClustered.equalPools.length > 0) {
@@ -824,17 +1184,25 @@ export function analyzeLiquidityIntelligence(
   if (sslClustered.equalPools.length > 0) {
     notes.push(`${sslClustered.equalPools.length} Equal Lows cluster(s) mapped.`);
   }
-  if (sweeps.length > 0) {
-    notes.push(`${sweeps.length} observable liquidity sweep(s) detected in recent bars.`);
+  const reclaimedCount = sweeps.filter((s) => s.reclaimed).length;
+  if (reclaimedCount > 0) {
+    notes.push(`${reclaimedCount} reclaimed liquidity sweep(s) detected in recent bars.`);
+  }
+  const failedCount = sweeps.filter((s) => !s.reclaimed).length;
+  if (failedCount > 0) {
+    notes.push(`${failedCount} un-reclaimed liquidity expansion(s) observed (not valid reversal sweeps).`);
   }
   if (immediateOpposingConflict) {
-    notes.push('Opposing multi-touch liquidity pool sits within 0.25% ahead of current price.');
+    notes.push(`Opposing multi-touch liquidity pool sits within ${liqCfg.opposingPoolMaxProximityPct}% ahead of current price.`);
+  }
+  if (mtfLiquidity?.status === 'FAIL') {
+    notes.push(...mtfLiquidity.reasons);
   }
 
   const zoneValidation: LiquidityZoneValidation = {
-    status: immediateOpposingConflict ? 'FAIL' : 'PASS',
+    status: immediateOpposingConflict || mtfLiquidity?.opposingHtfPoolAhead ? 'FAIL' : 'PASS',
     nearbyPoolCount: nearbyPools.length,
-    conflictingOpposingPoolNearby: immediateOpposingConflict,
+    conflictingOpposingPoolNearby: immediateOpposingConflict || Boolean(mtfLiquidity?.opposingHtfPoolAhead),
     alignedSweepPresent,
     notes:
       notes.length > 0
@@ -852,6 +1220,7 @@ export function analyzeLiquidityIntelligence(
     orderBookImbalance: imbalance,
     orderBookAbsorption,
     zoneValidation,
+    mtfLiquidity,
     observableEvidenceOnly: true,
     hiddenOrdersDisclaimer: HIDDEN_ORDERS_DISCLAIMER,
     evaluatedAt,

@@ -49,11 +49,12 @@ const TF_MS: Record<string, number> = {
   '5m': 5 * 60_000,
   '15m': 15 * 60_000,
   '1h': 60 * 60_000,
+  '4h': 4 * 60 * 60_000,
 };
 
 function buildSyntheticTrendCandles(params: {
   count: number;
-  timeframe: '5m' | '15m' | '1h';
+  timeframe: '5m' | '15m' | '1h' | '4h';
   direction: 'UP' | 'DOWN';
   startPrice?: number;
   nowMs: number;
@@ -483,6 +484,7 @@ test('Phase F Pipeline Integration: exposes T1/T2/T3 plan and fails closed when 
   const lowerUp = buildSyntheticTrendCandles({ count: 90, timeframe: '5m', direction: 'UP', nowMs });
   const primaryUp = buildSyntheticTrendCandles({ count: 110, timeframe: '15m', direction: 'UP', nowMs });
   const higherUp = buildSyntheticTrendCandles({ count: 90, timeframe: '1h', direction: 'UP', nowMs });
+  const candles4hUp = buildSyntheticTrendCandles({ count: 110, timeframe: '4h', direction: 'UP', nowMs });
   const refMid = primaryUp[primaryUp.length - 1].close;
 
   // Aligned live mid-price -> QUALIFIED_RESEARCH_CANDIDATE with full T1/T2/T3 riskPlan
@@ -494,6 +496,7 @@ test('Phase F Pipeline Integration: exposes T1/T2/T3 plan and fails closed when 
     lowerCandles: lowerUp,
     primaryCandles: primaryUp,
     higherCandles: higherUp,
+    candles4h: candles4hUp,
     venueSnapshots: [
       makeVenueSnapshot({ exchange: 'okx', base: 'BTC', mid: refMid, spreadBps: 1.0, fundingRate: 0.0001, nowMs }),
     ],
@@ -521,6 +524,7 @@ test('Phase F Pipeline Integration: exposes T1/T2/T3 plan and fails closed when 
     lowerCandles: lowerUp,
     primaryCandles: primaryUp,
     higherCandles: higherUp,
+    candles4h: candles4hUp,
     venueSnapshots: [
       makeVenueSnapshot({
         exchange: 'okx',

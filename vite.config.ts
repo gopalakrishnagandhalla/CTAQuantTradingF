@@ -87,7 +87,10 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          // Disabled in dev so vite-plugin-pwa does not inject @vite-plugin-pwa/pwa-entry-point-loaded,
+          // whose registerDevSW() calls import.meta.hot.send() and crashes when HMR is disabled or proxied.
+          // Production builds (npm run build) still generate full Workbox SW + manifest.webmanifest cleanly.
+          enabled: false,
           type: 'module',
         },
       }),

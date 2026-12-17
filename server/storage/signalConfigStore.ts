@@ -6,6 +6,7 @@ import {
   type AutoSignalConfig,
   type ExchangeId,
   type PrimaryTimeframe,
+  type RegimePolicyMode,
   type ScanIntervalSec,
   type ScanProfileMode,
   type SignalAlertEventType,
@@ -18,6 +19,7 @@ const VALID_EXCHANGES = new Set<string>(SUPPORTED_EXCHANGES);
 const VALID_INTERVALS = new Set<number>([60, 180, 300, 900]);
 const VALID_PROFILES = new Set<string>(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH']);
 const VALID_PRIMARY_TFS = new Set<string>(['5m', '15m', '1h', '4h', '1d']);
+const VALID_REGIME_POLICIES = new Set<string>(['STRICT', 'BALANCED', 'ADAPTIVE']);
 const VALID_STRUCTURE_MODES = new Set<string>([
   'BOS_OR_CHOCH',
   'BOS_ONLY',
@@ -66,6 +68,21 @@ export const DEFAULT_AUTO_SIGNAL_CONFIG: AutoSignalConfig = {
     minRelativeVolume: 1.0,
     structureConfirmationMode: 'RETEST_PREFERRED',
     minConfluenceFactors: 4,
+    regimePolicy: 'BALANCED',
+    smc: {
+      pivotLookback: 3,
+      equalLevelTolerancePct: 0.15,
+      displacementMinBodyAtr: 1.0,
+      displacementMinBodyRatio: 0.55,
+      sweepLookbackBars: 12,
+      sweepMinWickToBodyRatio: 1.1,
+      retestMaxWaitBars: 12,
+      requirePremiumDiscountAlignment: false,
+      requireDisplacementForChoch: true,
+      minSetupQualityScore: 60,
+      maxLateEntryChaseAtr: 1.5,
+      earlySetupExpiryBars: 16,
+    },
   },
   executionQuality: {
     testNotionalUsdt: 1000,
@@ -373,6 +390,103 @@ export function validateAutoSignalConfig(raw: unknown): {
       base.strategy.minConfluenceFactors = v;
     }
   }
+  if (st.regimePolicy !== undefined) {
+    if (typeof st.regimePolicy !== 'string' || !VALID_REGIME_POLICIES.has(st.regimePolicy)) {
+      errors.push('strategy.regimePolicy must be STRICT, BALANCED, or ADAPTIVE');
+    } else {
+      base.strategy.regimePolicy = st.regimePolicy as RegimePolicyMode;
+    }
+  }
+  if (st.smc && typeof st.smc === 'object' && base.strategy.smc) {
+    const smcIn = st.smc as Record<string, unknown>;
+    const smcOut = base.strategy.smc;
+    if (smcIn.pivotLookback !== undefined) {
+      const v = asFiniteNumber(smcIn.pivotLookback);
+      if (v === null || !Number.isInteger(v) || v < 2 || v > 6) {
+        errors.push('strategy.smc.pivotLookback must be an integer between 2 and 6');
+      } else {
+        smcOut.pivotLookback = v;
+      }
+    }
+    if (smcIn.equalLevelTolerancePct !== undefined) {
+      const v = asFiniteNumber(smcIn.equalLevelTolerancePct);
+      if (v === null || v < 0.05 || v > 1.0) {
+        errors.push('strategy.smc.equalLevelTolerancePct must be between 0.05 and 1.0');
+      } else {
+        smcOut.equalLevelTolerancePct = v;
+      }
+    }
+    if (smcIn.displacementMinBodyAtr !== undefined) {
+      const v = asFiniteNumber(smcIn.displacementMinBodyAtr);
+      if (v === null || v < 0.6 || v > 4.0) {
+        errors.push('strategy.smc.displacementMinBodyAtr must be between 0.6 and 4.0');
+      } else {
+        smcOut.displacementMinBodyAtr = v;
+      }
+    }
+    if (smcIn.displacementMinBodyRatio !== undefined) {
+      const v = asFiniteNumber(smcIn.displacementMinBodyRatio);
+      if (v === null || v < 0.3 || v > 0.9) {
+        errors.push('strategy.smc.displacementMinBodyRatio must be between 0.3 and 0.9');
+      } else {
+        smcOut.displacementMinBodyRatio = v;
+      }
+    }
+    if (smcIn.sweepLookbackBars !== undefined) {
+      const v = asFiniteNumber(smcIn.sweepLookbackBars);
+      if (v === null || !Number.isInteger(v) || v < 4 || v > 30) {
+        errors.push('strategy.smc.sweepLookbackBars must be an integer between 4 and 30');
+      } else {
+        smcOut.sweepLookbackBars = v;
+      }
+    }
+    if (smcIn.sweepMinWickToBodyRatio !== undefined) {
+      const v = asFiniteNumber(smcIn.sweepMinWickToBodyRatio);
+      if (v === null || v < 0.5 || v > 5.0) {
+        errors.push('strategy.smc.sweepMinWickToBodyRatio must be between 0.5 and 5.0');
+      } else {
+        smcOut.sweepMinWickToBodyRatio = v;
+      }
+    }
+    if (smcIn.retestMaxWaitBars !== undefined) {
+      const v = asFiniteNumber(smcIn.retestMaxWaitBars);
+      if (v === null || !Number.isInteger(v) || v < 3 || v > 30) {
+        errors.push('strategy.smc.retestMaxWaitBars must be an integer between 3 and 30');
+      } else {
+        smcOut.retestMaxWaitBars = v;
+      }
+    }
+    if (smcIn.requirePremiumDiscountAlignment !== undefined) {
+      smcOut.requirePremiumDiscountAlignment = Boolean(smcIn.requirePremiumDiscountAlignment);
+    }
+    if (smcIn.requireDisplacementForChoch !== undefined) {
+      smcOut.requireDisplacementForChoch = Boolean(smcIn.requireDisplacementForChoch);
+    }
+    if (smcIn.minSetupQualityScore !== undefined) {
+      const v = asFiniteNumber(smcIn.minSetupQualityScore);
+      if (v === null || v < 30 || v > 95) {
+        errors.push('strategy.smc.minSetupQualityScore must be between 30 and 95');
+      } else {
+        smcOut.minSetupQualityScore = v;
+      }
+    }
+    if (smcIn.maxLateEntryChaseAtr !== undefined) {
+      const v = asFiniteNumber(smcIn.maxLateEntryChaseAtr);
+      if (v === null || v < 0.5 || v > 4.0) {
+        errors.push('strategy.smc.maxLateEntryChaseAtr must be between 0.5 and 4.0');
+      } else {
+        smcOut.maxLateEntryChaseAtr = v;
+      }
+    }
+    if (smcIn.earlySetupExpiryBars !== undefined) {
+      const v = asFiniteNumber(smcIn.earlySetupExpiryBars);
+      if (v === null || !Number.isInteger(v) || v < 4 || v > 48) {
+        errors.push('strategy.smc.earlySetupExpiryBars must be an integer between 4 and 48');
+      } else {
+        smcOut.earlySetupExpiryBars = v;
+      }
+    }
+  }
 
   // 3. Execution Quality Research
   const eq = input.executionQuality ?? {};
@@ -633,7 +747,20 @@ export function saveAutoSignalConfig(raw: unknown): {
 
   const merged = {
     scanning: { ...current.config.scanning, ...(typeof incomingObj.scanning === 'object' && incomingObj.scanning ? incomingObj.scanning : {}) },
-    strategy: { ...current.config.strategy, ...(typeof incomingObj.strategy === 'object' && incomingObj.strategy ? incomingObj.strategy : {}) },
+    strategy: {
+      ...current.config.strategy,
+      ...(typeof incomingObj.strategy === 'object' && incomingObj.strategy ? incomingObj.strategy : {}),
+      smc: {
+        ...(DEFAULT_AUTO_SIGNAL_CONFIG.strategy.smc ?? {}),
+        ...(current.config.strategy.smc ?? {}),
+        ...(typeof incomingObj.strategy === 'object' &&
+        incomingObj.strategy &&
+        typeof (incomingObj.strategy as Record<string, unknown>).smc === 'object' &&
+        (incomingObj.strategy as Record<string, unknown>).smc
+          ? ((incomingObj.strategy as Record<string, unknown>).smc as Record<string, unknown>)
+          : {}),
+      },
+    },
     executionQuality: {
       ...current.config.executionQuality,
       ...(typeof incomingObj.executionQuality === 'object' && incomingObj.executionQuality ? incomingObj.executionQuality : {}),

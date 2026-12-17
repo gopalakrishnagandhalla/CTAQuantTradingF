@@ -359,6 +359,12 @@ export const AutomatedSignalPerformancePanel: React.FC<AutomatedSignalPerformanc
             {renderGroupTable('Breakdown by Preferred Exchange', report.byExchange)}
             {renderGroupTable('Breakdown by Primary Timeframe', report.byTimeframe)}
             {renderGroupTable('Breakdown by Universe Profile', report.byProfile)}
+            {report.byHierarchicalRegime &&
+              renderGroupTable('Breakdown by Hierarchical Regime (15M / 1H / 4H)', report.byHierarchicalRegime)}
+            {report.byRegimePolicy &&
+              renderGroupTable('Breakdown by Regime Policy Mode', report.byRegimePolicy)}
+            {report.byHigherTimeframeAlignment &&
+              renderGroupTable('Breakdown by Higher-Timeframe Alignment', report.byHigherTimeframeAlignment)}
           </div>
 
           {/* Methodology Transparency Footer */}

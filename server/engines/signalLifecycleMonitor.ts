@@ -448,9 +448,35 @@ export async function runSignalLifecycleMonitorCycle(options?: {
 
   const results: SignalLifecycleCheckItem[] = [];
   const allEvents: LifecycleTransitionEvent[] = [];
+  const updatedSignalsById: Record<string, PublishedResearchSignal> = {};
+  const candlesBySignalId: Record<string, OhlcvCandle[]> = {};
   const providerErrors: string[] = [];
   let transitionsCount = 0;
   let ambiguousCount = 0;
+
+  // Include pre-sweep expired pre-entry signals so Telegram visual expiry updates are dispatched reliably
+  for (const expiredSig of preSweep.expiredSignals ?? []) {
+    if (options?.signalId && expiredSig.signalId !== options.signalId) continue;
+    const lastHist = expiredSig.stateHistory[expiredSig.stateHistory.length - 1];
+    updatedSignalsById[expiredSig.signalId] = expiredSig;
+    allEvents.push({
+      signalId: expiredSig.signalId,
+      canonicalAssetId: expiredSig.canonicalAssetId,
+      preferredExchange: expiredSig.preferredExchange,
+      preferredSymbol: expiredSig.preferredSymbol,
+      timeframe: expiredSig.timeframe,
+      direction: expiredSig.direction,
+      eventType: 'SIGNAL_EXPIRED',
+      fromState: lastHist?.fromState ?? 'PUBLISHED',
+      toState: 'EXPIRED',
+      at: lastHist?.at ?? startedAt,
+      observedPrice: lastHist?.observedPrice ?? null,
+      candleTime: lastHist?.candleTime ?? null,
+      reason:
+        lastHist?.reason ??
+        `Signal expired automatically after reaching expiry timestamp ${expiredSig.expiresAt} without entry trigger`,
+    });
+  }
 
   for (const sig of targets) {
     const checkNowMs = options?.nowMs ?? Date.now();
@@ -485,6 +511,10 @@ export async function runSignalLifecycleMonitorCycle(options?: {
       continue;
     }
 
+    if (candleRes.candles.length > 0) {
+      candlesBySignalId[sig.signalId] = candleRes.candles;
+    }
+
     const evalOut = evaluateSignalLifecycleFromCandles(sig, candleRes.candles, checkNowMs);
 
     if (
@@ -492,7 +522,7 @@ export async function runSignalLifecycleMonitorCycle(options?: {
       evalOut.candlesProcessed > 0 ||
       evalOut.newState !== evalOut.previousState
     ) {
-      applySignalLifecycleUpdate({
+      const updatedSig = applySignalLifecycleUpdate({
         signalId: sig.signalId,
         newState: evalOut.newState,
         transitions: evalOut.transitions,
@@ -505,6 +535,9 @@ export async function runSignalLifecycleMonitorCycle(options?: {
         targetsObserved: evalOut.targetsObserved,
         resolvedOutcome: evalOut.resolvedOutcome,
       });
+      if (updatedSig) {
+        updatedSignalsById[sig.signalId] = updatedSig;
+      }
     }
 
     transitionsCount += evalOut.transitions.length;
@@ -536,7 +569,11 @@ export async function runSignalLifecycleMonitorCycle(options?: {
 
   const completedMs = options?.nowMs ?? Date.now();
   if (allEvents.length > 0) {
-    await dispatchLifecycleTransitionAlerts(allEvents, { nowMs: completedMs });
+    await dispatchLifecycleTransitionAlerts(allEvents, {
+      nowMs: completedMs,
+      signalsById: updatedSignalsById,
+      candlesBySignalId,
+    });
   }
 
   const runResult: LifecycleMonitorRunResult = {

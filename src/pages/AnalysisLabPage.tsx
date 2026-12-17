@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { BookPlus, Play, Star, Wallet } from 'lucide-react';
 import { CandlestickChart } from '../components/CandlestickChart.tsx';
+import { HierarchicalRegimeMatrix } from '../components/HierarchicalRegimeMatrix.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
 import {
   SUPPORTED_EXCHANGES,
   type ExchangeId,
   type FullAnalysisReport,
   type PrimaryTimeframe,
+  type RegimePolicyMode,
   type UserSettings,
 } from '../types/market.ts';
 import { api } from '../utils/api.ts';
@@ -30,6 +32,7 @@ interface AnalysisLabPageProps {
 }
 
 const PRIMARY_TIMEFRAMES: PrimaryTimeframe[] = ['5m', '15m', '1h', '4h', '1d'];
+const REGIME_POLICIES: RegimePolicyMode[] = ['STRICT', 'BALANCED', 'ADAPTIVE'];
 
 const DEFAULT_SYM: Record<ExchangeId, string> = {
   binance: 'BTCUSDT',
@@ -50,6 +53,7 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
   const [exchange, setExchange] = useState<ExchangeId>(initialExchange);
   const [symbol, setSymbol] = useState<string>(initialSymbol);
   const [timeframe, setTimeframe] = useState<PrimaryTimeframe>(settings.defaultTimeframe);
+  const [regimePolicy, setRegimePolicy] = useState<RegimePolicyMode>('BALANCED');
   const [report, setReport] = useState<FullAnalysisReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -60,7 +64,12 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
     setSymbol(initialSymbol);
   }, [initialExchange, initialSymbol]);
 
-  const runAnalysis = async (ex = exchange, sym = symbol, tf = timeframe) => {
+  const runAnalysis = async (
+    ex = exchange,
+    sym = symbol,
+    tf = timeframe,
+    policy = regimePolicy
+  ) => {
     const clean = sym.trim().toUpperCase();
     if (!clean) {
       setError('Enter a valid exchange symbol.');
@@ -74,6 +83,7 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
         exchange: ex,
         exchangeSymbol: clean,
         timeframe: tf,
+        regimePolicy: policy,
         settings,
       });
       setReport(res);
@@ -86,7 +96,7 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
   };
 
   useEffect(() => {
-    runAnalysis(initialExchange, initialSymbol, timeframe);
+    runAnalysis(initialExchange, initialSymbol, timeframe, regimePolicy);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialExchange, initialSymbol]);
 
@@ -189,13 +199,33 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
                   type="button"
                   onClick={() => {
                     setTimeframe(tf);
-                    runAnalysis(exchange, symbol, tf);
+                    runAnalysis(exchange, symbol, tf, regimePolicy);
                   }}
                   className={`px-2.5 py-1 rounded text-xs tabular cursor-pointer ${
                     timeframe === tf ? 'bg-teal-600 text-slate-950 font-semibold' : 'text-slate-400 hover:text-slate-100'
                   }`}
                 >
                   {tf}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <label className="block text-slate-400 mb-1">15M / 1H / 4H Regime Policy</label>
+            <div className="inline-flex bg-[#080E1A] border border-[#1E2E4A] rounded p-0.5">
+              {REGIME_POLICIES.map((pol) => (
+                <button
+                  key={pol}
+                  type="button"
+                  onClick={() => {
+                    setRegimePolicy(pol);
+                    runAnalysis(exchange, symbol, timeframe, pol);
+                  }}
+                  className={`px-2.5 py-1 rounded text-xs font-mono cursor-pointer ${
+                    regimePolicy === pol ? 'bg-teal-600 text-slate-950 font-semibold' : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  {pol}
                 </button>
               ))}
             </div>
@@ -230,12 +260,31 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
       {report && (
         <div className="space-y-5">
           {/* Executive Audit Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 text-xs">
+          <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-3 text-xs">
             <div className="bg-[#0C1425] border border-[#1E2E4A] rounded p-3">
               <div className="text-slate-400">Data Quality Gate</div>
               <div className="mt-1.5"><StatusBadge label={report.dataQuality.status} /></div>
               <div className="text-[11px] text-slate-500 tabular mt-1">
                 {report.dataQuality.closedCandlesCount} closed ({report.dataQuality.formingCandlesExcluded} forming excl.)
+              </div>
+            </div>
+            <div className="bg-[#0C1425] border border-[#1E2E4A] rounded p-3">
+              <div className="text-slate-400">Regime (15M/1H/4H)</div>
+              <div className="mt-1.5">
+                <StatusBadge
+                  label={report.hierarchicalRegime?.decision ?? 'UNAVAILABLE'}
+                  tone={
+                    report.hierarchicalRegime?.decision === 'ALLOW_LONG' ||
+                    report.hierarchicalRegime?.decision === 'ALLOW_SHORT'
+                      ? 'pass'
+                      : 'fail'
+                  }
+                />
+              </div>
+              <div className="text-[11px] text-slate-500 font-mono mt-1 truncate">
+                {report.hierarchicalRegime
+                  ? `${report.hierarchicalRegime.policyMode} · ${report.hierarchicalRegime.htfAlignment}`
+                  : 'Not evaluated'}
               </div>
             </div>
             <div className="bg-[#0C1425] border border-[#1E2E4A] rounded p-3">
@@ -288,6 +337,127 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
                 ))}
               </ul>
             </div>
+          )}
+
+          {/* Hierarchical 15M / 1H / 4H Market Regime Matrix */}
+          {report.hierarchicalRegime && (
+            <HierarchicalRegimeMatrix
+              hierarchical={report.hierarchicalRegime}
+              timezone={settings.timezone}
+            />
+          )}
+
+          {/* Early Setup Detection, SMC & Anti-Chasing Intelligence */}
+          {report.earlySetup && (
+            <section className="bg-[#0C1425] border border-[#1E2E4A] rounded p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1A2844] pb-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    Early Setup Detection &amp; SMC Intelligence
+                  </h2>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    Separated from confirmed research signals · Closed candles only · signal_approved=false
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge
+                    label={report.earlySetup.state}
+                    tone={
+                      report.earlySetup.state === 'ENTRY_READY'
+                        ? 'pass'
+                        : report.earlySetup.state === 'INVALIDATED' || report.earlySetup.state === 'EXPIRED'
+                          ? 'fail'
+                          : 'warn'
+                    }
+                  />
+                  <StatusBadge
+                    label={`Quality ${report.earlySetup.setupQuality.score}/100 (${report.earlySetup.setupQuality.grade})`}
+                    tone={
+                      report.earlySetup.setupQuality.grade === 'A'
+                        ? 'pass'
+                        : report.earlySetup.setupQuality.grade === 'BLOCKED'
+                          ? 'fail'
+                          : 'warn'
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+                <div className="bg-[#0A1120] border border-[#1A2844] rounded p-2.5 space-y-1">
+                  <div className="text-slate-400">Anti-Chasing / Late Entry Guard</div>
+                  <div className={report.earlySetup.lateEntry.isLateEntry ? 'text-rose-300 font-semibold' : 'text-emerald-300 font-semibold'}>
+                    {report.earlySetup.lateEntry.isLateEntry ? 'LATE ENTRY BLOCKED' : 'IN ENTRY WINDOW'}
+                  </div>
+                  <div className="text-[11px] text-slate-400 tabular">
+                    {report.earlySetup.lateEntry.distanceFromZonePct !== null
+                      ? `Zone dist: ${report.earlySetup.lateEntry.distanceFromZonePct.toFixed(2)}% (${report.earlySetup.lateEntry.distanceFromZoneAtr ?? '—'} ATR)`
+                      : 'No zone extension'}
+                    {report.earlySetup.lateEntry.projectedRiskReward !== null
+                      ? ` · Live R:R 1:${report.earlySetup.lateEntry.projectedRiskReward.toFixed(2)}`
+                      : ''}
+                  </div>
+                </div>
+
+                <div className="bg-[#0A1120] border border-[#1A2844] rounded p-2.5 space-y-1">
+                  <div className="text-slate-400">Premium / Discount Zone</div>
+                  <div className="text-slate-100 font-semibold tabular">
+                    {report.earlySetup.premiumDiscount
+                      ? `${report.earlySetup.premiumDiscount.zone} (${report.earlySetup.premiumDiscount.positionPct}%)`
+                      : 'Unavailable'}
+                  </div>
+                  <div className="text-[11px] text-slate-400 tabular">
+                    {report.earlySetup.premiumDiscount
+                      ? `Eq: ${formatPrice(report.earlySetup.premiumDiscount.equilibriumPrice)} · OTE [${formatPrice(report.earlySetup.premiumDiscount.oteLow)}–${formatPrice(report.earlySetup.premiumDiscount.oteHigh)}]`
+                      : 'Swing range not established'}
+                  </div>
+                </div>
+
+                <div className="bg-[#0A1120] border border-[#1A2844] rounded p-2.5 space-y-1">
+                  <div className="text-slate-400">Order Block &amp; Displacement</div>
+                  <div className="text-slate-100 font-semibold">
+                    {report.earlySetup.displacementObserved ? 'Displacement Confirmed' : 'No Recent Displacement'}
+                  </div>
+                  <div className="text-[11px] text-slate-400 tabular">
+                    {report.earlySetup.orderBlockCandidate
+                      ? `${report.earlySetup.orderBlockCandidate.direction} OB [${formatPrice(report.earlySetup.orderBlockCandidate.zoneLow)}–${formatPrice(report.earlySetup.orderBlockCandidate.zoneHigh)}] (${report.earlySetup.orderBlockCandidate.status})`
+                      : 'No active Order Block candidate'}
+                  </div>
+                </div>
+
+                <div className="bg-[#0A1120] border border-[#1A2844] rounded p-2.5 space-y-1">
+                  <div className="text-slate-400">MTF Liquidity Alignment (15M/1H/4H)</div>
+                  <div className="flex items-center gap-2">
+                    <StatusBadge label={report.mtfLiquidity?.alignment ?? 'UNAVAILABLE'} tone={report.mtfLiquidity?.alignedForDirection ? 'pass' : 'warn'} />
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    {report.mtfLiquidity?.reasons[0] ?? 'Cross-timeframe liquidity pools aligned'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-2.5 bg-[#080E1A] border border-[#15223D] rounded text-[11px] text-slate-300 leading-relaxed">
+                <span className="font-semibold text-teal-300">Setup Quality Explanation: </span>
+                {report.earlySetup.explanation}
+              </div>
+
+              {(report.earlySetup.blockingReasons.length > 0 || report.earlySetup.missingConfirmations.length > 0) && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+                  {report.earlySetup.triggerReasons.length > 0 && (
+                    <div className="p-2.5 bg-emerald-950/20 border border-emerald-500/25 rounded text-emerald-200 space-y-0.5">
+                      <div className="font-semibold text-emerald-300">Observed SMC Triggers</div>
+                      {report.earlySetup.triggerReasons.map((r, i) => <div key={i}>• {r}</div>)}
+                    </div>
+                  )}
+                  <div className="p-2.5 bg-amber-950/20 border border-amber-500/25 rounded text-amber-200 space-y-0.5">
+                    <div className="font-semibold text-amber-300">Missing Confirmations / Blockers</div>
+                    {[...report.earlySetup.blockingReasons, ...report.earlySetup.missingConfirmations].slice(0, 5).map((r, i) => (
+                      <div key={i}>• {r}</div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
           )}
 
           {/* Chart */}

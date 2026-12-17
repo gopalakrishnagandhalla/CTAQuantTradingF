@@ -363,6 +363,16 @@ export function computeAutomatedSignalPerformance(
   const byTimeframe = groupByKey(filtered, (s) => [s.timeframe]);
   const byProfile = groupByKey(filtered, (s) => (s.profiles.length > 0 ? s.profiles : ['UNASSIGNED']));
   const byRegime = groupByKey(filtered, (s) => [s.researchMeta?.marketRegime ?? 'UNCLASSIFIED']);
+  const byHierarchicalRegime = groupByKey(filtered, (s) => [
+    s.researchMeta?.hierarchicalRegimeDecision ??
+      (s.researchMeta?.marketRegime ? `LEGACY_${s.researchMeta.marketRegime}` : 'UNCLASSIFIED'),
+  ]);
+  const byRegimePolicy = groupByKey(filtered, (s) => [
+    s.researchMeta?.hierarchicalRegimePolicy ?? 'UNSPECIFIED',
+  ]);
+  const byHigherTimeframeAlignment = groupByKey(filtered, (s) => [
+    s.researchMeta?.htfAlignment ?? 'UNCLASSIFIED',
+  ]);
   const byEntryStrategy = groupByKey(filtered, (s) => [
     s.researchMeta?.entryStrategy ??
       (s.retestObserved ? 'BREAKOUT_RETEST' : 'STRUCTURE_CONTINUATION'),
@@ -396,6 +406,8 @@ export function computeAutomatedSignalPerformance(
   };
 
   collectInsights('REGIME', byRegime);
+  collectInsights('HTF_ALIGNMENT', byHigherTimeframeAlignment);
+  collectInsights('REGIME_POLICY', byRegimePolicy);
   collectInsights('STRATEGY', byEntryStrategy);
   collectInsights('EXCHANGE', byExchange);
   collectInsights('TIMEFRAME', byTimeframe);
@@ -440,6 +452,9 @@ export function computeAutomatedSignalPerformance(
     byTimeframe,
     byProfile,
     byRegime,
+    byHierarchicalRegime,
+    byRegimePolicy,
+    byHigherTimeframeAlignment,
     byEntryStrategy,
     byCoinCapTier,
     strongestConditions,

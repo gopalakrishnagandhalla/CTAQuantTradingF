@@ -606,7 +606,19 @@ export async function dispatchPerformanceDigest(params: {
     nowMs,
   });
 
-  const rendered = renderPerformanceDigestCardPng(digest, { isTest: params.isTest });
+  let photoPng: Buffer | null = null;
+  let renderFallbackUsed = false;
+  try {
+    const rendered = renderPerformanceDigestCardPng(digest, { isTest: params.isTest });
+    photoPng = rendered.pngBuffer && rendered.pngBuffer.length > 0 ? rendered.pngBuffer : null;
+    if (!photoPng) {
+      renderFallbackUsed = true;
+    }
+  } catch {
+    photoPng = null;
+    renderFallbackUsed = true;
+  }
+
   const h = digest.periodScorecard.headline;
   const c = digest.periodScorecard.counts;
 
@@ -621,6 +633,8 @@ export async function dispatchPerformanceDigest(params: {
 
   const record = await dispatchAutomatedSignalNotification({
     eventType: 'PERFORMANCE_DIGEST',
+    visualEventKind:
+      digest.period === 'WEEKLY' ? 'WEEKLY_PERFORMANCE_DIGEST' : 'DAILY_PERFORMANCE_DIGEST',
     dedupeKey,
     dedupeWindowMs,
     signalId: null,
@@ -636,8 +650,9 @@ export async function dispatchPerformanceDigest(params: {
       `Benchmark PnL: ${fmtUsdSigned(h.totalBenchmarkPnlUsdt)} (1R=$${digest.riskPerSignalUsdt.toFixed(0)})`,
     ],
     formattedMessageOverride: digest.captionHtml,
-    photoPng: rendered.pngBuffer,
+    photoPng,
     photoFilename: `ctaquant-${digest.period.toLowerCase()}-digest-${digest.periodKey}.png`,
+    renderFallbackUsed,
     isTest: Boolean(params.isTest),
     forceDeliverTelegram: params.deliverTelegram,
     config: cfg,

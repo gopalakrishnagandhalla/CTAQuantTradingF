@@ -16,6 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { AutomatedSignalPerformancePanel } from '../components/AutomatedSignalPerformancePanel.tsx';
+import { HierarchicalRegimeMatrix } from '../components/HierarchicalRegimeMatrix.tsx';
 import { LiveSignalProximityBar } from '../components/LiveSignalProximityBar.tsx';
 import { TelegramDigestPanel } from '../components/TelegramDigestPanel.tsx';
 import { TelegramSignalScorecardWidget } from '../components/TelegramSignalScorecardWidget.tsx';
@@ -27,10 +28,12 @@ import type {
   ActiveSignalCooldown,
   AutomatedPipelineRunResult,
   AutoSignalConfig,
+  EarlySetupAlertRecord,
   ExchangeId,
   LifecycleMonitorRunResult,
   PrimaryTimeframe,
   PublishedResearchSignal,
+  RegimePolicyMode,
   ScanIntervalSec,
   ScanProfileMode,
   SignalAlertEventType,
@@ -182,6 +185,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
   const [storedConfig, setStoredConfig] = useState<StoredAutoSignalConfig | null>(null);
   const [draftConfig, setDraftConfig] = useState<AutoSignalConfig | null>(null);
   const [notificationsData, setNotificationsData] = useState<SignalNotificationsResponse | null>(null);
+  const [earlySetupAlerts, setEarlySetupAlerts] = useState<EarlySetupAlertRecord[]>([]);
 
   // Signal filters & inspector
   const [activeOnly, setActiveOnly] = useState(false);
@@ -194,6 +198,8 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
 
   // Action loading flags
   const [scanTimeframe, setScanTimeframe] = useState<PrimaryTimeframe>('15m');
+  const [scanRegimePolicy, setScanRegimePolicy] = useState<RegimePolicyMode>('BALANCED');
+  const [inspectedCandidateAsset, setInspectedCandidateAsset] = useState<string | null>(null);
   const hasInitializedTfRef = useRef(false);
   const [runningPipeline, setRunningPipeline] = useState(false);
   const [runningMonitor, setRunningMonitor] = useState(false);
@@ -231,7 +237,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
       setLoading(true);
     }
     try {
-      const [pubRes, audRes, pipeRes, monRes, workRes, cfgRes, ntfRes] = await Promise.all([
+      const [pubRes, audRes, pipeRes, monRes, workRes, cfgRes, ntfRes, earlyRes] = await Promise.all([
         api.getPublishedSignals(settings.apiBaseUrl, { limit: 100 }),
         api.getSignalPublicationAudit(settings.apiBaseUrl, { limit: 80 }),
         api.getLatestPipelineRun(settings.apiBaseUrl),
@@ -239,6 +245,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
         api.getWorkerStatus(settings.apiBaseUrl),
         api.getSignalConfig(settings.apiBaseUrl),
         api.getSignalNotifications(settings.apiBaseUrl, { limit: 100 }),
+        api.getEarlySetupAlerts(settings.apiBaseUrl, { limit: 30 }).catch(() => ({ alerts: [] as EarlySetupAlertRecord[] })),
       ]);
       setSignals(pubRes.signals);
       setSummary(pubRes.summary);
@@ -252,8 +259,10 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
       if (!hasInitializedTfRef.current) {
         hasInitializedTfRef.current = true;
         setScanTimeframe(cfgRes.config.scanning.primaryTimeframe);
+        setScanRegimePolicy(cfgRes.config.strategy.regimePolicy ?? 'BALANCED');
       }
       setNotificationsData(ntfRes);
+      setEarlySetupAlerts(earlyRes.alerts);
       setError(null);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to load Automated Signal Center data');
@@ -363,6 +372,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
       const run = await api.runAutomatedPipeline(settings.apiBaseUrl, {
         profile: draftConfig?.scanning.profile ?? 'BOTH',
         timeframe: tf,
+        regimePolicy: scanRegimePolicy,
         maxEvaluations: draftConfig?.scanning.maxAssetsPerScan ?? 12,
       });
       setLatestPipeline(run);
@@ -672,6 +682,16 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                   TF: {tf}
                 </option>
               ))}
+            </select>
+            <select
+              aria-label="Hierarchical regime policy"
+              value={scanRegimePolicy}
+              onChange={(e) => setScanRegimePolicy(e.target.value as RegimePolicyMode)}
+              className="px-2.5 py-1.5 text-xs bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-200 font-mono"
+            >
+              <option value="BALANCED">Policy: BALANCED</option>
+              <option value="STRICT">Policy: STRICT</option>
+              <option value="ADAPTIVE">Policy: ADAPTIVE</option>
             </select>
             <ActionButton onClick={() => handleRunPipeline()} loading={runningPipeline}>
               {!runningPipeline && <PlayCircle className="w-3.5 h-3.5" />}
@@ -1093,6 +1113,48 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                   </div>
                 </div>
 
+                {selectedSignal.researchMeta?.hierarchicalRegimeDecision && (
+                  <div className="pb-4 border-b border-[#1A2844] grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-[11px]">
+                    <div>
+                      <div className="text-slate-400">Regime Policy</div>
+                      <div className="font-mono text-slate-100 font-semibold mt-0.5">
+                        {selectedSignal.researchMeta.hierarchicalRegimePolicy ?? 'BALANCED'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">Hierarchical Decision</div>
+                      <div className="font-mono text-teal-300 font-semibold mt-0.5">
+                        {selectedSignal.researchMeta.hierarchicalRegimeDecision}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">HTF Alignment</div>
+                      <div className="font-mono text-slate-200 mt-0.5">
+                        {selectedSignal.researchMeta.htfAlignment ?? '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">15M Regime</div>
+                      <div className="font-mono text-slate-200 mt-0.5 truncate">
+                        {selectedSignal.researchMeta.regime15m ?? '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">1H Regime</div>
+                      <div className="font-mono text-slate-200 mt-0.5 truncate">
+                        {selectedSignal.researchMeta.regime1h ?? '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">4H Regime</div>
+                      <div className="font-mono text-slate-200 mt-0.5 truncate">
+                        {selectedSignal.researchMeta.regime4h ?? '—'}
+                        {selectedSignal.researchMeta.strictConfirmationRequired ? ' · Strict' : ''}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {ACTIVE_STATE_SET.has(selectedSignal.state) && (
                   <LiveSignalProximityBar signal={selectedSignal} liveTicks={liveTicks} />
                 )}
@@ -1219,6 +1281,8 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                       <th className="py-2 px-3 font-medium">Asset</th>
                       <th className="py-2 px-3 font-medium">Outcome</th>
                       <th className="py-2 px-3 font-medium">Best 10-Rule Score</th>
+                      <th className="py-2 px-3 font-medium">Early Setup / Quality</th>
+                      <th className="py-2 px-3 font-medium">15M / 1H / 4H Regime</th>
                       <th className="py-2 px-3 font-medium">MTF Stack</th>
                       <th className="py-2 px-3 font-medium">Preferred Venue</th>
                       <th className="py-2 px-3 font-medium">Primary Gate Detail / Blocker</th>
@@ -1231,12 +1295,17 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                         cand.longConditionsPassed >= cand.shortConditionsPassed ? 'LONG' : 'SHORT';
                       const bestCount = Math.max(cand.longConditionsPassed, cand.shortConditionsPassed);
                       const mtfStage = cand.stages.find((s) => s.id === 'mtf_confirmation');
+                      const hr = cand.hierarchicalRegime;
                       const topReason =
                         cand.overallOutcome === 'QUALIFIED_RESEARCH_CANDIDATE'
                           ? `Verified PASS (${cand.verificationId}) · R:R 1:${cand.riskRewardRatio?.toFixed(2) ?? '—'}`
                           : cand.blockingReasons[0] ?? cand.rejectionReasons[0] ?? 'Did not meet all mandatory filters';
+                      const isMatrixOpen = inspectedCandidateAsset === cand.canonicalAssetId;
                       return (
-                        <tr key={`${latestPipeline.pipelineRunId}-${cand.canonicalAssetId}`} className="hover:bg-[#111C33]">
+                        <tr
+                          key={`${latestPipeline.pipelineRunId}-${cand.canonicalAssetId}`}
+                          className={isMatrixOpen ? 'bg-teal-500/10' : 'hover:bg-[#111C33]'}
+                        >
                           <td className="py-2 px-3 whitespace-nowrap font-semibold text-slate-100">
                             {cand.canonicalAssetId}
                             <div className="text-[11px] font-normal text-slate-500">
@@ -1264,6 +1333,51 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                             </span>{' '}
                             {bestCount}/10
                           </td>
+                          <td className="py-2 px-3 whitespace-nowrap font-mono text-[11px]">
+                            {cand.earlySetup ? (
+                              <div>
+                                <div
+                                  className={
+                                    cand.earlySetup.state === 'ENTRY_READY'
+                                      ? 'text-emerald-300 font-semibold'
+                                      : cand.earlySetup.state === 'INVALIDATED' || cand.earlySetup.state === 'EXPIRED'
+                                        ? 'text-rose-300 font-semibold'
+                                        : 'text-amber-300 font-semibold'
+                                  }
+                                >
+                                  {cand.earlySetup.state}
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  Score {cand.earlySetup.setupQuality.score}/100 ({cand.earlySetup.setupQuality.grade})
+                                  {cand.earlySetup.lateEntry.isLateEntry ? ' · LATE BLOCKED' : ''}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-slate-500">N/A</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap font-mono text-[11px]">
+                            {hr ? (
+                              <div>
+                                <div
+                                  className={
+                                    hr.decision === 'ALLOW_LONG' || hr.decision === 'ALLOW_SHORT'
+                                      ? 'text-emerald-300 font-semibold'
+                                      : 'text-rose-300 font-semibold'
+                                  }
+                                >
+                                  {hr.decision} ({hr.policyMode})
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  {hr.tf15m.assessment.regime.replace('_TREND', '').replace('_RANGE', '')} /{' '}
+                                  {hr.tf1h.assessment.regime.replace('_TREND', '').replace('_RANGE', '')} /{' '}
+                                  {hr.tf4h.assessment.regime.replace('_TREND', '').replace('_RANGE', '')}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-slate-500">N/A</span>
+                            )}
+                          </td>
                           <td className="py-2 px-3 whitespace-nowrap text-slate-300 font-mono text-[11px]">
                             {mtfStage?.summary ?? cand.mtfStatus}
                           </td>
@@ -1273,7 +1387,18 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                               : `${cand.analysisExchange.toUpperCase()} (analysis)`}
                           </td>
                           <td className="py-2 px-3 text-slate-300 max-w-md">{topReason}</td>
-                          <td className="py-2 px-3 text-right whitespace-nowrap">
+                          <td className="py-2 px-3 text-right whitespace-nowrap space-x-2">
+                            {hr && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setInspectedCandidateAsset(isMatrixOpen ? null : cand.canonicalAssetId)
+                                }
+                                className="text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
+                              >
+                                {isMatrixOpen ? 'Hide Matrix' : 'Regime Matrix'}
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() =>
@@ -1293,8 +1418,85 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                   </tbody>
                 </table>
               </div>
+              {(() => {
+                const targetCand =
+                  latestPipeline.candidates.find((c) => c.canonicalAssetId === inspectedCandidateAsset) ??
+                  latestPipeline.candidates[0];
+                if (!targetCand?.hierarchicalRegime) return null;
+                return (
+                  <div className="p-4 border-t border-[#1A2844] bg-[#080E1A]">
+                    <HierarchicalRegimeMatrix
+                      hierarchical={targetCand.hierarchicalRegime}
+                      timezone={settings.timezone}
+                      title={`${targetCand.canonicalAssetId} — 15M / 1H / 4H Hierarchical Regime Matrix`}
+                      compact
+                    />
+                  </div>
+                );
+              })()}
             </TerminalCard>
           )}
+
+          {/* Separated Early Setup Watchlist (Non-Signal Developing Setups Only) */}
+          <TerminalCard
+            title={`Early Setup Watchlist — Non-Signal SMC Setups (${earlySetupAlerts.length})`}
+            subtitle="Developing liquidity sweeps, CHOCH, BOS, and retests strictly separated from confirmed research signals · signal_approved=false · execution_enabled=false"
+          >
+            {earlySetupAlerts.length === 0 ? (
+              <div className="text-xs text-slate-400 py-3">
+                No developing early setups recorded yet. Confirmed setups flow into Published Research Signals above; incomplete SMC setups stay isolated here.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-[#1A2844] text-slate-400 text-left bg-[#0A1120]">
+                      <th className="py-2 px-3 font-medium">Asset</th>
+                      <th className="py-2 px-3 font-medium">Early State</th>
+                      <th className="py-2 px-3 font-medium">Quality</th>
+                      <th className="py-2 px-3 font-medium">4H Regime / P&amp;D</th>
+                      <th className="py-2 px-3 font-medium">Explanation</th>
+                      <th className="py-2 px-3 font-medium text-right">Inspect</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#15223D]">
+                    {earlySetupAlerts.slice(0, 15).map((ea) => (
+                      <tr key={ea.alertId} className="hover:bg-[#111C33]">
+                        <td className="py-2 px-3 whitespace-nowrap font-semibold text-slate-100">
+                          {ea.canonicalAssetId}{' '}
+                          <span className={ea.direction === 'LONG' ? 'text-emerald-300' : 'text-rose-300'}>
+                            {ea.direction}
+                          </span>
+                          <div className="text-[10px] font-normal text-slate-500">
+                            {ea.exchange.toUpperCase()} · {ea.timeframe} · WATCH ONLY
+                          </div>
+                        </td>
+                        <td className="py-2 px-3 whitespace-nowrap font-mono text-amber-300">
+                          {ea.earlySetupState}
+                        </td>
+                        <td className="py-2 px-3 whitespace-nowrap font-mono tabular text-slate-200">
+                          {ea.setupQualityScore}/100 ({ea.setupQualityGrade})
+                        </td>
+                        <td className="py-2 px-3 whitespace-nowrap font-mono text-[11px] text-slate-300">
+                          {ea.hierarchicalRegimeDecision} · {ea.premiumDiscountZone ?? 'N/A'}
+                        </td>
+                        <td className="py-2 px-3 text-slate-300 max-w-md">{ea.explanation}</td>
+                        <td className="py-2 px-3 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => onOpenAnalysis(ea.exchange, ea.exchangeSymbol)}
+                            className="text-teal-300 hover:text-teal-200 underline underline-offset-2 cursor-pointer"
+                          >
+                            Analyze
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </TerminalCard>
         </div>
       )}
 
@@ -1821,7 +2023,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
               >
                 <div className="space-y-4 text-xs">
                   {/* Scanning Universe & Schedule */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pb-4 border-b border-[#1A2844]">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pb-4 border-b border-[#1A2844]">
                     <div>
                       <label className="block text-slate-400 mb-1">Scanning Profile</label>
                       <select
@@ -1881,6 +2083,28 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                             {iv.label}
                           </option>
                         ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Regime Policy (15M/1H/4H)</label>
+                      <select
+                        value={draftConfig.strategy.regimePolicy ?? 'BALANCED'}
+                        onChange={(e) => {
+                          const nextPolicy = e.target.value as RegimePolicyMode;
+                          setScanRegimePolicy(nextPolicy);
+                          setDraftConfig({
+                            ...draftConfig,
+                            strategy: {
+                              ...draftConfig.strategy,
+                              regimePolicy: nextPolicy,
+                            },
+                          });
+                        }}
+                        className="w-full px-2.5 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100 font-mono"
+                      >
+                        <option value="BALANCED">BALANCED (Default)</option>
+                        <option value="STRICT">STRICT (All 3 TFs Aligned)</option>
+                        <option value="ADAPTIVE">ADAPTIVE (1H Mandatory)</option>
                       </select>
                     </div>
                   </div>

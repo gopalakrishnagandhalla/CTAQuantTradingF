@@ -310,6 +310,64 @@ export interface FairValueGap {
   status: 'UNMITIGATED' | 'PARTIALLY_FILLED' | 'MITIGATED' | 'INVALIDATED';
 }
 
+export interface DisplacementEvent {
+  id: string;
+  direction: 'BULLISH' | 'BEARISH';
+  candleIndex: number;
+  openTime: number;
+  open: number;
+  close: number;
+  bodySize: number;
+  atr14: number;
+  bodyToAtrRatio: number;
+  bodyToRangeRatio: number;
+  closeNearExtremeRatio: number;
+  createdFvgId: string | null;
+  description: string;
+}
+
+export interface OrderBlockCandidate {
+  id: string;
+  direction: 'BULLISH' | 'BEARISH';
+  candleIndex: number;
+  openTime: number;
+  zoneLow: number;
+  zoneHigh: number;
+  midpoint: number;
+  linkedEventType: 'BOS' | 'CHOCH';
+  linkedEventIndex: number;
+  hasDisplacement: boolean;
+  hasFvgConfluence: boolean;
+  status: 'UNMITIGATED' | 'RETESTED' | 'MITIGATED' | 'INVALIDATED';
+  touchedAtIndex: number | null;
+  invalidatedAtIndex: number | null;
+  description: string;
+}
+
+export interface PremiumDiscountZone {
+  dealingRangeLow: number;
+  dealingRangeHigh: number;
+  equilibriumPrice: number;
+  currentPrice: number;
+  positionPct: number;
+  zone: 'DISCOUNT' | 'EQUILIBRIUM' | 'PREMIUM';
+  oteLow: number;
+  oteHigh: number;
+  alignedForLong: boolean;
+  alignedForShort: boolean;
+  description: string;
+}
+
+export interface FailedBreakoutEvent {
+  direction: 'BULLISH' | 'BEARISH';
+  level: number;
+  candleIndex: number;
+  openTime: number;
+  wickExtreme: number;
+  closePrice: number;
+  reason: string;
+}
+
 export interface MarketStructureResult {
   swingPoints: SwingPoint[];
   recentSwingHigh: SwingPoint | null;
@@ -320,6 +378,10 @@ export interface MarketStructureResult {
   liquidityObservations: LiquidityObservation[];
   fairValueGaps: FairValueGap[];
   unmitigatedFvgCount: number;
+  displacementEvents?: DisplacementEvent[];
+  orderBlocks?: OrderBlockCandidate[];
+  premiumDiscount?: PremiumDiscountZone | null;
+  failedBreakouts?: FailedBreakoutEvent[];
   note: string;
 }
 
@@ -393,6 +455,18 @@ export type MarketRegimeType =
   | 'LOW_VOLATILITY'
   | 'TRANSITION_UNCERTAIN';
 
+export type RegimePolicyMode = 'STRICT' | 'BALANCED' | 'ADAPTIVE';
+
+export type HierarchicalRegimeDecision = 'ALLOW_LONG' | 'ALLOW_SHORT' | 'BLOCKED';
+
+export type HigherTimeframeAlignment =
+  | 'ALIGNED_BULLISH'
+  | 'ALIGNED_BEARISH'
+  | 'NEUTRAL_4H'
+  | 'CONFLICTING_HTF'
+  | 'NON_TRENDING_HTF'
+  | 'UNAVAILABLE';
+
 export interface MarketRegimeEvidence {
   adx14: number | null;
   plusDi14: number | null;
@@ -402,6 +476,10 @@ export interface MarketRegimeEvidence {
   bbWidthPct: number | null;
   bbWidthPercentile: number | null;
   emaAlignment: 'BULLISH' | 'BEARISH' | 'MIXED' | 'UNAVAILABLE';
+  ema20?: number | null;
+  ema50?: number | null;
+  ema200?: number | null;
+  ema200Relation?: 'ABOVE_EMA200' | 'BELOW_EMA200' | 'AT_EMA200' | 'UNAVAILABLE';
   ema20SlopePct: number | null;
   ema50SlopePct: number | null;
   efficiencyRatio: number | null;
@@ -410,6 +488,7 @@ export interface MarketRegimeEvidence {
 }
 
 export interface MarketRegimeAssessment {
+  timeframe?: Timeframe;
   regime: MarketRegimeType;
   confidenceScore: number;
   directionalSuitable: boolean;
@@ -422,6 +501,34 @@ export interface MarketRegimeAssessment {
     ageMs: number | null;
     closedCandleCount: number;
   };
+  reason: string;
+  evaluatedAt: string;
+}
+
+export interface HierarchicalTimeframeRegimeNode {
+  timeframe: '15m' | '1h' | '4h';
+  role: 'PRIMARY_EXECUTION' | 'CONFIRMATION' | 'MACRO_ANCHOR';
+  assessment: MarketRegimeAssessment;
+  alignedWithDecision: boolean;
+  blockingReasons: string[];
+}
+
+export interface HierarchicalMarketRegimeResult {
+  primaryStrategyTimeframe: '15m';
+  policyMode: RegimePolicyMode;
+  decision: HierarchicalRegimeDecision;
+  status: CheckStatus;
+  dataStatus: 'PASS' | 'BLOCKED';
+  effectiveAllowed: boolean;
+  directionalSuitable: boolean;
+  allowedDirections: Array<'LONG' | 'SHORT'>;
+  strictConfirmationRequired: boolean;
+  htfAlignment: HigherTimeframeAlignment;
+  tf15m: HierarchicalTimeframeRegimeNode;
+  tf1h: HierarchicalTimeframeRegimeNode;
+  tf4h: HierarchicalTimeframeRegimeNode;
+  blockingReasons: string[];
+  evidenceSummary: string[];
   reason: string;
   evaluatedAt: string;
 }
@@ -448,6 +555,9 @@ export interface LiquiditySweepEvent {
   closePrice: number;
   candleOpenTime: number;
   reclaimed: boolean;
+  rejectionConfirmed?: boolean;
+  sweepOutcome?: 'RECLAIMED' | 'REJECTED_AT_LEVEL' | 'FAILED_EXPANSION';
+  wickToBodyRatio?: number;
   volumeExpansion: boolean;
   description: string;
 }
@@ -487,6 +597,39 @@ export interface LiquidityZoneValidation {
   notes: string[];
 }
 
+export interface MtfLiquidityTimeframeSummary {
+  timeframe: '15m' | '1h' | '4h';
+  dataStatus: 'PASS' | 'BLOCKED';
+  closedCandleCount: number;
+  equalHighsCount: number;
+  equalLowsCount: number;
+  nearestBuySidePool: number | null;
+  nearestSellSidePool: number | null;
+  recentAlignedSweep: boolean;
+  recentOpposingSweep: boolean;
+  bias: DirectionalBias;
+  notes: string[];
+}
+
+export interface MtfLiquidityAlignmentResult {
+  status: CheckStatus;
+  candidateDirection: CandidateDirection;
+  alignment:
+    | 'ALIGNED_BULLISH'
+    | 'ALIGNED_BEARISH'
+    | 'PARTIAL_ALIGNMENT'
+    | 'CONFLICTING_HTF_LIQUIDITY'
+    | 'UNAVAILABLE';
+  alignedForDirection: boolean;
+  opposingHtfPoolAhead: boolean;
+  htfSweepConfirmed: boolean;
+  tf15m: MtfLiquidityTimeframeSummary;
+  tf1h: MtfLiquidityTimeframeSummary;
+  tf4h: MtfLiquidityTimeframeSummary;
+  reasons: string[];
+  evaluatedAt: string;
+}
+
 export interface LiquidityIntelligenceResult {
   equalHighs: LiquidityPool[];
   equalLows: LiquidityPool[];
@@ -497,9 +640,80 @@ export interface LiquidityIntelligenceResult {
   orderBookImbalance: OrderBookImbalanceMetrics;
   orderBookAbsorption: OrderBookAbsorptionMetrics;
   zoneValidation: LiquidityZoneValidation;
+  mtfLiquidity?: MtfLiquidityAlignmentResult;
   observableEvidenceOnly: true;
   hiddenOrdersDisclaimer: string;
   evaluatedAt: string;
+}
+
+export type EarlySetupState =
+  | 'NO_SETUP'
+  | 'LIQUIDITY_EVENT_DETECTED'
+  | 'CHOCH_OBSERVED'
+  | 'BOS_CONFIRMED'
+  | 'BREAKOUT_CONFIRMED'
+  | 'WAITING_FOR_RETEST'
+  | 'RETEST_CONFIRMED'
+  | 'WAITING_FOR_ENTRY_TRIGGER'
+  | 'ENTRY_READY'
+  | 'INVALIDATED'
+  | 'EXPIRED';
+
+export interface LateEntryDetectionResult {
+  isLateEntry: boolean;
+  priceMovedTooFarFromZone: boolean;
+  entryDeviationExceeded: boolean;
+  rewardRiskInvalid: boolean;
+  structureInvalidated: boolean;
+  distanceFromZonePct: number | null;
+  distanceFromZoneAtr: number | null;
+  projectedRiskReward: number | null;
+  minRequiredRiskReward: number;
+  reasons: string[];
+}
+
+export interface SetupQualityBreakdownItem {
+  factor: string;
+  passed: boolean;
+  points: number;
+  maxPoints: number;
+  detail: string;
+}
+
+export interface SetupQualityAssessment {
+  score: number;
+  grade: 'A' | 'B' | 'C' | 'BLOCKED';
+  tier:
+    | 'HIGH_QUALITY_CONFIRMED'
+    | 'DEVELOPING_EARLY_SETUP'
+    | 'WEAK_INCOMPLETE'
+    | 'INVALID_OR_BLOCKED';
+  explanation: string;
+  breakdown: SetupQualityBreakdownItem[];
+}
+
+export interface EarlySetupDetectionResult {
+  state: EarlySetupState;
+  candidateDirection: CandidateDirection;
+  isEarlySetupOnly: boolean;
+  isConfirmedSignalCandidate: boolean;
+  earlySetupAlertEligible: boolean;
+  triggerReasons: string[];
+  missingConfirmations: string[];
+  blockingReasons: string[];
+  displacementObserved: boolean;
+  failedBreakoutDetected: boolean;
+  failedRetestDetected: boolean;
+  orderBlockCandidate: OrderBlockCandidate | null;
+  activeFvg: FairValueGap | null;
+  premiumDiscount: PremiumDiscountZone | null;
+  lateEntry: LateEntryDetectionResult;
+  setupQuality: SetupQualityAssessment;
+  hierarchicalRegimeDecision: HierarchicalRegimeDecision | 'UNAVAILABLE';
+  explanation: string;
+  evaluatedAt: string;
+  signal_approved: false;
+  execution_enabled: false;
 }
 
 export type EntryPrecisionState =
@@ -520,7 +734,9 @@ export interface EntryConfirmationItem {
     | 'htf_bias'
     | 'entry_zone'
     | 'entry_deviation'
-    | 'regime_suitability';
+    | 'regime_suitability'
+    | 'premium_discount'
+    | 'late_entry_guard';
   label: string;
   passed: boolean;
   status: CheckStatus;
@@ -529,6 +745,7 @@ export interface EntryConfirmationItem {
 
 export interface EntryPrecisionResult {
   state: EntryPrecisionState;
+  earlySetupState?: EarlySetupState;
   candidateDirection: CandidateDirection;
   entryReady: boolean;
   status: CheckStatus;
@@ -548,6 +765,8 @@ export interface EntryPrecisionResult {
   htfBiasAligned: boolean;
   entryZoneValid: boolean;
   entryDeviationValid: boolean;
+  lateEntry?: LateEntryDetectionResult;
+  earlySetup?: EarlySetupDetectionResult;
   reasons: string[];
   evaluatedAt: string;
 }
@@ -643,8 +862,11 @@ export interface FullAnalysisReport {
   technical: TechnicalAnalysisResult | null;
   structure: MarketStructureResult | null;
   marketRegime?: MarketRegimeAssessment;
+  hierarchicalRegime?: HierarchicalMarketRegimeResult;
   liquidityIntelligence?: LiquidityIntelligenceResult;
+  mtfLiquidity?: MtfLiquidityAlignmentResult;
   entryPrecision?: EntryPrecisionResult;
+  earlySetup?: EarlySetupDetectionResult;
   mtf: MtfConfirmationResult;
   liquidity: LiquidityAnalysisResult;
   funding: FundingConfirmationResult;
@@ -1157,6 +1379,20 @@ export type SignalAlertEventType =
   | 'DATA_QUALITY_FAILURE'
   | 'PERFORMANCE_DIGEST';
 
+export type TelegramVisualEventKind =
+  | 'NEW_LONG_SIGNAL'
+  | 'NEW_SHORT_SIGNAL'
+  | 'ENTRY_TRIGGER_OBSERVED'
+  | 'TARGET_1_OBSERVED'
+  | 'TARGET_2_OBSERVED'
+  | 'TARGET_3_OBSERVED'
+  | 'STOP_LOSS_OBSERVED'
+  | 'SIGNAL_INVALIDATED'
+  | 'SIGNAL_EXPIRED'
+  | 'AMBIGUOUS_OUTCOME'
+  | 'DAILY_PERFORMANCE_DIGEST'
+  | 'WEEKLY_PERFORMANCE_DIGEST';
+
 export interface AutoSignalScanningConfig {
   enabled: boolean;
   intervalSec: ScanIntervalSec;
@@ -1168,6 +1404,21 @@ export interface AutoSignalScanningConfig {
   minExchangeListings: number;
   primaryTimeframe: PrimaryTimeframe;
   maxAssetsPerScan: number;
+}
+
+export interface SmcConfig {
+  pivotLookback: number;
+  equalLevelTolerancePct: number;
+  displacementMinBodyAtr: number;
+  displacementMinBodyRatio: number;
+  sweepLookbackBars: number;
+  sweepMinWickToBodyRatio: number;
+  retestMaxWaitBars: number;
+  requirePremiumDiscountAlignment: boolean;
+  requireDisplacementForChoch: boolean;
+  minSetupQualityScore: number;
+  maxLateEntryChaseAtr: number;
+  earlySetupExpiryBars: number;
 }
 
 export interface AutoSignalStrategyConfig {
@@ -1184,6 +1435,8 @@ export interface AutoSignalStrategyConfig {
   minRelativeVolume: number;
   structureConfirmationMode: StructureConfirmationMode;
   minConfluenceFactors: number;
+  regimePolicy?: RegimePolicyMode;
+  smc?: SmcConfig;
 }
 
 export interface AutoSignalExecutionQualityConfig {
@@ -1283,6 +1536,8 @@ export interface StrategyEvaluationResult {
   minConfluenceRequired: number;
   blockingReasons: string[];
   rejectionReasons: string[];
+  earlySetup?: EarlySetupDetectionResult;
+  setupQuality?: SetupQualityAssessment;
   configHash: string;
   configSnapshot: AutoSignalStrategyConfig;
   evaluatedAt: string;
@@ -1558,8 +1813,11 @@ export interface AutomatedPipelineCandidateResult {
   rejectionReasons: string[];
   strategyEvaluation: StrategyEvaluationResult;
   marketRegime?: MarketRegimeAssessment;
+  hierarchicalRegime?: HierarchicalMarketRegimeResult;
   liquidityIntelligence?: LiquidityIntelligenceResult;
+  mtfLiquidity?: MtfLiquidityAlignmentResult;
   entryPrecision?: EntryPrecisionResult;
+  earlySetup?: EarlySetupDetectionResult;
   bestVenue: BestVenueSelectionResult | null;
   riskPlan?: MultiTargetRiskPlan;
   verification: IndependentVerificationResult;
@@ -1691,7 +1949,17 @@ export interface MultiTargetRiskPlan {
 export interface PublishedSignalResearchMeta {
   marketRegime?: MarketRegimeType;
   regimeConfidence?: number;
+  hierarchicalRegimePolicy?: RegimePolicyMode;
+  hierarchicalRegimeDecision?: HierarchicalRegimeDecision;
+  regime15m?: MarketRegimeType;
+  regime1h?: MarketRegimeType;
+  regime4h?: MarketRegimeType;
+  htfAlignment?: HigherTimeframeAlignment;
+  strictConfirmationRequired?: boolean;
   entryPrecisionState?: EntryPrecisionState;
+  earlySetupState?: EarlySetupState;
+  setupQualityScore?: number;
+  setupQualityGrade?: SetupQualityAssessment['grade'];
   entryStrategy?: string;
   liquiditySweepDetected?: boolean;
   stopHuntDetected?: boolean;
@@ -1700,6 +1968,39 @@ export interface PublishedSignalResearchMeta {
   riskPerTradePct?: number;
   instrumentVerified?: boolean;
   structuralTargetsOnly?: boolean;
+  entryDeviationPct?: number | null;
+  atrPct?: number | null;
+  bbWidthPct?: number | null;
+  visibleDepthUsdt?: number | null;
+  bosConfirmed?: boolean;
+  chochConfirmed?: boolean;
+  lateEntryDetected?: boolean;
+  failedBreakoutDetected?: boolean;
+  failedRetestDetected?: boolean;
+  opposingChochDetected?: boolean;
+  structuralInvalidated?: boolean;
+}
+
+export interface EarlySetupAlertRecord {
+  alertId: string;
+  canonicalAssetId: string;
+  exchange: ExchangeId;
+  exchangeSymbol: string;
+  timeframe: PrimaryTimeframe;
+  direction: CandidateDirection;
+  earlySetupState: EarlySetupState;
+  setupQualityScore: number;
+  setupQualityGrade: SetupQualityAssessment['grade'];
+  explanation: string;
+  triggerReasons: string[];
+  missingConfirmations: string[];
+  premiumDiscountZone: PremiumDiscountZone['zone'] | null;
+  hierarchicalRegimeDecision: HierarchicalRegimeDecision | 'UNAVAILABLE';
+  alertKind: 'EARLY_SETUP_WATCH_ONLY';
+  confirmedResearchSignal: false;
+  createdAt: string;
+  signal_approved: false;
+  execution_enabled: false;
 }
 
 /* ============================================================
@@ -1932,6 +2233,10 @@ export interface SignalNotificationRecord {
   toState: SignalLifecycleState | null;
   message: string;
   hasChartPhoto?: boolean;
+  visualEventKind?: TelegramVisualEventKind | null;
+  photoFallbackUsed?: boolean;
+  observedPrice?: number | null;
+  realizedR?: number | null;
   targetKind?: 'CHANNEL' | 'GROUP' | 'DIRECT_BOT_CHAT' | 'UNCONFIGURED';
   deliveryChannel: 'TELEGRAM' | 'INTERNAL_LOG';
   deliveryStatus: SignalNotificationDeliveryStatus;
@@ -2035,7 +2340,7 @@ export interface AutomatedSignalPerformanceSummary {
 }
 
 export interface ConditionPerformanceInsight {
-  dimension: 'REGIME' | 'STRATEGY' | 'EXCHANGE' | 'TIMEFRAME' | 'DIRECTION' | 'COIN_TIER';
+  dimension: 'REGIME' | 'HTF_ALIGNMENT' | 'REGIME_POLICY' | 'STRATEGY' | 'EXCHANGE' | 'TIMEFRAME' | 'DIRECTION' | 'COIN_TIER';
   key: string;
   resolvedDecisiveCount: number;
   avgConservativeR: number | null;
@@ -2061,6 +2366,9 @@ export interface AutomatedSignalPerformanceReport {
   byTimeframe: SignalPerformanceGroupRow[];
   byProfile: SignalPerformanceGroupRow[];
   byRegime?: SignalPerformanceGroupRow[];
+  byHierarchicalRegime?: SignalPerformanceGroupRow[];
+  byRegimePolicy?: SignalPerformanceGroupRow[];
+  byHigherTimeframeAlignment?: SignalPerformanceGroupRow[];
   byEntryStrategy?: SignalPerformanceGroupRow[];
   byCoinCapTier?: SignalPerformanceGroupRow[];
   strongestConditions?: ConditionPerformanceInsight[];
@@ -2246,6 +2554,180 @@ export interface SignalReplayReport {
   signal_approved: false;
   execution_enabled: false;
 }
+
+/* ============================================================
+ * PHASE 3: HISTORICAL SIGNAL QUALITY AUDIT & LOSS PREVENTION
+ * ============================================================ */
+
+export type SignalLossCauseLabel =
+  | 'HIGHER_TIMEFRAME_CONFLICT'
+  | 'REGIME_TRANSITION'
+  | 'LATE_ENTRY'
+  | 'FAILED_BREAKOUT'
+  | 'FAILED_RETEST'
+  | 'LIQUIDITY_REVERSAL'
+  | 'HIGH_VOLATILITY'
+  | 'POOR_LIQUIDITY'
+  | 'EXCESSIVE_SLIPPAGE'
+  | 'ADVERSE_FUNDING'
+  | 'STRUCTURAL_INVALIDATION'
+  | 'UNCLASSIFIED';
+
+export type SignalAuditOutcomeBucket =
+  | 'ALL'
+  | 'WINNING_TARGETS'
+  | 'STOP_LOSS'
+  | 'INVALIDATED'
+  | 'EXPIRED'
+  | 'AMBIGUOUS'
+  | 'ACTIVE_OR_OTHER';
+
+export type SignalAuditEntryTriggerStatus =
+  | 'TRIGGERED'
+  | 'EXPIRED_UNTRIGGERED'
+  | 'INVALIDATED_PRE_ENTRY'
+  | 'PENDING_TRIGGER';
+
+export interface SignalLossCauseEvidence {
+  cause: SignalLossCauseLabel;
+  summary: string;
+  evidence: string[];
+}
+
+export interface SignalAuditRecord {
+  signalId: string;
+  pipelineRunId: string;
+  generationTimestamp: string;
+  exchange: ExchangeId;
+  symbol: string;
+  canonicalAssetId: string;
+  profiles: CandidateProfileTag[];
+  direction: 'LONG' | 'SHORT';
+  primaryTimeframe: PrimaryTimeframe;
+  regime15m: MarketRegimeType | 'UNAVAILABLE';
+  regime1h: MarketRegimeType | 'UNAVAILABLE';
+  regime4h: MarketRegimeType | 'UNAVAILABLE';
+  marketRegimeAtGeneration: MarketRegimeType | 'UNAVAILABLE';
+  hierarchicalRegimeDecision: HierarchicalRegimeDecision | 'UNAVAILABLE';
+  mtfAlignment: MtfConfirmationResult['status'];
+  htfAlignment: HigherTimeframeAlignment | 'UNAVAILABLE';
+  bosChochState: string;
+  liquiditySweepStatus: 'DETECTED' | 'NONE_DETECTED' | 'STOP_HUNT_DETECTED' | 'UNAVAILABLE';
+  entryZone: {
+    low: number;
+    high: number;
+    referenceEntry: number;
+  };
+  entryTrigger: string;
+  entryTriggerStatus: SignalAuditEntryTriggerStatus;
+  stopLoss: number;
+  invalidationPrice: number;
+  stopDistancePct: number;
+  targets: MultiTargetLevel[];
+  primaryTargetPrice: number;
+  targetsObserved: Array<'T1' | 'T2' | 'T3'>;
+  plannedRiskReward: number;
+  achievedTargetRR: number | null;
+  realizedR: number | null;
+  plannedEntryDeviationPct: number | null;
+  observedFillDeviationPct: number | null;
+  spreadBps: number | null;
+  slippageBps: number | null;
+  fundingBps: number | null;
+  visibleDepthUsdt: number | null;
+  verificationId: string;
+  verificationResult: 'PASS' | 'LEGACY_VERIFIED_OR_UNRECORDED';
+  entryObservedAt: string | null;
+  entryObservedPrice: number | null;
+  exitOutcome: SignalResolvedOutcome | null;
+  lifecycleState: SignalLifecycleState;
+  exitObservedAt: string | null;
+  exitObservedPrice: number | null;
+  maeR: number | null;
+  mfeR: number | null;
+  outcomeBucket: Exclude<SignalAuditOutcomeBucket, 'ALL'>;
+  strategyKey: string;
+  regimeKey: string;
+  lossCauses: SignalLossCauseLabel[];
+  lossCauseEvidence: SignalLossCauseEvidence[];
+  evidenceCompleteness: 'FULL_TELEMETRY' | 'PARTIAL_TELEMETRY' | 'LEGACY_MINIMAL';
+  auditNotes: string[];
+  isValidationOnly: true;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export interface LossCauseBreakdownRow {
+  cause: SignalLossCauseLabel;
+  count: number;
+  pctOfAuditedLosses: number | null;
+  avgMaeR: number | null;
+  avgMfeR: number | null;
+  avgConservativeR: number | null;
+  exampleAssets: string[];
+  evidenceCriteria: string;
+}
+
+export interface SignalAuditDatasetValidationInfo {
+  validationCohortLabel: string;
+  totalInputSignals: number;
+  optimizationExcludedCount: number;
+  overlapSignalIds: string[];
+  validationSignalCount: number;
+  splitMode: 'ISOLATED_LIVE_PUBLISHED_COHORT' | 'EXPLICIT_HOLDOUT_SPLIT';
+  sharedDatasetOptimizationBlocked: true;
+  notes: string;
+}
+
+export interface SignalQualityAuditReport {
+  datasetType: 'HISTORICAL_SIGNAL_QUALITY_AUDIT';
+  segregatedFromOptimization: true;
+  computedAt: string;
+  filtersApplied: {
+    outcomeBucket: SignalAuditOutcomeBucket;
+    lossCause: SignalLossCauseLabel | null;
+    profile: CandidateProfileTag | null;
+    direction: 'LONG' | 'SHORT' | null;
+    timeframe: PrimaryTimeframe | null;
+    exchange: ExchangeId | null;
+    search: string | null;
+  };
+  counts: {
+    totalPublished: number;
+    winningResolvedTargets: number;
+    stopLossOutcomes: number;
+    invalidatedSignals: number;
+    expiredSignals: number;
+    ambiguousSignals: number;
+    activeOrOtherSignals: number;
+    triggeredSignals: number;
+    filteredReturnedCount: number;
+  };
+  summary: {
+    decisiveWinRatePct: number | null;
+    stopLossRatePct: number | null;
+    avgRealizedR: number | null;
+    totalRealizedR: number | null;
+    avgPlannedRR: number | null;
+    avgMaeR: number | null;
+    avgMfeR: number | null;
+    avgSpreadBps: number | null;
+    avgSlippageBps: number | null;
+    avgFundingBps: number | null;
+    unclassifiedLossRatePct: number | null;
+  };
+  lossCauseBreakdown: LossCauseBreakdownRow[];
+  byRegime: SignalPerformanceGroupRow[];
+  byExchange: SignalPerformanceGroupRow[];
+  byTimeframe: SignalPerformanceGroupRow[];
+  byStrategy: SignalPerformanceGroupRow[];
+  records: SignalAuditRecord[];
+  datasetValidation: SignalAuditDatasetValidationInfo;
+  methodologyNote: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
 
 
 

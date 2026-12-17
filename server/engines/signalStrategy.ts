@@ -4,15 +4,31 @@ import type {
   CheckStatus,
   ConfluenceResult,
   DirectionalStrategyEvaluation,
+  EarlySetupDetectionResult,
+  EarlySetupState,
+  EntryPrecisionResult,
+  HierarchicalMarketRegimeResult,
+  LiquidityIntelligenceResult,
+  MarketRegimeAssessment,
   MarketStructureResult,
   MtfConfirmationResult,
+  MtfLiquidityAlignmentResult,
+  MultiTargetRiskPlan,
   OhlcvCandle,
+  SetupQualityAssessment,
+  SetupQualityBreakdownItem,
   StrategyConditionCheck,
   StrategyEvaluationResult,
   TechnicalAnalysisResult,
 } from '../../src/types/market.ts';
 import { computeAutoSignalConfigHash, DEFAULT_AUTO_SIGNAL_CONFIG } from '../storage/signalConfigStore.ts';
+import {
+  detectLateEntry,
+  inspectDirectionalStructureAndSmc,
+  resolveSmcConfig,
+} from './entryPrecision.ts';
 import { computeEmaSeries } from './indicators.ts';
+import { isDirectionAllowedInHierarchicalRegime } from './marketRegime.ts';
 
 export interface StrategyEvaluationInput {
   closedCandles: OhlcvCandle[];
@@ -20,6 +36,14 @@ export interface StrategyEvaluationInput {
   structure: MarketStructureResult | null;
   mtf: MtfConfirmationResult | null;
   confluence: ConfluenceResult | null;
+  marketRegime?: MarketRegimeAssessment | null;
+  hierarchicalRegime?: HierarchicalMarketRegimeResult | null;
+  liquidityIntelligence?: LiquidityIntelligenceResult | null;
+  mtfLiquidity?: MtfLiquidityAlignmentResult | null;
+  entryPrecision?: EntryPrecisionResult | null;
+  riskPlan?: MultiTargetRiskPlan | null;
+  currentMarketPrice?: number | null;
+  minRiskReward?: number;
   config?: AutoSignalConfig;
   nowMs?: number;
 }
@@ -539,6 +563,616 @@ function evaluateDirection(
   };
 }
 
+function buildSetupQualityAssessment(params: {
+  state: EarlySetupState;
+  direction: CandidateDirection;
+  hierarchicalDecision: HierarchicalMarketRegimeResult['decision'] | 'UNAVAILABLE';
+  hierarchicalAllowed: boolean;
+  htfBiasAligned: boolean;
+  structureConfirmed: boolean;
+  bosConfirmed: boolean;
+  chochConfirmed: boolean;
+  failedBreakoutDetected: boolean;
+  displacementObserved: boolean;
+  hasObOrFvg: boolean;
+  alignedSweepPresent: boolean;
+  invalidSweepPresent: boolean;
+  retestConfirmed: boolean;
+  failedRetestDetected: boolean;
+  pdAligned: boolean;
+  mtfLiqAligned: boolean;
+  isLateEntry: boolean;
+  blockingReasons: string[];
+}): SetupQualityAssessment {
+  const breakdown: SetupQualityBreakdownItem[] = [];
+
+  const f1 = params.hierarchicalAllowed && params.htfBiasAligned;
+  const f1Pts = params.hierarchicalAllowed ? (params.htfBiasAligned ? 20 : 12) : 0;
+  breakdown.push({
+    factor: 'Hierarchical 15M/1H/4H & HTF Regime Alignment',
+    passed: f1,
+    points: f1Pts,
+    maxPoints: 20,
+    detail: params.hierarchicalAllowed
+      ? `Hierarchical regime allows ${params.direction} (${params.hierarchicalDecision}).`
+      : `Hierarchical regime blocked or unavailable (${params.hierarchicalDecision}).`,
+  });
+
+  const f2 = params.structureConfirmed && !params.failedBreakoutDetected;
+  const f2Pts = params.failedBreakoutDetected
+    ? 0
+    : params.bosConfirmed
+      ? 20
+      : params.chochConfirmed
+        ? 14
+        : 0;
+  breakdown.push({
+    factor: 'Market Structure & No False Breakout',
+    passed: f2,
+    points: f2Pts,
+    maxPoints: 20,
+    detail: params.failedBreakoutDetected
+      ? 'False breakout detected on completed bars.'
+      : params.bosConfirmed
+        ? 'Confirmed BOS with intact swing structure.'
+        : params.chochConfirmed
+          ? 'CHOCH shift observed (awaiting BOS / full follow-through).'
+          : 'No confirmed BOS/CHOCH break yet.',
+  });
+
+  const f3 = params.displacementObserved && params.hasObOrFvg;
+  const f3Pts = (params.displacementObserved ? 9 : 0) + (params.hasObOrFvg ? 6 : 0);
+  breakdown.push({
+    factor: 'Displacement, Order Block & FVG Confluence',
+    passed: f3,
+    points: f3Pts,
+    maxPoints: 15,
+    detail: `${params.displacementObserved ? 'Strong displacement candle confirmed' : 'No displacement candle'}${params.hasObOrFvg ? ' with active OB/FVG zone' : ', missing OB/FVG confluence'}.`,
+  });
+
+  const f4 = params.alignedSweepPresent && !params.invalidSweepPresent;
+  const f4Pts = params.invalidSweepPresent ? 0 : params.alignedSweepPresent ? 15 : 5;
+  breakdown.push({
+    factor: 'Liquidity Sweep & Reclaim Evidence',
+    passed: f4,
+    points: f4Pts,
+    maxPoints: 15,
+    detail: params.invalidSweepPresent
+      ? 'Sweep failed to reclaim (failed expansion).'
+      : params.alignedSweepPresent
+        ? 'Aligned liquidity sweep reclaimed cleanly.'
+        : 'No liquidity sweep recorded (structural setup only).',
+  });
+
+  const f5 = params.retestConfirmed && !params.failedRetestDetected;
+  const f5Pts = params.failedRetestDetected ? 0 : params.retestConfirmed ? 15 : 4;
+  breakdown.push({
+    factor: 'Retest & Structural Hold',
+    passed: f5,
+    points: f5Pts,
+    maxPoints: 15,
+    detail: params.failedRetestDetected
+      ? 'Retest failed on closed candles.'
+      : params.retestConfirmed
+        ? 'Breakout/FVG/OB retest confirmed and held.'
+        : 'Retest has not yet formed on closed candles.',
+  });
+
+  const f6 = params.pdAligned && params.mtfLiqAligned && !params.isLateEntry;
+  const f6Pts = params.isLateEntry
+    ? 0
+    : (params.pdAligned ? 5 : 0) + (params.mtfLiqAligned ? 5 : 0) + 5;
+  breakdown.push({
+    factor: 'Premium/Discount, MTF Liquidity & Anti-Chasing',
+    passed: f6,
+    points: f6Pts,
+    maxPoints: 15,
+    detail: params.isLateEntry
+      ? 'Late entry / price chasing guard triggered.'
+      : `Price inside valid entry window (P/D ${params.pdAligned ? 'aligned' : 'extended'}, MTF liquidity ${params.mtfLiqAligned ? 'clear' : 'conflicted'}).`,
+  });
+
+  let score = breakdown.reduce((acc, item) => acc + item.points, 0);
+  if (
+    params.state === 'INVALIDATED' ||
+    params.state === 'EXPIRED' ||
+    params.state === 'NO_SETUP' ||
+    params.blockingReasons.length > 0
+  ) {
+    score = Math.min(score, params.state === 'NO_SETUP' ? 20 : 34);
+  }
+  score = Math.max(0, Math.min(100, Math.round(score)));
+
+  let grade: SetupQualityAssessment['grade'];
+  let tier: SetupQualityAssessment['tier'];
+
+  if (
+    params.state === 'INVALIDATED' ||
+    params.state === 'EXPIRED' ||
+    params.blockingReasons.length > 0 ||
+    params.failedBreakoutDetected ||
+    params.failedRetestDetected ||
+    params.isLateEntry
+  ) {
+    grade = 'BLOCKED';
+    tier = 'INVALID_OR_BLOCKED';
+  } else if (params.state === 'ENTRY_READY' && score >= 80) {
+    grade = 'A';
+    tier = 'HIGH_QUALITY_CONFIRMED';
+  } else if (score >= 65) {
+    grade = 'B';
+    tier = params.state === 'ENTRY_READY' ? 'HIGH_QUALITY_CONFIRMED' : 'DEVELOPING_EARLY_SETUP';
+  } else if (score >= 45) {
+    grade = 'C';
+    tier = 'DEVELOPING_EARLY_SETUP';
+  } else {
+    grade = params.state === 'NO_SETUP' ? 'BLOCKED' : 'C';
+    tier = params.state === 'NO_SETUP' ? 'INVALID_OR_BLOCKED' : 'WEAK_INCOMPLETE';
+  }
+
+  const passedFactors = breakdown.filter((b) => b.passed).map((b) => b.factor);
+  const weakFactors = breakdown.filter((b) => !b.passed).map((b) => b.detail);
+  const explanation =
+    `State=${params.state} (${params.direction}) | Score ${score}/100 (Grade ${grade}). ` +
+    (passedFactors.length > 0 ? `Confirmed: ${passedFactors.join(', ')}. ` : '') +
+    (weakFactors.length > 0 ? `Pending/Blocked: ${weakFactors.slice(0, 3).join(' ')}` : '');
+
+  return {
+    score,
+    grade,
+    tier,
+    explanation: explanation.trim(),
+    breakdown,
+  };
+}
+
+export interface EarlySetupLayerInput {
+  closedCandles: OhlcvCandle[];
+  technical: TechnicalAnalysisResult | null;
+  structure: MarketStructureResult | null;
+  mtf: MtfConfirmationResult | null;
+  marketRegime?: MarketRegimeAssessment | null;
+  hierarchicalRegime?: HierarchicalMarketRegimeResult | null;
+  liquidityIntelligence?: LiquidityIntelligenceResult | null;
+  mtfLiquidity?: MtfLiquidityAlignmentResult | null;
+  entryPrecision?: EntryPrecisionResult | null;
+  riskPlan?: MultiTargetRiskPlan | null;
+  candidateDirection?: CandidateDirection;
+  strategyPassed?: boolean;
+  longPassedCount?: number;
+  shortPassedCount?: number;
+  currentMarketPrice?: number | null;
+  minRiskReward?: number;
+  config?: AutoSignalConfig;
+  nowMs?: number;
+}
+
+/**
+ * Deterministic Early Setup Detection & SMC Intelligence Layer.
+ * Enforces strictly:
+ *  - Only completed closed candles (`isClosed: true`) are evaluated
+ *  - Liquidity sweep alone NEVER promotes to confirmed signal
+ *  - CHOCH alone NEVER guarantees reversal or promotes without follow-through
+ *  - Late-entry / price-chasing conditions reject confirmation
+ *  - Opposing 4H / hierarchical regime blocks confirmation
+ *  - Early setup alerts remain strictly separated from confirmed signals
+ */
+export function detectEarlySetupLayer(input: EarlySetupLayerInput): EarlySetupDetectionResult {
+  const nowMs = input.nowMs ?? Date.now();
+  const evaluatedAt = new Date(nowMs).toISOString();
+  const cfg = input.config ?? DEFAULT_AUTO_SIGNAL_CONFIG;
+  const smc = resolveSmcConfig(cfg);
+  const closedCandles = input.closedCandles.filter((c) => c.isClosed);
+  const hierarchicalDecision = input.hierarchicalRegime?.decision ?? 'UNAVAILABLE';
+
+  const makeNoSetup = (blockingReasons: string[], explanation: string): EarlySetupDetectionResult => {
+    const emptyLate = detectLateEntry({
+      direction: 'NONE',
+      currentMarketPrice: null,
+      referenceEntry: null,
+      entryZoneLow: null,
+      entryZoneHigh: null,
+      stopLossReference: null,
+      targetReference: null,
+      atr14: null,
+      maxEntryDeviationPct: cfg.risk.maxEntryDeviationPct,
+      maxLateEntryChaseAtr: smc.maxLateEntryChaseAtr,
+      minRiskReward: input.minRiskReward ?? cfg.risk.minRiskReward,
+      structuralInvalidated: false,
+    });
+    const setupQuality = buildSetupQualityAssessment({
+      state: 'NO_SETUP',
+      direction: 'NONE',
+      hierarchicalDecision,
+      hierarchicalAllowed: false,
+      htfBiasAligned: false,
+      structureConfirmed: false,
+      bosConfirmed: false,
+      chochConfirmed: false,
+      failedBreakoutDetected: false,
+      displacementObserved: false,
+      hasObOrFvg: false,
+      alignedSweepPresent: false,
+      invalidSweepPresent: false,
+      retestConfirmed: false,
+      failedRetestDetected: false,
+      pdAligned: false,
+      mtfLiqAligned: false,
+      isLateEntry: false,
+      blockingReasons,
+    });
+    return {
+      state: 'NO_SETUP',
+      candidateDirection: 'NONE',
+      isEarlySetupOnly: true,
+      isConfirmedSignalCandidate: false,
+      earlySetupAlertEligible: false,
+      triggerReasons: [],
+      missingConfirmations: blockingReasons.length > 0 ? [...blockingReasons] : ['No directional structure or liquidity trigger present'],
+      blockingReasons,
+      displacementObserved: false,
+      failedBreakoutDetected: false,
+      failedRetestDetected: false,
+      orderBlockCandidate: null,
+      activeFvg: null,
+      premiumDiscount: input.structure?.premiumDiscount ?? null,
+      lateEntry: emptyLate,
+      setupQuality,
+      hierarchicalRegimeDecision: hierarchicalDecision,
+      explanation,
+      evaluatedAt,
+      signal_approved: false,
+      execution_enabled: false,
+    };
+  };
+
+  if (!input.technical || !input.structure || closedCandles.length < 60) {
+    return makeNoSetup(
+      ['Missing or insufficient closed-candle history (< 60 valid closed bars)'],
+      'No early setup can be evaluated without >= 60 completed candles and valid structure.'
+    );
+  }
+
+  const { technical, structure, liquidityIntelligence, entryPrecision, riskPlan, mtf } = input;
+  const atr14 = technical.volatility.atr14;
+  const latestClose = technical.latestClose;
+  const livePrice =
+    input.currentMarketPrice !== undefined &&
+    input.currentMarketPrice !== null &&
+    Number.isFinite(input.currentMarketPrice) &&
+    input.currentMarketPrice > 0
+      ? input.currentMarketPrice
+      : entryPrecision?.currentMarketPrice ?? riskPlan?.currentMarketPrice ?? latestClose;
+
+  // Determine directional lens: explicit candidateDirection -> hierarchical allowed -> latest sweep/event -> score leader
+  let evalDir: CandidateDirection = input.candidateDirection ?? 'NONE';
+  if (evalDir === 'NONE') {
+    const bullSweep = liquidityIntelligence?.sweeps.some((s) => s.side === 'SELL_SIDE' && s.reclaimed);
+    const bearSweep = liquidityIntelligence?.sweeps.some((s) => s.side === 'BUY_SIDE' && s.reclaimed);
+    const latestEv = structure.latestEvent;
+
+    if (input.hierarchicalRegime?.decision === 'ALLOW_LONG') {
+      evalDir = 'LONG';
+    } else if (input.hierarchicalRegime?.decision === 'ALLOW_SHORT') {
+      evalDir = 'SHORT';
+    } else if (latestEv?.direction === 'BULLISH' || (bullSweep && !bearSweep)) {
+      evalDir = 'LONG';
+    } else if (latestEv?.direction === 'BEARISH' || (bearSweep && !bullSweep)) {
+      evalDir = 'SHORT';
+    } else if ((input.longPassedCount ?? 0) > (input.shortPassedCount ?? 0)) {
+      evalDir = 'LONG';
+    } else if ((input.shortPassedCount ?? 0) > (input.longPassedCount ?? 0)) {
+      evalDir = 'SHORT';
+    } else if (structure.structureBias === 'BULLISH') {
+      evalDir = 'LONG';
+    } else if (structure.structureBias === 'BEARISH') {
+      evalDir = 'SHORT';
+    }
+  }
+
+  if (evalDir === 'NONE') {
+    return makeNoSetup([], 'Market is neutral with no liquidity sweep or directional BOS/CHOCH setup.');
+  }
+
+  const isLong = evalDir === 'LONG';
+  const expectedBias = isLong ? 'BULLISH' : 'BEARISH';
+
+  const smcEval = inspectDirectionalStructureAndSmc({
+    direction: evalDir,
+    closedCandles,
+    structure,
+    liquidityIntelligence,
+    atr14,
+    smc,
+  });
+
+  const invalidSweepPresent = Boolean(
+    liquidityIntelligence?.sweeps.some(
+      (s) =>
+        (isLong ? s.side === 'SELL_SIDE' : s.side === 'BUY_SIDE') &&
+        !s.reclaimed &&
+        s.sweepOutcome === 'FAILED_EXPANSION'
+    )
+  );
+
+  // Check if NO trigger at all exists on this side
+  const hasAnyTrigger =
+    smcEval.alignedSweepPresent ||
+    smcEval.chochConfirmed ||
+    smcEval.bosConfirmed ||
+    smcEval.breakoutConfirmed ||
+    smcEval.retestConfirmed ||
+    smcEval.failedBreakoutDetected ||
+    smcEval.failedRetestDetected ||
+    smcEval.opposingChoch;
+
+  if (!hasAnyTrigger) {
+    return makeNoSetup(
+      [],
+      `No ${evalDir} liquidity sweep, CHOCH, BOS, or breakout trigger observed on closed candles.`
+    );
+  }
+
+  // Hierarchical 15M/1H/4H Regime gate check
+  const hierGate = input.hierarchicalRegime
+    ? isDirectionAllowedInHierarchicalRegime(input.hierarchicalRegime, evalDir, { entryPrecision })
+    : null;
+  const hierarchicalBlocked = hierGate ? !hierGate.allowed : false;
+  const blockingReasons: string[] = [];
+  if (hierGate && !hierGate.allowed) {
+    blockingReasons.push(hierGate.reason);
+  }
+  if (input.mtfLiquidity && !input.mtfLiquidity.alignedForDirection) {
+    blockingReasons.push(...input.mtfLiquidity.reasons);
+  }
+
+  // Late-entry / anti-chasing detection
+  const refEntry =
+    entryPrecision?.referenceEntry ?? riskPlan?.referenceEntry ?? latestClose;
+  const zLow =
+    entryPrecision?.entryZoneLow ??
+    riskPlan?.entryZoneLow ??
+    (atr14 ? latestClose - atr14 * 0.25 : latestClose * 0.997);
+  const zHigh =
+    entryPrecision?.entryZoneHigh ??
+    riskPlan?.entryZoneHigh ??
+    (atr14 ? latestClose + atr14 * 0.25 : latestClose * 1.003);
+  const stopRef =
+    riskPlan?.stopLossReference ?? smcEval.anchorSwingPrice;
+  const targetRef =
+    riskPlan?.primaryTargetPrice ??
+    (isLong
+      ? structure.recentSwingHigh && structure.recentSwingHigh.price > latestClose
+        ? structure.recentSwingHigh.price
+        : null
+      : structure.recentSwingLow && structure.recentSwingLow.price < latestClose
+        ? structure.recentSwingLow.price
+        : null);
+
+  const lateEntry =
+    entryPrecision?.lateEntry ??
+    detectLateEntry({
+      direction: evalDir,
+      currentMarketPrice: livePrice,
+      referenceEntry: refEntry,
+      entryZoneLow: zLow,
+      entryZoneHigh: zHigh,
+      stopLossReference: stopRef,
+      targetReference: targetRef,
+      atr14,
+      maxEntryDeviationPct: cfg.risk.maxEntryDeviationPct,
+      maxLateEntryChaseAtr: smc.maxLateEntryChaseAtr,
+      minRiskReward: input.minRiskReward ?? cfg.risk.minRiskReward,
+      structuralInvalidated: smcEval.structuralBreached || smcEval.opposingChoch,
+    });
+
+  const staleBars =
+    smcEval.barsSinceEvent !== null && smcEval.barsSinceEvent > smc.earlySetupExpiryBars;
+
+  const htfBiasAligned =
+    Boolean(mtf) &&
+    mtf?.higher.dataQualityStatus === 'PASS' &&
+    mtf?.primary.dataQualityStatus === 'PASS' &&
+    mtf?.higher.bias === expectedBias &&
+    mtf?.primary.bias === expectedBias;
+
+  const chochOnlyWithoutDisplacement =
+    smcEval.chochConfirmed &&
+    !smcEval.bosConfirmed &&
+    smc.requireDisplacementForChoch &&
+    !smcEval.displacementObserved;
+
+  const sweepOnly =
+    smcEval.alignedSweepPresent &&
+    !smcEval.chochConfirmed &&
+    !smcEval.bosConfirmed &&
+    !smcEval.breakoutConfirmed;
+
+  const pd = structure.premiumDiscount ?? null;
+  const pdAligned = !pd ? true : isLong ? pd.alignedForLong : pd.alignedForShort;
+  const pdGateOk = smc.requirePremiumDiscountAlignment ? pdAligned : true;
+  const mtfLiqAligned = input.mtfLiquidity ? input.mtfLiquidity.alignedForDirection : true;
+  const retestRequired = cfg.strategy.structureConfirmationMode === 'RETEST_REQUIRED';
+
+  const triggerReasons: string[] = [];
+  const missingConfirmations: string[] = [];
+
+  if (smcEval.alignedSweepPresent) {
+    triggerReasons.push(`Aligned ${isLong ? 'SELL_SIDE' : 'BUY_SIDE'} liquidity sweep reclaimed`);
+  }
+  if (smcEval.chochConfirmed) {
+    triggerReasons.push(`${expectedBias} CHOCH observed on closed candles`);
+  }
+  if (smcEval.bosConfirmed) {
+    triggerReasons.push(`${expectedBias} BOS confirmed on closed candles`);
+  }
+  if (smcEval.displacementObserved) {
+    triggerReasons.push(`Strong displacement impulse candle confirmed`);
+  }
+  if (smcEval.orderBlockCandidate) {
+    triggerReasons.push(
+      `Order Block candidate [${smcEval.orderBlockCandidate.zoneLow}–${smcEval.orderBlockCandidate.zoneHigh}] (${smcEval.orderBlockCandidate.status})`
+    );
+  }
+  if (smcEval.activeFvg) {
+    triggerReasons.push(`Active ${smcEval.activeFvg.direction} FVG [${smcEval.activeFvg.low}–${smcEval.activeFvg.high}]`);
+  }
+  if (smcEval.retestConfirmed) {
+    triggerReasons.push(smcEval.retestDetail);
+  }
+
+  if (sweepOnly) missingConfirmations.push('Liquidity sweep alone — awaiting CHOCH/BOS structural confirmation');
+  if (chochOnlyWithoutDisplacement) missingConfirmations.push('CHOCH observed without required displacement impulse');
+  if (!smcEval.bosConfirmed) missingConfirmations.push('BOS continuation not yet confirmed');
+  if (!smcEval.retestConfirmed) missingConfirmations.push('Post-breakout retest & hold not yet formed');
+  if (!htfBiasAligned) missingConfirmations.push('Higher-timeframe bias not yet aligned');
+  if (hierarchicalBlocked && hierGate) missingConfirmations.push(hierGate.reason);
+  if (!pdGateOk) missingConfirmations.push(`Price outside favorable ${isLong ? 'Discount' : 'Premium'} dealing zone`);
+  if (lateEntry.isLateEntry) missingConfirmations.push(...lateEntry.reasons);
+
+  // Determine exact 11-state EarlySetupState
+  let state: EarlySetupState;
+  const strategyExplicitlyPassed = input.strategyPassed ?? false;
+  const entryPrecisionReady = entryPrecision ? entryPrecision.entryReady : true;
+  const rvol = technical.volume.relativeVolume;
+  const volumeOk = rvol !== null && rvol >= cfg.strategy.minRelativeVolume;
+
+  if (
+    smcEval.structuralBreached ||
+    smcEval.opposingChoch ||
+    smcEval.failedBreakoutDetected ||
+    smcEval.failedRetestDetected ||
+    lateEntry.structureInvalidated
+  ) {
+    state = 'INVALIDATED';
+    if (smcEval.failedBreakoutReason) blockingReasons.push(smcEval.failedBreakoutReason);
+    if (smcEval.failedRetestDetected) blockingReasons.push(smcEval.retestDetail);
+    if (smcEval.opposingChoch) blockingReasons.push(`Opposing ${isLong ? 'BEARISH' : 'BULLISH'} CHOCH invalidated structure`);
+  } else if (
+    staleBars ||
+    lateEntry.priceMovedTooFarFromZone ||
+    lateEntry.entryDeviationExceeded ||
+    lateEntry.rewardRiskInvalid
+  ) {
+    state = 'EXPIRED';
+    if (staleBars) {
+      blockingReasons.push(`Setup aged ${smcEval.barsSinceEvent} bars (> ${smc.earlySetupExpiryBars} window)`);
+    }
+    blockingReasons.push(...lateEntry.reasons);
+  } else if (sweepOnly) {
+    // Requirement: "A liquidity sweep alone must never generate a confirmed signal."
+    state = 'LIQUIDITY_EVENT_DETECTED';
+  } else if (smcEval.chochConfirmed && !smcEval.bosConfirmed && (chochOnlyWithoutDisplacement || !strategyExplicitlyPassed || !entryPrecisionReady)) {
+    // Requirement: "A CHOCH alone must not guarantee reversal."
+    state = 'CHOCH_OBSERVED';
+  } else if (
+    !hierarchicalBlocked &&
+    htfBiasAligned &&
+    smcEval.structureConfirmed &&
+    !chochOnlyWithoutDisplacement &&
+    smcEval.breakoutConfirmed &&
+    (!retestRequired || smcEval.retestConfirmed) &&
+    pdGateOk &&
+    mtfLiqAligned &&
+    !lateEntry.isLateEntry &&
+    (entryPrecision ? entryPrecision.entryReady : strategyExplicitlyPassed && volumeOk)
+  ) {
+    state = 'ENTRY_READY';
+  } else if (smcEval.bosConfirmed && !smcEval.breakoutConfirmed) {
+    state = 'BOS_CONFIRMED';
+  } else if (smcEval.breakoutConfirmed && !smcEval.retestConfirmed) {
+    state =
+      retestRequired || (smcEval.barsSinceEvent !== null && smcEval.barsSinceEvent >= 1)
+        ? 'WAITING_FOR_RETEST'
+        : 'BREAKOUT_CONFIRMED';
+  } else if (smcEval.retestConfirmed) {
+    state =
+      htfBiasAligned && !hierarchicalBlocked
+        ? 'WAITING_FOR_ENTRY_TRIGGER'
+        : 'RETEST_CONFIRMED';
+  } else {
+    state = 'WAITING_FOR_ENTRY_TRIGGER';
+  }
+
+  const isConfirmedSignalCandidate =
+    state === 'ENTRY_READY' &&
+    !hierarchicalBlocked &&
+    !lateEntry.isLateEntry &&
+    !sweepOnly &&
+    !chochOnlyWithoutDisplacement &&
+    !smcEval.failedBreakoutDetected &&
+    !smcEval.failedRetestDetected;
+
+  const isEarlySetupOnly = !isConfirmedSignalCandidate;
+
+  const setupQuality = buildSetupQualityAssessment({
+    state,
+    direction: evalDir,
+    hierarchicalDecision,
+    hierarchicalAllowed: !hierarchicalBlocked,
+    htfBiasAligned,
+    structureConfirmed: smcEval.structureConfirmed && !chochOnlyWithoutDisplacement,
+    bosConfirmed: smcEval.bosConfirmed,
+    chochConfirmed: smcEval.chochConfirmed,
+    failedBreakoutDetected: smcEval.failedBreakoutDetected,
+    displacementObserved: smcEval.displacementObserved,
+    hasObOrFvg: Boolean(smcEval.orderBlockCandidate || smcEval.activeFvg),
+    alignedSweepPresent: smcEval.alignedSweepPresent,
+    invalidSweepPresent,
+    retestConfirmed: smcEval.retestConfirmed,
+    failedRetestDetected: smcEval.failedRetestDetected,
+    pdAligned,
+    mtfLiqAligned,
+    isLateEntry: lateEntry.isLateEntry,
+    blockingReasons,
+  });
+
+  const WATCHLIST_ALERT_STATES = new Set<EarlySetupState>([
+    'LIQUIDITY_EVENT_DETECTED',
+    'CHOCH_OBSERVED',
+    'BOS_CONFIRMED',
+    'BREAKOUT_CONFIRMED',
+    'WAITING_FOR_RETEST',
+    'RETEST_CONFIRMED',
+    'WAITING_FOR_ENTRY_TRIGGER',
+  ]);
+
+  const earlySetupAlertEligible =
+    isEarlySetupOnly &&
+    WATCHLIST_ALERT_STATES.has(state) &&
+    !hierarchicalBlocked &&
+    !smcEval.failedBreakoutDetected &&
+    !smcEval.failedRetestDetected &&
+    !lateEntry.isLateEntry &&
+    setupQuality.score >= 35;
+
+  const uniqueBlocking = Array.from(new Set(blockingReasons));
+
+  return {
+    state,
+    candidateDirection: evalDir,
+    isEarlySetupOnly,
+    isConfirmedSignalCandidate,
+    earlySetupAlertEligible,
+    triggerReasons,
+    missingConfirmations,
+    blockingReasons: uniqueBlocking,
+    displacementObserved: smcEval.displacementObserved,
+    failedBreakoutDetected: smcEval.failedBreakoutDetected,
+    failedRetestDetected: smcEval.failedRetestDetected,
+    orderBlockCandidate: smcEval.orderBlockCandidate,
+    activeFvg: smcEval.activeFvg,
+    premiumDiscount: pd,
+    lateEntry,
+    setupQuality,
+    hierarchicalRegimeDecision: hierarchicalDecision,
+    explanation: setupQuality.explanation,
+    evaluatedAt,
+    signal_approved: false,
+    execution_enabled: false,
+  };
+}
+
 export function evaluateSignalStrategy(input: StrategyEvaluationInput): StrategyEvaluationResult {
   const config = input.config ?? DEFAULT_AUTO_SIGNAL_CONFIG;
   const nowIso = new Date(input.nowMs ?? Date.now()).toISOString();
@@ -617,6 +1251,53 @@ export function evaluateSignalStrategy(input: StrategyEvaluationInput): Strategy
     confluenceStatus = input.confluence.alignedFactors >= minConf && input.confluence.conflictingFactors === 0 ? 'PASS' : 'FAIL';
   }
 
+  // Early Setup & SMC Intelligence layer evaluation
+  const earlySetup = detectEarlySetupLayer({
+    closedCandles: input.closedCandles,
+    technical: input.technical,
+    structure: input.structure,
+    mtf: input.mtf,
+    marketRegime: input.marketRegime,
+    hierarchicalRegime: input.hierarchicalRegime,
+    liquidityIntelligence: input.liquidityIntelligence,
+    mtfLiquidity: input.mtfLiquidity,
+    entryPrecision: input.entryPrecision,
+    riskPlan: input.riskPlan,
+    candidateDirection,
+    strategyPassed: status === 'PASS' && candidateDirection !== 'NONE',
+    longPassedCount: longEvaluation.passedCount,
+    shortPassedCount: shortEvaluation.passedCount,
+    currentMarketPrice: input.currentMarketPrice,
+    minRiskReward: input.minRiskReward,
+    config,
+    nowMs: input.nowMs,
+  });
+
+  // Fail-closed guards: never confirm strategy if false breakout, failed retest, late entry, or opposing 4H structure
+  if (candidateDirection !== 'NONE') {
+    if (earlySetup.failedBreakoutDetected) {
+      status = 'FAIL';
+      rejectionReasons.push(
+        `False breakout detected: ${earlySetup.blockingReasons[0] ?? earlySetup.explanation}`
+      );
+      candidateDirection = 'NONE';
+    } else if (earlySetup.failedRetestDetected) {
+      status = 'FAIL';
+      rejectionReasons.push('Failed retest detected on closed candles');
+      candidateDirection = 'NONE';
+    } else if (earlySetup.lateEntry.isLateEntry) {
+      status = 'FAIL';
+      rejectionReasons.push(
+        `Late entry / anti-chasing filter: ${earlySetup.lateEntry.reasons[0] ?? 'Entry window missed'}`
+      );
+      candidateDirection = 'NONE';
+    } else if (input.hierarchicalRegime && earlySetup.blockingReasons.length > 0 && !earlySetup.isConfirmedSignalCandidate) {
+      status = 'FAIL';
+      rejectionReasons.push(earlySetup.blockingReasons[0]);
+      candidateDirection = 'NONE';
+    }
+  }
+
   return {
     candidateDirection,
     status,
@@ -630,6 +1311,8 @@ export function evaluateSignalStrategy(input: StrategyEvaluationInput): Strategy
     minConfluenceRequired: minConf,
     blockingReasons,
     rejectionReasons,
+    earlySetup,
+    setupQuality: earlySetup.setupQuality,
     configHash,
     configSnapshot: { ...config.strategy },
     evaluatedAt: nowIso,
@@ -637,3 +1320,4 @@ export function evaluateSignalStrategy(input: StrategyEvaluationInput): Strategy
     execution_enabled: false,
   };
 }
+

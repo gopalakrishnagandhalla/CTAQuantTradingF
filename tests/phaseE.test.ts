@@ -240,6 +240,7 @@ test('Phase E End-to-End Pipeline: valid LONG candidate passes all 8 stages, sel
   const lowerCandles = buildSyntheticTrendCandles({ count: 90, timeframe: '5m', direction: 'UP', nowMs });
   const primaryCandles = buildSyntheticTrendCandles({ count: 110, timeframe: '15m', direction: 'UP', nowMs });
   const higherCandles = buildSyntheticTrendCandles({ count: 90, timeframe: '1h', direction: 'UP', nowMs });
+  const candles4h = buildSyntheticTrendCandles({ count: 110, timeframe: '4h', direction: 'UP', nowMs });
   const mid = primaryCandles[primaryCandles.length - 1].close;
 
   const venueSnapshots: VenueSnapshotInput[] = [
@@ -258,6 +259,7 @@ test('Phase E End-to-End Pipeline: valid LONG candidate passes all 8 stages, sel
     lowerCandles,
     primaryCandles,
     higherCandles,
+    candles4h,
     venueSnapshots,
     config: cloneDefaultConfig(),
     nowMs,
@@ -284,6 +286,7 @@ test('Phase E End-to-End Pipeline: valid SHORT candidate selects best venue and 
   const lowerCandles = buildSyntheticTrendCandles({ count: 90, timeframe: '5m', direction: 'DOWN', nowMs });
   const primaryCandles = buildSyntheticTrendCandles({ count: 110, timeframe: '15m', direction: 'DOWN', nowMs });
   const higherCandles = buildSyntheticTrendCandles({ count: 90, timeframe: '1h', direction: 'DOWN', nowMs });
+  const candles4h = buildSyntheticTrendCandles({ count: 110, timeframe: '4h', direction: 'DOWN', nowMs });
   const mid = primaryCandles[primaryCandles.length - 1].close;
 
   const venueSnapshots: VenueSnapshotInput[] = [
@@ -300,6 +303,7 @@ test('Phase E End-to-End Pipeline: valid SHORT candidate selects best venue and 
     lowerCandles,
     primaryCandles,
     higherCandles,
+    candles4h,
     venueSnapshots,
     config: cloneDefaultConfig(),
     nowMs,
@@ -323,6 +327,7 @@ test('Phase E End-to-End Pipeline: fails closed on short candles, stale order bo
   const lowerUp = buildSyntheticTrendCandles({ count: 90, timeframe: '5m', direction: 'UP', nowMs });
   const primaryUp = buildSyntheticTrendCandles({ count: 110, timeframe: '15m', direction: 'UP', nowMs });
   const higherUp = buildSyntheticTrendCandles({ count: 90, timeframe: '1h', direction: 'UP', nowMs });
+  const candles4hUp = buildSyntheticTrendCandles({ count: 110, timeframe: '4h', direction: 'UP', nowMs });
   const higherDown = buildSyntheticTrendCandles({ count: 90, timeframe: '1h', direction: 'DOWN', nowMs });
   const mid = primaryUp[primaryUp.length - 1].close;
 
@@ -335,6 +340,7 @@ test('Phase E End-to-End Pipeline: fails closed on short candles, stale order bo
     lowerCandles: lowerUp,
     primaryCandles: primaryUp.slice(-30),
     higherCandles: higherUp,
+    candles4h: candles4hUp,
     venueSnapshots: [makeVenueSnapshot({ exchange: 'okx', base: 'BTC', mid, spreadBps: 1.0, fundingRate: 0.0001, nowMs })],
     nowMs,
   });
@@ -351,6 +357,7 @@ test('Phase E End-to-End Pipeline: fails closed on short candles, stale order bo
     lowerCandles: lowerUp,
     primaryCandles: primaryUp,
     higherCandles: higherUp,
+    candles4h: candles4hUp,
     venueSnapshots: [
       makeVenueSnapshot({ exchange: 'okx', base: 'BTC', mid, spreadBps: 1.0, fundingRate: 0.0001, ageMs: 12_000, nowMs }),
       makeVenueSnapshot({ exchange: 'bybit', base: 'BTC', mid, spreadBps: 1.0, fundingRate: 0.0001, ageMs: 15_000, nowMs }),
@@ -371,6 +378,7 @@ test('Phase E End-to-End Pipeline: fails closed on short candles, stale order bo
     lowerCandles: lowerUp,
     primaryCandles: primaryUp,
     higherCandles: higherUp,
+    candles4h: candles4hUp,
     venueSnapshots: [
       {
         ...makeVenueSnapshot({ exchange: 'okx', base: 'BTC', mid, spreadBps: 1.0, fundingRate: 0.0001, nowMs }),
@@ -392,6 +400,7 @@ test('Phase E End-to-End Pipeline: fails closed on short candles, stale order bo
     lowerCandles: lowerUp,
     primaryCandles: primaryUp,
     higherCandles: higherUp,
+    candles4h: candles4hUp,
     venueSnapshots: [
       makeVenueSnapshot({ exchange: 'okx', base: 'BTC', mid, spreadBps: 1.0, fundingRate: 0.0012, nowMs }), // 12 bps adverse for LONG
     ],
@@ -410,6 +419,7 @@ test('Phase E End-to-End Pipeline: fails closed on short candles, stale order bo
     lowerCandles: lowerUp,
     primaryCandles: primaryUp,
     higherCandles: higherDown,
+    candles4h: candles4hUp,
     venueSnapshots: [
       makeVenueSnapshot({ exchange: 'okx', base: 'BTC', mid, spreadBps: 1.0, fundingRate: 0.0001, nowMs }),
     ],

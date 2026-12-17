@@ -554,6 +554,7 @@ test('Phase J Persistent Store Integration: computeStoredSignalPerformance refle
     const lower = buildSyntheticTrendCandles({ count: 90, timeframe: '5m', direction: 'UP', nowMs: t0 });
     const primary = buildSyntheticTrendCandles({ count: 110, timeframe: '15m', direction: 'UP', nowMs: t0 });
     const higher = buildSyntheticTrendCandles({ count: 90, timeframe: '1h', direction: 'UP', nowMs: t0 });
+    const candles4h = buildSyntheticTrendCandles({ count: 110, timeframe: '4h', direction: 'UP', nowMs: t0 });
     const mid = primary[primary.length - 1].close;
 
     const makeCand = (base: string): AutomatedPipelineCandidateResult => {
@@ -588,6 +589,7 @@ test('Phase J Persistent Store Integration: computeStoredSignalPerformance refle
         lowerCandles: lower,
         primaryCandles: primary,
         higherCandles: higher,
+        candles4h,
         venueSnapshots: [makeVenue('okx', base, mid, t0)],
         nowMs: t0,
       });

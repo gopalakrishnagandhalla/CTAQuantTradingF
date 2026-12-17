@@ -9,9 +9,13 @@ import {
   type DigestPeriod,
   type ExchangeId,
   type PrimaryTimeframe,
+  type RegimePolicyMode,
   type SignalAlertEventType,
+  type SignalAuditOutcomeBucket,
+  type SignalLossCauseLabel,
   type SignalNotificationDeliveryStatus,
   type TelegramScorecardScope,
+  type TelegramVisualEventKind,
   type Timeframe,
 } from '../../src/types/market.ts';
 import {
@@ -59,6 +63,7 @@ import {
   buildLiveTestSignalAndChart,
   generateSignalChartPhoto,
   getAllSignalNotificationsForCloudSnapshot,
+  listEarlySetupAlerts,
   listSignalNotifications,
   restoreSignalNotificationsFromCloudSnapshot,
   retrySignalNotification,
@@ -73,6 +78,10 @@ import {
   computeStoredSignalPerformance,
   computeStoredTelegramSignalScorecard,
 } from '../engines/signalPerformanceEngine.ts';
+import {
+  ALL_SIGNAL_LOSS_CAUSES,
+  getStoredSignalQualityAudit,
+} from '../engines/signalAuditEngine.ts';
 import { fetchSignalReplayReport } from '../engines/signalReplay.ts';
 import { evaluateSignalStrategy } from '../engines/signalStrategy.ts';
 import { selectBestVenueLive } from '../engines/venueSelector.ts';
@@ -130,6 +139,7 @@ import {
 const VALID_EXCHANGES = new Set<string>(SUPPORTED_EXCHANGES);
 const VALID_TIMEFRAMES = new Set<string>(['3m', '5m', '15m', '1h', '4h', '1d', '1w']);
 const VALID_PRIMARY_TIMEFRAMES = new Set<string>(['5m', '15m', '1h', '4h', '1d']);
+const VALID_REGIME_POLICIES = new Set<string>(['STRICT', 'BALANCED', 'ADAPTIVE']);
 const VALID_SYMBOL_RE = /^[A-Z0-9_-]{2,32}$/;
 const VALID_ALERT_TYPES = new Set<string>([
   'NEW_RESEARCH_CANDIDATE',
@@ -169,6 +179,12 @@ function validatePrimaryTimeframe(raw: unknown): PrimaryTimeframe | null {
   if (typeof raw !== 'string') return null;
   const tf = raw.trim();
   return VALID_PRIMARY_TIMEFRAMES.has(tf) ? (tf as PrimaryTimeframe) : null;
+}
+
+function validateRegimePolicy(raw: unknown): RegimePolicyMode | null {
+  if (typeof raw !== 'string') return null;
+  const upper = raw.trim().toUpperCase();
+  return VALID_REGIME_POLICIES.has(upper) ? (upper as RegimePolicyMode) : null;
 }
 
 function createScopedRateLimiter(maxPerMinute: number, scopeLabel: string) {
@@ -444,6 +460,13 @@ export function createApiRouter(): Router {
       return;
     }
 
+    const regimePolicy =
+      body.regimePolicy !== undefined ? validateRegimePolicy(body.regimePolicy) : undefined;
+    if (body.regimePolicy !== undefined && !regimePolicy) {
+      res.status(400).json({ error: 'regimePolicy must be STRICT, BALANCED, or ADAPTIVE' });
+      return;
+    }
+
     const riskRewardReference = parseBoundedNumber(body.riskRewardReference, 3, 1, 5);
     const liquidityConfig = {
       testNotionalUsdt: parseBoundedNumber(body.testNotionalUsdt, DEFAULT_LIQUIDITY_CONFIG.testNotionalUsdt, 10, 1_000_000),
@@ -461,6 +484,7 @@ export function createApiRouter(): Router {
         exchange,
         exchangeSymbol: symbol,
         timeframe,
+        regimePolicy: regimePolicy ?? undefined,
         riskRewardReference,
         liquidityConfig,
         fundingConfig,
@@ -1020,11 +1044,19 @@ export function createApiRouter(): Router {
       return;
     }
 
+    const regimePolicy =
+      body.regimePolicy !== undefined ? validateRegimePolicy(body.regimePolicy) : undefined;
+    if (body.regimePolicy !== undefined && !regimePolicy) {
+      res.status(400).json({ error: 'regimePolicy must be STRICT, BALANCED, or ADAPTIVE' });
+      return;
+    }
+
     try {
       const report = await runFullInstrumentAnalysis({
         exchange,
         exchangeSymbol: symbol,
         timeframe,
+        regimePolicy: regimePolicy ?? stored.config.strategy.regimePolicy,
         riskRewardReference: stored.config.risk.minRiskReward,
         liquidityConfig: {
           testNotionalUsdt: stored.config.executionQuality.testNotionalUsdt,
@@ -1056,6 +1088,7 @@ export function createApiRouter(): Router {
         configVersion: stored.configVersion,
         configHash: stored.configHash,
         strategy,
+        hierarchicalRegime: report.hierarchicalRegime,
         dataQualityPassed: report.dataQuality.passed,
         mtfStatus: report.mtf.status,
         liquidityStatus: report.liquidity.status,
@@ -1351,10 +1384,18 @@ export function createApiRouter(): Router {
         ? Math.round(parseBoundedNumber(body.maxEvaluations, 12, 1, 20))
         : undefined;
 
+    const regimePolicy =
+      body.regimePolicy !== undefined ? validateRegimePolicy(body.regimePolicy) : undefined;
+    if (body.regimePolicy !== undefined && !regimePolicy) {
+      res.status(400).json({ error: 'regimePolicy must be STRICT, BALANCED, or ADAPTIVE' });
+      return;
+    }
+
     try {
       const result = await runAutomatedSignalPipeline({
         profile,
         timeframe: timeframe ?? undefined,
+        regimePolicy: regimePolicy ?? undefined,
         maxEvaluations,
         forceRefresh: Boolean(body.forceRefresh),
       });
@@ -1418,6 +1459,7 @@ export function createApiRouter(): Router {
         exchange,
         exchangeSymbol: symbol,
         timeframe,
+        regimePolicy: stored.config.strategy.regimePolicy,
         riskRewardReference: riskOverrides.minRiskReward ?? stored.config.risk.minRiskReward,
         liquidityConfig: {
           testNotionalUsdt: stored.config.executionQuality.testNotionalUsdt,
@@ -1631,11 +1673,37 @@ export function createApiRouter(): Router {
     }
   });
 
+  const VALID_TELEGRAM_VISUAL_EVENTS = new Set<TelegramVisualEventKind>([
+    'NEW_LONG_SIGNAL',
+    'NEW_SHORT_SIGNAL',
+    'ENTRY_TRIGGER_OBSERVED',
+    'TARGET_1_OBSERVED',
+    'TARGET_2_OBSERVED',
+    'TARGET_3_OBSERVED',
+    'STOP_LOSS_OBSERVED',
+    'SIGNAL_INVALIDATED',
+    'SIGNAL_EXPIRED',
+    'AMBIGUOUS_OUTCOME',
+    'DAILY_PERFORMANCE_DIGEST',
+    'WEEKLY_PERFORMANCE_DIGEST',
+  ]);
+
   router.get('/signals/notifications/test-chart.png', async (req: Request, res: Response) => {
     const rawDir = typeof req.query.direction === 'string' ? req.query.direction.toUpperCase() : 'LONG';
-    const direction: 'LONG' | 'SHORT' = rawDir === 'SHORT' ? 'SHORT' : 'LONG';
+    const rawVisual =
+      typeof req.query.visualEvent === 'string' && req.query.visualEvent.trim() !== ''
+        ? (req.query.visualEvent.trim().toUpperCase() as TelegramVisualEventKind)
+        : undefined;
+    if (rawVisual && !VALID_TELEGRAM_VISUAL_EVENTS.has(rawVisual)) {
+      res.status(400).json({ error: 'Invalid visualEvent preview filter' });
+      return;
+    }
+    const direction: 'LONG' | 'SHORT' =
+      rawDir === 'SHORT' || rawVisual === 'NEW_SHORT_SIGNAL' ? 'SHORT' : 'LONG';
     try {
-      const { photoPng } = await buildLiveTestSignalAndChart(direction);
+      const { photoPng } = await buildLiveTestSignalAndChart(direction, Date.now(), {
+        visualEvent: rawVisual,
+      });
       if (!photoPng) {
         res.status(503).json({ error: 'Unable to fetch live candles to render preview chart' });
         return;
@@ -1801,8 +1869,18 @@ export function createApiRouter(): Router {
       return;
     }
 
+    const rawVisual =
+      typeof body.visualEvent === 'string' && body.visualEvent.trim() !== ''
+        ? (body.visualEvent.trim().toUpperCase() as TelegramVisualEventKind)
+        : undefined;
+    if (rawVisual && !VALID_TELEGRAM_VISUAL_EVENTS.has(rawVisual)) {
+      res.status(400).json({ error: 'Invalid visualEvent override' });
+      return;
+    }
+
     const record = await sendTestSignalNotification({
       eventType: rawEvent as SignalAlertEventType,
+      visualEvent: rawVisual,
       deliverTelegram: Boolean(body.deliverTelegram),
     });
 
@@ -1838,6 +1916,25 @@ export function createApiRouter(): Router {
         error: err instanceof Error ? err.message : 'Unable to retry signal notification',
       });
     }
+  });
+
+  // Separated Early Setup Watchlist Alerts (Non-Signal Developing Setups Only)
+  router.get('/signals/early-setups', (req: Request, res: Response) => {
+    const rawAsset =
+      typeof req.query.asset === 'string' && req.query.asset.trim() !== ''
+        ? req.query.asset.trim().toUpperCase()
+        : undefined;
+    if (rawAsset && !/^[A-Z0-9]{2,15}$/.test(rawAsset)) {
+      res.status(400).json({ error: 'Invalid asset symbol filter' });
+      return;
+    }
+    const limit = Math.round(parseBoundedNumber(req.query.limit, 40, 1, 120));
+    res.json(
+      listEarlySetupAlerts({
+        asset: rawAsset,
+        limit,
+      })
+    );
   });
 
   // 21. Phase J Segregated Automated Research Signal Performance Tracking
@@ -1888,6 +1985,104 @@ export function createApiRouter(): Router {
         direction: rawDir as 'LONG' | 'SHORT' | undefined,
         timeframe: timeframe ?? undefined,
         exchange: exchange ?? undefined,
+      })
+    );
+  });
+
+  // 21b. Phase 3 Historical Signal Quality Audit & Evidence-Based Loss Prevention
+  const VALID_AUDIT_OUTCOME_BUCKETS = new Set<string>([
+    'ALL',
+    'WINNING_TARGETS',
+    'STOP_LOSS',
+    'INVALIDATED',
+    'EXPIRED',
+    'AMBIGUOUS',
+    'ACTIVE_OR_OTHER',
+  ]);
+  const VALID_LOSS_CAUSE_SET = new Set<string>(ALL_SIGNAL_LOSS_CAUSES);
+
+  router.get('/signals/quality-audit', (req: Request, res: Response) => {
+    const rawBucket =
+      typeof req.query.outcomeBucket === 'string' && req.query.outcomeBucket.trim() !== ''
+        ? req.query.outcomeBucket.trim().toUpperCase()
+        : 'ALL';
+    if (!VALID_AUDIT_OUTCOME_BUCKETS.has(rawBucket)) {
+      res.status(400).json({
+        error:
+          'outcomeBucket must be ALL, WINNING_TARGETS, STOP_LOSS, INVALIDATED, EXPIRED, AMBIGUOUS, or ACTIVE_OR_OTHER',
+      });
+      return;
+    }
+
+    const rawLossCause =
+      typeof req.query.lossCause === 'string' && req.query.lossCause.trim() !== ''
+        ? req.query.lossCause.trim().toUpperCase()
+        : undefined;
+    if (rawLossCause && !VALID_LOSS_CAUSE_SET.has(rawLossCause)) {
+      res.status(400).json({
+        error: `lossCause must be one of: ${ALL_SIGNAL_LOSS_CAUSES.join(', ')}`,
+      });
+      return;
+    }
+
+    const rawProfile =
+      typeof req.query.profile === 'string' && req.query.profile.trim() !== ''
+        ? req.query.profile.trim().toUpperCase()
+        : undefined;
+    if (rawProfile && !VALID_PERFORMANCE_PROFILES.has(rawProfile)) {
+      res.status(400).json({ error: 'profile must be MAJOR_COINS or SMALL_CAP_FUTURES' });
+      return;
+    }
+
+    const rawDir =
+      typeof req.query.direction === 'string' && req.query.direction.trim() !== ''
+        ? req.query.direction.trim().toUpperCase()
+        : undefined;
+    if (rawDir && rawDir !== 'LONG' && rawDir !== 'SHORT') {
+      res.status(400).json({ error: 'direction must be LONG or SHORT' });
+      return;
+    }
+
+    const rawTf =
+      typeof req.query.timeframe === 'string' && req.query.timeframe.trim() !== ''
+        ? req.query.timeframe.trim()
+        : undefined;
+    const timeframe = rawTf ? validatePrimaryTimeframe(rawTf) : undefined;
+    if (rawTf && !timeframe) {
+      res.status(400).json({ error: 'timeframe must be 5m, 15m, 1h, 4h, or 1d' });
+      return;
+    }
+
+    const rawEx =
+      typeof req.query.exchange === 'string' && req.query.exchange.trim() !== ''
+        ? req.query.exchange.trim().toLowerCase()
+        : undefined;
+    const exchange = rawEx ? validateExchange(rawEx) : undefined;
+    if (rawEx && !exchange) {
+      res.status(400).json({ error: 'exchange must be binance, bybit, bitget, or okx' });
+      return;
+    }
+
+    const rawSearch =
+      typeof req.query.search === 'string' && req.query.search.trim() !== ''
+        ? req.query.search.trim().slice(0, 64)
+        : undefined;
+
+    const limit =
+      req.query.limit !== undefined && String(req.query.limit).trim() !== ''
+        ? Math.round(parseBoundedNumber(req.query.limit, 250, 1, 1000))
+        : undefined;
+
+    res.json(
+      getStoredSignalQualityAudit({
+        outcomeBucket: rawBucket as SignalAuditOutcomeBucket,
+        lossCause: rawLossCause as SignalLossCauseLabel | undefined,
+        profile: rawProfile as CandidateProfileTag | undefined,
+        direction: rawDir as 'LONG' | 'SHORT' | undefined,
+        timeframe: timeframe ?? undefined,
+        exchange: exchange ?? undefined,
+        search: rawSearch,
+        limit,
       })
     );
   });

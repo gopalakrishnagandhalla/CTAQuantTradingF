@@ -2,7 +2,9 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type {
+  AutomatedPipelineCandidateResult,
   AutoSignalConfig,
+  EarlySetupAlertRecord,
   ExchangeId,
   LifecycleTransitionEvent,
   OhlcvCandle,
@@ -14,6 +16,7 @@ import type {
   SignalNotificationRecord,
   SignalNotificationsResponse,
   SignalNotificationsSummary,
+  TelegramVisualEventKind,
 } from '../../src/types/market.ts';
 import { fetchCandlesForExchange } from '../providers/index.ts';
 import { redactSensitiveTokens, safeFetchJson } from '../providers/http.ts';
@@ -24,8 +27,15 @@ import {
   DEFAULT_AUTO_SIGNAL_CONFIG,
   loadAutoSignalConfig,
 } from '../storage/signalConfigStore.ts';
+import { getPublishedSignalById } from '../storage/signalPublicationStore.ts';
 import { isTelegramConfigured, resolveTelegramTarget } from './alerts.ts';
-import { formatChartPrice, renderSignalChartPng } from './signalChartRenderer.ts';
+import {
+  buildSignalChartEventContext,
+  formatChartPrice,
+  renderSignalChartPng,
+  resolveSignalVisualEventKind,
+  type SignalChartEventContext,
+} from './signalChartRenderer.ts';
 
 interface PersistedSignalNotificationsStore {
   version: 1;
@@ -43,7 +53,23 @@ export interface TelegramTransportOptions {
 export type TelegramTransportFn = (
   message: string,
   options?: TelegramTransportOptions
-) => Promise<{ ok: boolean; error: string | null }>;
+) => Promise<{ ok: boolean; error: string | null; photoFallbackUsed?: boolean }>;
+
+export interface TelegramHttpSenders {
+  sendPhoto: (params: {
+    token: string;
+    chatId: string;
+    caption: string;
+    photoPng: Buffer;
+    filename: string;
+  }) => Promise<{ ok: boolean; error: string | null }>;
+  sendText: (params: {
+    token: string;
+    chatId: string;
+    text: string;
+    parseMode: 'HTML';
+  }) => Promise<{ ok: boolean; error: string | null }>;
+}
 
 const MAX_SIGNAL_NOTIFICATIONS = 250;
 const SYSTEM_ALERT_COOLDOWN_MS = 15 * 60_000; // 15m dedupe window for SCANNER_FAILURE & DATA_QUALITY_FAILURE
@@ -55,6 +81,7 @@ const PROMOTIONAL_CLAIM_RE =
 
 let customNotificationsDir: string | null = null;
 let customTransportForTests: TelegramTransportFn | null = null;
+let customHttpSendersForTests: Partial<TelegramHttpSenders> | null = null;
 
 export function setSignalNotificationsDataDirForTests(dir: string | null): void {
   customNotificationsDir = dir;
@@ -62,6 +89,10 @@ export function setSignalNotificationsDataDirForTests(dir: string | null): void 
 
 export function setSignalTelegramTransportForTests(transport: TelegramTransportFn | null): void {
   customTransportForTests = transport;
+}
+
+export function setTelegramHttpSendersForTests(senders: Partial<TelegramHttpSenders> | null): void {
+  customHttpSendersForTests = senders;
 }
 
 function getStorePath(): string {
@@ -130,6 +161,10 @@ export function clearSignalNotificationsForTests(): void {
   if (fs.existsSync(filePath)) {
     fs.unlinkSync(filePath);
   }
+  const earlyPath = getEarlySetupStorePath();
+  if (fs.existsSync(earlyPath)) {
+    fs.unlinkSync(earlyPath);
+  }
 }
 
 function makeNotificationId(nowMs: number): string {
@@ -163,7 +198,37 @@ function formatUtcTimestamp(iso: string): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${mi} UTC`;
 }
 
-function eventVisualBadge(eventType: SignalAlertEventType): { icon: string; label: string } {
+function eventVisualBadge(
+  eventType: SignalAlertEventType,
+  visualKind?: TelegramVisualEventKind | null
+): { icon: string; label: string } {
+  if (visualKind) {
+    switch (visualKind) {
+      case 'NEW_LONG_SIGNAL':
+        return { icon: '🟢', label: 'NEW LONG RESEARCH SIGNAL' };
+      case 'NEW_SHORT_SIGNAL':
+        return { icon: '🔴', label: 'NEW SHORT RESEARCH SIGNAL' };
+      case 'ENTRY_TRIGGER_OBSERVED':
+        return { icon: '⚡', label: 'ENTRY TRIGGER OBSERVED' };
+      case 'TARGET_1_OBSERVED':
+        return { icon: '🎯', label: 'TARGET 1 OBSERVED' };
+      case 'TARGET_2_OBSERVED':
+        return { icon: '🎯', label: 'TARGET 2 OBSERVED' };
+      case 'TARGET_3_OBSERVED':
+        return { icon: '🏆', label: 'TARGET 3 FULL HIT' };
+      case 'STOP_LOSS_OBSERVED':
+        return { icon: '🛑', label: 'STOP LOSS OBSERVED' };
+      case 'SIGNAL_INVALIDATED':
+        return { icon: '⚠️', label: 'SIGNAL INVALIDATED' };
+      case 'SIGNAL_EXPIRED':
+        return { icon: '⏳', label: 'SIGNAL EXPIRED' };
+      case 'AMBIGUOUS_OUTCOME':
+        return { icon: '🟠', label: 'AMBIGUOUS OUTCOME' };
+      case 'DAILY_PERFORMANCE_DIGEST':
+      case 'WEEKLY_PERFORMANCE_DIGEST':
+        return { icon: '📊', label: 'TELEGRAM PERFORMANCE DIGEST' };
+    }
+  }
   switch (eventType) {
     case 'NEW_LONG_SIGNAL':
       return { icon: '🟢', label: 'NEW LONG RESEARCH SIGNAL' };
@@ -190,7 +255,7 @@ function eventVisualBadge(eventType: SignalAlertEventType): { icon: string; labe
 }
 
 /**
- * Formats a unified, institutional Telegram HTML post for a published research signal
+ * Formats a unified, institutional Telegram HTML post for a newly published research signal
  * (fits cleanly inside Telegram's 1024-char sendPhoto caption limit).
  */
 export function formatProfessionalSignalPost(
@@ -230,7 +295,7 @@ export function formatProfessionalSignalPost(
     `📊 <b>Execution &amp; Structure</b>`,
     `• Spread <code>${spreadTxt}</code> · Slip <code>${slipTxt}</code> · Fund <code>${fundTxt}</code>`,
     `• MTF <b>${escapeTelegramHtml(sig.mtfStatus)}</b> · Confluence <b>${sig.confluenceAligned}/6</b> · ID <code>${escapeTelegramHtml(sig.signalId)}</code>`,
-    `• Expires: <code>${escapeTelegramHtml(formatUtcTimestamp(sig.expiresAt))}</code>`,
+    `• Timestamp: <code>${escapeTelegramHtml(formatUtcTimestamp(sig.publishedAt))}</code> · Exp: <code>${escapeTelegramHtml(formatUtcTimestamp(sig.expiresAt))}</code>`,
     `━━━━━━━━━━━━━━━━━━━━━━`,
     `<i>RESEARCH ONLY | NO GUARANTEED OUTCOMES</i>`,
     `<code>signal_approved=false | execution_enabled=false</code>`,
@@ -243,18 +308,70 @@ export function formatProfessionalSignalPost(
 }
 
 /**
- * Formats strictly research-only Telegram notification copy for any of the 9 automated
- * signal & lifecycle events in a unified professional channel format.
- * Guarantees research disclaimer, filters prohibited claims, redacts tokens,
- * and explicitly locks signal_approved=false and execution_enabled=false.
+ * Formats an institutional Telegram HTML update for a signal lifecycle event
+ * (Entry Trigger, T1/T2/T3, Stop-Loss, Invalidation, Expiry, Ambiguous Outcome)
+ * fitting within Telegram's 1024-char sendPhoto caption limit.
+ */
+export function formatLifecycleSignalPost(
+  sig: PublishedResearchSignal,
+  ev: LifecycleTransitionEvent,
+  options?: { isTest?: boolean }
+): string {
+  const visualKind = resolveSignalVisualEventKind(ev.eventType, ev.toState, ev.direction);
+  const badge = eventVisualBadge(ev.eventType, visualKind);
+  const evCtx = buildSignalChartEventContext(sig, [], {
+    visualEventKind: visualKind,
+    observedPrice: ev.observedPrice,
+    observedAt: ev.at,
+    candleTime: ev.candleTime,
+    fromState: ev.fromState,
+    toState: ev.toState,
+    reason: ev.reason,
+  });
+
+  const t1 = sig.targets.find((t) => t.level === 'T1');
+  const t2 = sig.targets.find((t) => t.level === 'T2');
+  const t3 = sig.targets.find((t) => t.level === 'T3');
+
+  const prefix = options?.isTest ? 'CTAQuantTrading · RESEARCH TEST · ' : 'CTAQuantTrading · ';
+  const obsPriceStr = evCtx.observedPrice !== null ? formatChartPrice(evCtx.observedPrice) : 'n/a';
+  const cleanAudit = escapeTelegramHtml(sanitizeLine(ev.reason, 180));
+
+  const lines = [
+    `${badge.icon} <b>${escapeTelegramHtml(prefix + badge.label)}</b>`,
+    `<b>${escapeTelegramHtml(sig.canonicalAssetId)}/USDT · ${escapeTelegramHtml(sig.direction)} · ${escapeTelegramHtml(sig.timeframe.toUpperCase())}</b>`,
+    `━━━━━━━━━━━━━━━━━━━━━━`,
+    `🏛 <b>Venue:</b> <code>${escapeTelegramHtml(sig.preferredExchange.toUpperCase())}</code> (${escapeTelegramHtml(sig.preferredSymbol)})`,
+    `🔄 <b>State:</b> <code>${escapeTelegramHtml(ev.fromState)} → ${escapeTelegramHtml(ev.toState)}</code>`,
+    `💰 <b>Observed Price:</b> <code>${escapeTelegramHtml(obsPriceStr)}</code> · <b>R:</b> <code>${escapeTelegramHtml(evCtx.rMultipleDisplay)}</code>`,
+    ``,
+    `📍 <b>Entry Zone:</b> <code>${formatChartPrice(sig.entryZoneLow)} – ${formatChartPrice(sig.entryZoneHigh)}</code> · <b>SL:</b> <code>${formatChartPrice(sig.stopLossReference)}</code>`,
+    `🎯 <b>T1/T2/T3:</b> <code>${t1 ? formatChartPrice(t1.price) : 'n/a'}</code> / <code>${t2 ? formatChartPrice(t2.price) : 'n/a'}</code> / <code>${t3 ? formatChartPrice(t3.price) : 'n/a'}</code>`,
+    `🆔 <code>${escapeTelegramHtml(sig.signalId)}</code> · 🕒 <code>${escapeTelegramHtml(formatUtcTimestamp(ev.at))}</code>`,
+    `📝 ${cleanAudit}`,
+    `━━━━━━━━━━━━━━━━━━━━━━`,
+    `<i>RESEARCH ONLY | NO GUARANTEED OUTCOMES</i>`,
+    `<code>signal_approved=false | execution_enabled=false</code>`,
+  ];
+
+  const text = lines.join('\n');
+  return text.length <= TELEGRAM_CAPTION_LIMIT
+    ? text
+    : text.slice(0, TELEGRAM_CAPTION_LIMIT - 3) + '...';
+}
+
+/**
+ * Formats strictly research-only Telegram notification copy for any event
+ * in a unified professional channel format (capped to fit sendPhoto captions cleanly).
  */
 export function formatAutomatedSignalMessage(params: {
   eventType: SignalAlertEventType;
+  visualKind?: TelegramVisualEventKind | null;
   headline: string;
   details: string[];
   isTest?: boolean;
 }): string {
-  const badge = eventVisualBadge(params.eventType);
+  const badge = eventVisualBadge(params.eventType, params.visualKind);
   const title = params.isTest
     ? `CTAQuantTrading · RESEARCH TEST (${badge.label})`
     : `CTAQuantTrading · ${badge.label}`;
@@ -275,7 +392,10 @@ export function formatAutomatedSignalMessage(params: {
     `<code>signal_approved=false | execution_enabled=false</code>`,
   ];
 
-  return lines.join('\n');
+  const joined = lines.join('\n');
+  return joined.length <= TELEGRAM_CAPTION_LIMIT
+    ? joined
+    : joined.slice(0, TELEGRAM_CAPTION_LIMIT - 3) + '...';
 }
 
 async function sendTelegramPhotoDirect(params: {
@@ -320,43 +440,21 @@ async function sendTelegramPhotoDirect(params: {
   }
 }
 
-async function defaultTelegramTransport(
-  message: string,
-  options?: TelegramTransportOptions
-): Promise<{ ok: boolean; error: string | null }> {
-  const target = resolveTelegramTarget();
-  if (!target.token || !target.chatId) {
-    return {
-      ok: false,
-      error:
-        'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID (or TELEGRAM_CHAT_ID) are configured on the server',
-    };
-  }
-
-  // Prefer sendPhoto with candlestick + target overlay PNG when attached
-  if (options?.photoPng && options.photoPng.length > 0 && message.length <= TELEGRAM_CAPTION_LIMIT) {
-    const photoRes = await sendTelegramPhotoDirect({
-      token: target.token,
-      chatId: target.chatId,
-      caption: message,
-      photoPng: options.photoPng,
-      filename: options.photoFilename ?? 'ctaquant-signal-chart.png',
-    });
-    if (photoRes.ok) {
-      return photoRes;
-    }
-    // Fall back to sendMessage if photo upload fails so critical alerts are never silently dropped
-  }
-
+async function sendTelegramTextDirect(params: {
+  token: string;
+  chatId: string;
+  text: string;
+  parseMode: 'HTML';
+}): Promise<{ ok: boolean; error: string | null }> {
   const res = await safeFetchJson<{ ok: boolean; description?: string }>({
     provider: 'telegram',
-    url: `https://api.telegram.org/bot${encodeURIComponent(target.token)}/sendMessage`,
+    url: `https://api.telegram.org/bot${encodeURIComponent(params.token)}/sendMessage`,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      chat_id: target.chatId,
-      text: message,
-      parse_mode: options?.parseMode ?? 'HTML',
+      chat_id: params.chatId,
+      text: params.text,
+      parse_mode: params.parseMode,
       disable_web_page_preview: true,
     }),
     timeoutMs: 8000,
@@ -374,16 +472,103 @@ async function defaultTelegramTransport(
   };
 }
 
+async function defaultTelegramTransport(
+  message: string,
+  options?: TelegramTransportOptions
+): Promise<{ ok: boolean; error: string | null; photoFallbackUsed?: boolean }> {
+  const envTarget = resolveTelegramTarget();
+  const hasHttpTestOverride = Boolean(customHttpSendersForTests);
+  const token = envTarget.token ?? (hasHttpTestOverride ? 'test-bot-token' : null);
+  const chatId = envTarget.chatId ?? (hasHttpTestOverride ? '-100999888777' : null);
+
+  if (!token || !chatId) {
+    return {
+      ok: false,
+      error:
+        'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID (or TELEGRAM_CHAT_ID) are configured on the server',
+    };
+  }
+
+  const sendPhoto = customHttpSendersForTests?.sendPhoto ?? sendTelegramPhotoDirect;
+  const sendText = customHttpSendersForTests?.sendText ?? sendTelegramTextDirect;
+  let photoFallbackUsed = false;
+  let photoFailureReason: string | null = null;
+
+  // Prefer sendPhoto with candlestick + target/lifecycle overlay PNG when attached
+  if (options?.photoPng && options.photoPng.length > 0) {
+    const caption =
+      message.length <= TELEGRAM_CAPTION_LIMIT
+        ? message
+        : `${message.slice(0, TELEGRAM_CAPTION_LIMIT - 3)}...`;
+    try {
+      const photoRes = await sendPhoto({
+        token,
+        chatId,
+        caption,
+        photoPng: options.photoPng,
+        filename: options.photoFilename ?? 'ctaquant-signal-chart.png',
+      });
+      if (photoRes.ok) {
+        return { ok: true, error: null, photoFallbackUsed: false };
+      }
+      photoFallbackUsed = true;
+      photoFailureReason = photoRes.error
+        ? redactSensitiveTokens(photoRes.error)
+        : 'Telegram sendPhoto failed';
+    } catch (err: unknown) {
+      photoFallbackUsed = true;
+      photoFailureReason = redactSensitiveTokens(
+        err instanceof Error ? err.message : 'Telegram sendPhoto threw'
+      );
+    }
+    // Fall back cleanly to sendMessage text delivery so important lifecycle events are never lost
+  }
+
+  try {
+    const textRes = await sendText({
+      token,
+      chatId,
+      text: message,
+      parseMode: options?.parseMode ?? 'HTML',
+    });
+    if (textRes.ok) {
+      return { ok: true, error: null, photoFallbackUsed };
+    }
+    const textErr = redactSensitiveTokens(textRes.error ?? 'Telegram delivery failed');
+    return {
+      ok: false,
+      error: photoFailureReason ? `${photoFailureReason}; fallback text failed: ${textErr}` : textErr,
+      photoFallbackUsed,
+    };
+  } catch (err: unknown) {
+    const textErr = redactSensitiveTokens(
+      err instanceof Error ? err.message : 'Telegram sendMessage failed'
+    );
+    return {
+      ok: false,
+      error: photoFailureReason ? `${photoFailureReason}; fallback text failed: ${textErr}` : textErr,
+      photoFallbackUsed,
+    };
+  }
+}
+
 function getEffectiveTransport(): TelegramTransportFn {
   return customTransportForTests ?? defaultTelegramTransport;
 }
 
 function isTelegramTransportReady(): boolean {
-  return customTransportForTests !== null || isTelegramConfigured();
+  return (
+    customTransportForTests !== null ||
+    customHttpSendersForTests !== null ||
+    isTelegramConfigured()
+  );
 }
 
 export interface DispatchSignalEventInput {
   eventType: SignalAlertEventType;
+  visualEventKind?: TelegramVisualEventKind | null;
+  observedPrice?: number | null;
+  realizedR?: number | null;
   dedupeKey: string;
   dedupeWindowMs?: number;
   signalId?: string | null;
@@ -398,9 +583,11 @@ export interface DispatchSignalEventInput {
   details: string[];
   /** Optional pre-formatted institutional Telegram HTML caption/message */
   formattedMessageOverride?: string | null;
-  /** Optional rendered candlestick + target chart PNG to deliver via sendPhoto */
+  /** Optional rendered candlestick + target/event chart PNG to deliver via sendPhoto */
   photoPng?: Buffer | null;
   photoFilename?: string;
+  /** Marks that chart rendering failed before dispatch and message fell back to text-only */
+  renderFallbackUsed?: boolean;
   isTest?: boolean;
   forceDeliverTelegram?: boolean;
   config?: AutoSignalConfig;
@@ -408,8 +595,8 @@ export interface DispatchSignalEventInput {
 }
 
 /**
- * Core 9-event dispatcher: enforces event toggles, duplicate suppression, research-only copy,
- * Telegram Channel routing (with optional chart PNG upload), and atomic persistent audit logging.
+ * Core visual event dispatcher: enforces event toggles, duplicate suppression, research-only copy,
+ * Telegram Channel routing (sendPhoto with automatic text fallback on photo failure), and atomic audit logging.
  */
 export async function dispatchAutomatedSignalNotification(
   input: DispatchSignalEventInput
@@ -418,10 +605,15 @@ export async function dispatchAutomatedSignalNotification(
   const nowIso = new Date(nowMs).toISOString();
   const cfg = input.config ?? loadAutoSignalConfig().config ?? DEFAULT_AUTO_SIGNAL_CONFIG;
   const isTest = Boolean(input.isTest);
+  const visualEventKind =
+    input.visualEventKind ??
+    resolveSignalVisualEventKind(input.eventType, input.toState ?? null, input.direction ?? null);
+
   const message =
     input.formattedMessageOverride ??
     formatAutomatedSignalMessage({
       eventType: input.eventType,
+      visualKind: visualEventKind,
       headline: input.headline,
       details: input.details,
       isTest,
@@ -431,7 +623,6 @@ export async function dispatchAutomatedSignalNotification(
   const hasChartPhoto = Boolean(input.photoPng && input.photoPng.length > 0);
 
   const store = readStore();
-  // Prune expired dedupe entries opportunistically
   for (const [key, entry] of Object.entries(store.dedupeLedger)) {
     if (!entry || entry.sentAtMs + entry.cooldownMs <= nowMs) {
       delete store.dedupeLedger[key];
@@ -443,10 +634,12 @@ export async function dispatchAutomatedSignalNotification(
     deliveryStatus: SignalNotificationDeliveryStatus,
     attempts: number,
     lastAttemptAt: string | null,
-    lastError: string | null
+    lastError: string | null,
+    photoFallbackUsed = Boolean(input.renderFallbackUsed)
   ): SignalNotificationRecord => ({
     notificationId: makeNotificationId(nowMs),
     eventType: input.eventType,
+    visualEventKind,
     dedupeKey: input.dedupeKey,
     signalId: input.signalId ?? null,
     canonicalAssetId: input.canonicalAssetId ?? null,
@@ -456,8 +649,11 @@ export async function dispatchAutomatedSignalNotification(
     direction: input.direction ?? null,
     fromState: input.fromState ?? null,
     toState: input.toState ?? null,
+    observedPrice: input.observedPrice ?? null,
+    realizedR: input.realizedR ?? null,
     message,
     hasChartPhoto,
+    photoFallbackUsed,
     targetKind: targetMeta.kind,
     deliveryChannel,
     deliveryStatus,
@@ -533,18 +729,20 @@ export async function dispatchAutomatedSignalNotification(
     return rec;
   }
 
-  // 5. Deliver via server-side Telegram Channel transport (sendPhoto with targets chart if attached)
+  // 5. Deliver via server-side Telegram transport (sendPhoto with automatic text fallback)
   const sendRes = await getEffectiveTransport()(message, {
     parseMode: 'HTML',
     photoPng: input.photoPng ?? null,
     photoFilename: input.photoFilename,
   });
+
   const rec = makeBaseRecord(
     'TELEGRAM',
     sendRes.ok ? 'DELIVERED' : 'FAILED',
     1,
     nowIso,
-    sendRes.error ? redactSensitiveTokens(sendRes.error) : null
+    sendRes.error ? redactSensitiveTokens(sendRes.error) : null,
+    Boolean(input.renderFallbackUsed || sendRes.photoFallbackUsed)
   );
   store.notifications.unshift(rec);
   writeStore(store);
@@ -552,17 +750,31 @@ export async function dispatchAutomatedSignalNotification(
   return rec;
 }
 
+export interface SignalVisualPayload {
+  pngBuffer: Buffer | null;
+  visualEventKind: TelegramVisualEventKind;
+  observedPrice: number | null;
+  rMultiple: number | null;
+  renderFailed: boolean;
+}
+
 /**
- * Generates a high-DPI PNG candlestick chart with Entry/SL/T1-T2-T3 overlays for a published signal
- * using real closed OHLCV candles from its preferred exchange.
+ * Generates an event-aware PNG chart payload from real market candles + signal record,
+ * returning renderFailed=true safely if candles are unavailable or SVG/PNG rendering throws.
  */
-export async function generateSignalChartPhoto(
+export async function generateSignalVisualPayload(
   sig: PublishedResearchSignal,
-  options?: { candles?: OhlcvCandle[]; isTest?: boolean }
-): Promise<Buffer | null> {
+  options?: {
+    candles?: OhlcvCandle[];
+    isTest?: boolean;
+    eventContext?: SignalChartEventContext;
+    skipLiveFetch?: boolean;
+  }
+): Promise<SignalVisualPayload> {
+  const ctx = buildSignalChartEventContext(sig, options?.candles ?? [], options?.eventContext);
   try {
     let candles = options?.candles;
-    if (!candles || candles.length === 0) {
+    if ((!candles || candles.length === 0) && !options?.skipLiveFetch) {
       const fetched = await fetchCandlesForExchange(
         sig.preferredExchange,
         sig.preferredSymbol,
@@ -571,23 +783,55 @@ export async function generateSignalChartPhoto(
       );
       candles = fetched.candles;
     }
-    if (!candles || candles.length === 0) {
-      return null;
+    if (!candles || candles.length < 2) {
+      return {
+        pngBuffer: null,
+        visualEventKind: ctx.visualEventKind,
+        observedPrice: ctx.observedPrice,
+        rMultiple: ctx.rMultiple,
+        renderFailed: true,
+      };
     }
     const rendered = renderSignalChartPng({
       signal: sig,
       candles,
       isTest: options?.isTest,
+      eventContext: options?.eventContext,
     });
-    return rendered.pngBuffer;
+    return {
+      pngBuffer: rendered.pngBuffer,
+      visualEventKind: rendered.visualEventKind,
+      observedPrice: rendered.observedPrice,
+      rMultiple: rendered.rMultiple,
+      renderFailed: false,
+    };
   } catch {
-    return null;
+    return {
+      pngBuffer: null,
+      visualEventKind: ctx.visualEventKind,
+      observedPrice: ctx.observedPrice,
+      rMultiple: ctx.rMultiple,
+      renderFailed: true,
+    };
   }
 }
 
 /**
+ * Generates a high-DPI PNG candlestick chart with Entry/SL/T1-T2-T3 overlays for a published signal
+ * using real closed OHLCV candles from its preferred exchange.
+ */
+export async function generateSignalChartPhoto(
+  sig: PublishedResearchSignal,
+  options?: { candles?: OhlcvCandle[]; isTest?: boolean; eventContext?: SignalChartEventContext }
+): Promise<Buffer | null> {
+  const payload = await generateSignalVisualPayload(sig, options);
+  return payload.pngBuffer;
+}
+
+/**
  * Emits NEW_LONG_SIGNAL / NEW_SHORT_SIGNAL channel posts with professional HTML formatting
- * and an attached candlestick chart PNG showing Entry Zone, Stop-Loss, and T1/T2/T3 targets.
+ * and a dynamic candlestick chart PNG showing Entry Zone, Stop-Loss, and T1/T2/T3 targets.
+ * Falls back cleanly to text-only dispatch if image generation fails.
  */
 export async function dispatchPublishedSignalAlerts(
   signals: PublishedResearchSignal[],
@@ -606,19 +850,35 @@ export async function dispatchPublishedSignalAlerts(
     const t2 = sig.targets.find((t) => t.level === 'T2')?.price;
     const t3 = sig.targets.find((t) => t.level === 'T3')?.price;
 
-    // Render chart PNG when candles are supplied OR when real Telegram delivery is active
     const suppliedCandles = options?.candlesBySignalId?.[sig.signalId];
+    const shouldAttemptChart =
+      Boolean(suppliedCandles && suppliedCandles.length > 0) ||
+      (!options?.skipLiveChartFetch && customTransportForTests === null);
+
     let photoPng: Buffer | null = null;
-    if (suppliedCandles && suppliedCandles.length > 0) {
-      photoPng = await generateSignalChartPhoto(sig, { candles: suppliedCandles });
-    } else if (!options?.skipLiveChartFetch && customTransportForTests === null) {
-      photoPng = await generateSignalChartPhoto(sig);
+    let renderFallbackUsed = false;
+    let observedPrice: number | null = sig.referenceEntry;
+    let realizedR: number | null = null;
+
+    if (shouldAttemptChart) {
+      const visual = await generateSignalVisualPayload(sig, {
+        candles: suppliedCandles,
+        skipLiveFetch: options?.skipLiveChartFetch,
+        eventContext: { visualEventKind: eventType },
+      });
+      photoPng = visual.pngBuffer;
+      observedPrice = visual.observedPrice;
+      realizedR = visual.rMultiple;
+      renderFallbackUsed = visual.renderFailed || photoPng === null;
     }
 
     const formattedPost = formatProfessionalSignalPost(sig);
 
     const rec = await dispatchAutomatedSignalNotification({
       eventType,
+      visualEventKind: eventType,
+      observedPrice,
+      realizedR,
       dedupeKey: `SIG_PUB:${sig.signalId}:${eventType}`,
       dedupeWindowMs: SIGNAL_EVENT_DEDUPE_MS,
       signalId: sig.signalId,
@@ -638,6 +898,7 @@ export async function dispatchPublishedSignalAlerts(
       formattedMessageOverride: formattedPost,
       photoPng,
       photoFilename: `${sig.canonicalAssetId.toLowerCase()}-${sig.direction.toLowerCase()}-${sig.timeframe}.png`,
+      renderFallbackUsed,
       config: options?.config,
       nowMs: options?.nowMs,
     });
@@ -647,17 +908,70 @@ export async function dispatchPublishedSignalAlerts(
 }
 
 /**
- * Emits lifecycle transition alerts (ENTRY_TRIGGER_OBSERVED, TARGET_OBSERVED,
- * STOP_LOSS_OBSERVED, SIGNAL_INVALIDATED, SIGNAL_EXPIRED) for Phase H monitor events.
+ * Emits visual lifecycle transition alerts (ENTRY_TRIGGER_OBSERVED, T1/T2/T3 TARGET_OBSERVED,
+ * STOP_LOSS_OBSERVED, SIGNAL_INVALIDATED, SIGNAL_EXPIRED, AMBIGUOUS_OUTCOME) for Phase H monitor events,
+ * rendering an updated PNG chart from real signal records + verified candles with graceful text fallback.
  */
 export async function dispatchLifecycleTransitionAlerts(
   events: LifecycleTransitionEvent[],
-  options?: { config?: AutoSignalConfig; nowMs?: number }
+  options?: {
+    config?: AutoSignalConfig;
+    nowMs?: number;
+    signalsById?: Record<string, PublishedResearchSignal>;
+    candlesBySignalId?: Record<string, OhlcvCandle[]>;
+    skipLiveChartFetch?: boolean;
+  }
 ): Promise<SignalNotificationRecord[]> {
   const results: SignalNotificationRecord[] = [];
   for (const ev of events) {
+    const visualKind = resolveSignalVisualEventKind(ev.eventType, ev.toState, ev.direction);
+    const sig = options?.signalsById?.[ev.signalId] ?? getPublishedSignalById(ev.signalId);
+    const suppliedCandles = options?.candlesBySignalId?.[ev.signalId];
+
+    const eventContext: SignalChartEventContext = {
+      visualEventKind: visualKind,
+      observedPrice: ev.observedPrice,
+      observedAt: ev.at,
+      candleTime: ev.candleTime,
+      fromState: ev.fromState,
+      toState: ev.toState,
+      reason: ev.reason,
+    };
+
+    let photoPng: Buffer | null = null;
+    let renderFallbackUsed = false;
+    let realizedR: number | null = null;
+    let observedPrice: number | null = ev.observedPrice;
+
+    if (sig) {
+      const resolvedCtx = buildSignalChartEventContext(sig, suppliedCandles ?? [], eventContext);
+      realizedR = resolvedCtx.rMultiple;
+      observedPrice = resolvedCtx.observedPrice;
+
+      const shouldAttemptChart =
+        Boolean(suppliedCandles && suppliedCandles.length > 0) ||
+        (!options?.skipLiveChartFetch && customTransportForTests === null);
+
+      if (shouldAttemptChart) {
+        const visual = await generateSignalVisualPayload(sig, {
+          candles: suppliedCandles,
+          skipLiveFetch: options?.skipLiveChartFetch,
+          eventContext,
+        });
+        photoPng = visual.pngBuffer;
+        realizedR = visual.rMultiple;
+        observedPrice = visual.observedPrice;
+        renderFallbackUsed = visual.renderFailed || photoPng === null;
+      }
+    }
+
+    const formattedPost = sig ? formatLifecycleSignalPost(sig, ev) : null;
+
     const rec = await dispatchAutomatedSignalNotification({
       eventType: ev.eventType,
+      visualEventKind: visualKind,
+      observedPrice,
+      realizedR,
       dedupeKey: `SIG_LIFE:${ev.signalId}:${ev.toState}:${ev.eventType}`,
       dedupeWindowMs: SIGNAL_EVENT_DEDUPE_MS,
       signalId: ev.signalId,
@@ -674,6 +988,10 @@ export async function dispatchLifecycleTransitionAlerts(
         `Observed Price: ${ev.observedPrice !== null ? formatChartPrice(ev.observedPrice) : 'n/a'} | Time: ${formatUtcTimestamp(ev.at)}`,
         `Audit: ${ev.reason}`,
       ],
+      formattedMessageOverride: formattedPost,
+      photoPng,
+      photoFilename: `${ev.canonicalAssetId.toLowerCase()}-${visualKind.toLowerCase()}-${ev.timeframe}.png`,
+      renderFallbackUsed,
       config: options?.config,
       nowMs: options?.nowMs,
     });
@@ -700,6 +1018,7 @@ export async function dispatchSystemFailureAlert(params: {
 }): Promise<SignalNotificationRecord> {
   return dispatchAutomatedSignalNotification({
     eventType: params.eventType,
+    visualEventKind: null,
     dedupeKey: `SYS_FAIL:${params.eventType}:${params.scopeKey}`,
     dedupeWindowMs: SYSTEM_ALERT_COOLDOWN_MS,
     signalId: null,
@@ -717,27 +1036,81 @@ export async function dispatchSystemFailureAlert(params: {
   });
 }
 
+function mapVisualKindToTestState(kind: TelegramVisualEventKind): {
+  eventType: SignalAlertEventType;
+  state: SignalLifecycleState;
+  resolvedOutcome: PublishedResearchSignal['resolvedOutcome'];
+  targetsObserved: Array<'T1' | 'T2' | 'T3'>;
+} {
+  switch (kind) {
+    case 'NEW_SHORT_SIGNAL':
+      return { eventType: 'NEW_SHORT_SIGNAL', state: 'PUBLISHED', resolvedOutcome: null, targetsObserved: [] };
+    case 'ENTRY_TRIGGER_OBSERVED':
+      return { eventType: 'ENTRY_TRIGGER_OBSERVED', state: 'ACTIVE_MONITORING', resolvedOutcome: null, targetsObserved: [] };
+    case 'TARGET_1_OBSERVED':
+      return { eventType: 'TARGET_OBSERVED', state: 'TARGET_1_OBSERVED', resolvedOutcome: null, targetsObserved: ['T1'] };
+    case 'TARGET_2_OBSERVED':
+      return { eventType: 'TARGET_OBSERVED', state: 'TARGET_2_OBSERVED', resolvedOutcome: null, targetsObserved: ['T1', 'T2'] };
+    case 'TARGET_3_OBSERVED':
+      return { eventType: 'TARGET_OBSERVED', state: 'TARGET_3_OBSERVED', resolvedOutcome: 'TARGET_3', targetsObserved: ['T1', 'T2', 'T3'] };
+    case 'STOP_LOSS_OBSERVED':
+      return { eventType: 'STOP_LOSS_OBSERVED', state: 'STOP_LOSS_OBSERVED', resolvedOutcome: 'STOP_LOSS', targetsObserved: [] };
+    case 'SIGNAL_INVALIDATED':
+      return { eventType: 'SIGNAL_INVALIDATED', state: 'INVALIDATED', resolvedOutcome: 'INVALIDATED', targetsObserved: [] };
+    case 'SIGNAL_EXPIRED':
+      return { eventType: 'SIGNAL_EXPIRED', state: 'EXPIRED', resolvedOutcome: 'EXPIRED', targetsObserved: [] };
+    case 'AMBIGUOUS_OUTCOME':
+      return { eventType: 'SIGNAL_INVALIDATED', state: 'AMBIGUOUS', resolvedOutcome: 'AMBIGUOUS', targetsObserved: [] };
+    case 'NEW_LONG_SIGNAL':
+    default:
+      return { eventType: 'NEW_LONG_SIGNAL', state: 'PUBLISHED', resolvedOutcome: null, targetsObserved: [] };
+  }
+}
+
 /**
  * Builds a realistic synthetic test PublishedResearchSignal anchored to real live BTC candles
- * (for previewing the exact Telegram Channel photo + targets format without touching the signal store).
+ * (for previewing any of the signal or lifecycle visual events without touching the signal store).
  */
 export async function buildLiveTestSignalAndChart(
   direction: 'LONG' | 'SHORT',
-  nowMs = Date.now()
-): Promise<{ signal: PublishedResearchSignal; photoPng: Buffer | null }> {
+  nowMs = Date.now(),
+  options?: {
+    visualEvent?: TelegramVisualEventKind;
+    candles?: OhlcvCandle[];
+  }
+): Promise<{ signal: PublishedResearchSignal; photoPng: Buffer | null; observedPrice: number | null }> {
   const iso = new Date(nowMs).toISOString();
-  const fetched = await fetchCandlesForExchange('okx', 'BTC-USDT-SWAP', '15m', 100).catch(() => ({
-    candles: [] as OhlcvCandle[],
-    error: 'unavailable',
-  }));
-  const closed = fetched.candles.filter((c) => c.isClosed);
-  const lastPrice = closed.length > 0 ? closed[closed.length - 1].close : 50_000;
+  let closed = (options?.candles ?? []).filter((c) => c.isClosed);
+  if (closed.length < 2) {
+    const fetched = await fetchCandlesForExchange('okx', 'BTC-USDT-SWAP', '15m', 100).catch(() => ({
+      candles: [] as OhlcvCandle[],
+      error: 'unavailable',
+    }));
+    closed = fetched.candles.filter((c) => c.isClosed);
+  }
+  const lastCandle = closed.length > 0 ? closed[closed.length - 1] : null;
+  const lastPrice = lastCandle ? lastCandle.close : 50_000;
   const isLong = direction === 'LONG';
   const riskDist = lastPrice * 0.012;
   const sl = isLong ? lastPrice - riskDist : lastPrice + riskDist;
   const t1 = isLong ? lastPrice + riskDist : lastPrice - riskDist;
   const t2 = isLong ? lastPrice + riskDist * 2 : lastPrice - riskDist * 2;
   const t3 = isLong ? lastPrice + riskDist * 3 : lastPrice - riskDist * 3;
+
+  const visualKind =
+    options?.visualEvent ?? (isLong ? 'NEW_LONG_SIGNAL' : 'NEW_SHORT_SIGNAL');
+  const mapped = mapVisualKindToTestState(visualKind);
+
+  const observedPrice =
+    visualKind === 'TARGET_1_OBSERVED'
+      ? t1
+      : visualKind === 'TARGET_2_OBSERVED'
+        ? t2
+        : visualKind === 'TARGET_3_OBSERVED'
+          ? t3
+          : visualKind === 'STOP_LOSS_OBSERVED'
+            ? sl
+            : lastPrice;
 
   const syntheticSignal: PublishedResearchSignal = {
     signalId: `SIG-TEST-${nowMs.toString(36).toUpperCase().slice(-6)}`,
@@ -752,7 +1125,7 @@ export async function buildLiveTestSignalAndChart(
     preferredSymbol: 'BTC-USDT-SWAP',
     timeframe: '15m',
     direction,
-    state: 'PUBLISHED',
+    state: mapped.state,
     publishedAt: iso,
     expiresAt: new Date(nowMs + 4 * 3600_000).toISOString(),
     cooldownUntil: new Date(nowMs + 3600_000).toISOString(),
@@ -806,69 +1179,132 @@ export async function buildLiveTestSignalAndChart(
     retestObserved: true,
     rationale: ['Synthetic operator Telegram Channel chart & caption preview'],
     invalidationConditions: ['Synthetic test only'],
-    stateHistory: [],
+    entryObservedAt: mapped.state === 'PUBLISHED' ? null : iso,
+    entryObservedPrice: mapped.state === 'PUBLISHED' ? null : lastPrice,
+    targetsObserved: mapped.targetsObserved,
+    resolvedOutcome: mapped.resolvedOutcome,
+    stateHistory: [
+      {
+        fromState: null,
+        toState: mapped.state,
+        at: iso,
+        reason: `Synthetic preview (${visualKind})`,
+        observedPrice,
+        candleTime: lastCandle?.openTime ?? null,
+      },
+    ],
     disclaimer: 'SYNTHETIC OPERATOR TEST ONLY',
     signal_approved: false,
     execution_enabled: false,
   };
 
   let photoPng: Buffer | null = null;
-  if (closed.length >= 10) {
+  if (closed.length >= 2) {
     try {
       photoPng = renderSignalChartPng({
         signal: syntheticSignal,
         candles: closed,
         isTest: true,
+        eventContext: {
+          visualEventKind: visualKind,
+          observedPrice,
+          observedAt: iso,
+          candleTime: lastCandle?.openTime ?? null,
+          toState: mapped.state,
+        },
       }).pngBuffer;
     } catch {
       photoPng = null;
     }
   }
 
-  return { signal: syntheticSignal, photoPng };
+  return { signal: syntheticSignal, photoPng, observedPrice };
 }
 
 /**
- * Sends a clearly marked synthetic RESEARCH TEST notification for any of the 9 event types.
- * For NEW_LONG_SIGNAL and NEW_SHORT_SIGNAL, attaches a live candlestick chart PNG with targets.
+ * Sends a clearly marked synthetic RESEARCH TEST notification for any event type or visual event kind.
+ * Renders a real-candle chart PNG cleanly when live/supplied candles are available.
  */
 export async function sendTestSignalNotification(params: {
   eventType: SignalAlertEventType;
+  visualEvent?: TelegramVisualEventKind;
   deliverTelegram: boolean;
+  candles?: OhlcvCandle[];
   config?: AutoSignalConfig;
   nowMs?: number;
 }): Promise<SignalNotificationRecord> {
   const nowMs = params.nowMs ?? Date.now();
-  const isSignalCard =
-    params.eventType === 'NEW_LONG_SIGNAL' || params.eventType === 'NEW_SHORT_SIGNAL';
-  const direction: 'LONG' | 'SHORT' = params.eventType === 'NEW_SHORT_SIGNAL' ? 'SHORT' : 'LONG';
+  const visualKind =
+    params.visualEvent ??
+    resolveSignalVisualEventKind(
+      params.eventType,
+      params.eventType === 'TARGET_OBSERVED' ? 'TARGET_1_OBSERVED' : undefined,
+      params.eventType === 'NEW_SHORT_SIGNAL' ? 'SHORT' : 'LONG'
+    );
+  const direction: 'LONG' | 'SHORT' =
+    visualKind === 'NEW_SHORT_SIGNAL' ? 'SHORT' : 'LONG';
+
+  const isVisualSignalEvent =
+    params.eventType !== 'SCANNER_FAILURE' &&
+    params.eventType !== 'DATA_QUALITY_FAILURE' &&
+    params.eventType !== 'PERFORMANCE_DIGEST';
 
   let formattedMessageOverride: string | null = null;
   let photoPng: Buffer | null = null;
+  let observedPrice: number | null = null;
 
-  if (isSignalCard && customTransportForTests === null) {
-    const preview = await buildLiveTestSignalAndChart(direction, nowMs);
-    formattedMessageOverride = formatProfessionalSignalPost(preview.signal, { isTest: true });
+  if (isVisualSignalEvent && (params.candles || customTransportForTests === null)) {
+    const preview = await buildLiveTestSignalAndChart(direction, nowMs, {
+      visualEvent: visualKind,
+      candles: params.candles,
+    });
+    observedPrice = preview.observedPrice;
     photoPng = preview.photoPng;
+    if (visualKind === 'NEW_LONG_SIGNAL' || visualKind === 'NEW_SHORT_SIGNAL') {
+      formattedMessageOverride = formatProfessionalSignalPost(preview.signal, { isTest: true });
+    } else {
+      const mapped = mapVisualKindToTestState(visualKind);
+      formattedMessageOverride = formatLifecycleSignalPost(
+        preview.signal,
+        {
+          signalId: preview.signal.signalId,
+          canonicalAssetId: preview.signal.canonicalAssetId,
+          preferredExchange: preview.signal.preferredExchange,
+          preferredSymbol: preview.signal.preferredSymbol,
+          timeframe: preview.signal.timeframe,
+          direction,
+          eventType: params.eventType,
+          fromState: 'ACTIVE_MONITORING',
+          toState: mapped.state,
+          at: new Date(nowMs).toISOString(),
+          observedPrice,
+          candleTime: null,
+          reason: `Operator verification test for ${visualKind}`,
+        },
+        { isTest: true }
+      );
+    }
   }
 
   return dispatchAutomatedSignalNotification({
     eventType: params.eventType,
-    dedupeKey: `TEST:${params.eventType}:${nowMs}`,
+    visualEventKind: visualKind,
+    observedPrice,
+    dedupeKey: `TEST:${visualKind}:${nowMs}`,
     signalId: null,
     canonicalAssetId: 'BTC',
     exchange: 'okx',
     exchangeSymbol: 'BTC-USDT-SWAP',
     timeframe: '15m',
     direction,
-    headline: `Operator verification test for ${params.eventType}`,
+    headline: `Operator verification test for ${visualKind}`,
     details: [
       'Synthetic test payload triggered from Automated Signal Center.',
       'Verifies research-only copy enforcement, chart photo attachment, and Telegram Channel routing.',
     ],
     formattedMessageOverride,
     photoPng,
-    photoFilename: `ctaquant-test-${direction.toLowerCase()}-chart.png`,
+    photoFilename: `ctaquant-test-${visualKind.toLowerCase()}-chart.png`,
     isTest: true,
     forceDeliverTelegram: params.deliverTelegram,
     config: params.config,
@@ -878,7 +1314,8 @@ export async function sendTestSignalNotification(params: {
 
 export async function retrySignalNotification(
   notificationId: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  options?: { photoPng?: Buffer | null; photoFilename?: string }
 ): Promise<SignalNotificationRecord | null> {
   const store = readStore();
   const idx = store.notifications.findIndex((n) => n.notificationId === notificationId);
@@ -906,12 +1343,17 @@ export async function retrySignalNotification(
     return updated;
   }
 
-  const sendRes = await getEffectiveTransport()(target.message, { parseMode: 'HTML' });
+  const sendRes = await getEffectiveTransport()(target.message, {
+    parseMode: 'HTML',
+    photoPng: options?.photoPng ?? null,
+    photoFilename: options?.photoFilename,
+  });
   const updated: SignalNotificationRecord = {
     ...target,
     attempts: target.attempts + 1,
     lastAttemptAt: nowIso,
     deliveryStatus: sendRes.ok ? 'DELIVERED' : 'FAILED',
+    photoFallbackUsed: Boolean(target.photoFallbackUsed || sendRes.photoFallbackUsed),
     lastError: sendRes.error ? redactSensitiveTokens(sendRes.error) : null,
   };
   store.notifications[idx] = updated;
@@ -1098,7 +1540,6 @@ export function restoreSignalNotificationsFromCloudSnapshot(incoming: unknown[])
       }
     }
 
-    // Hydrate dedupe ledger for recent non-test notifications so restored events are not re-sent after server restart
     if (
       !normalized.isTest &&
       normalized.dedupeKey &&
@@ -1131,3 +1572,148 @@ export function restoreSignalNotificationsFromCloudSnapshot(incoming: unknown[])
   };
 }
 
+/* ============================================================
+ * SEPARATED EARLY SETUP WATCHLIST ALERTS (NON-SIGNAL ONLY)
+ * ============================================================ */
+
+interface PersistedEarlySetupAlertsStore {
+  version: 1;
+  updatedAt: string;
+  alerts: EarlySetupAlertRecord[];
+  dedupeLedger: Record<string, number>;
+}
+
+const MAX_EARLY_SETUP_ALERTS = 120;
+const EARLY_SETUP_DEDUPE_MS = 60 * 60_000;
+
+function getEarlySetupStorePath(): string {
+  const baseDir = path.resolve(customNotificationsDir ?? path.join(process.cwd(), 'data'));
+  const resolved = path.resolve(baseDir, 'early-setup-alerts.json');
+  if (!resolved.startsWith(baseDir + path.sep)) {
+    throw new Error('Invalid early setup alerts storage path');
+  }
+  return resolved;
+}
+
+function readEarlySetupStore(): PersistedEarlySetupAlertsStore {
+  try {
+    const filePath = getEarlySetupStorePath();
+    if (!fs.existsSync(filePath)) {
+      return {
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        alerts: [],
+        dedupeLedger: {},
+      };
+    }
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<PersistedEarlySetupAlertsStore>;
+    return {
+      version: 1,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      alerts: Array.isArray(parsed.alerts) ? parsed.alerts : [],
+      dedupeLedger:
+        parsed.dedupeLedger && typeof parsed.dedupeLedger === 'object' ? parsed.dedupeLedger : {},
+    };
+  } catch {
+    return {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      alerts: [],
+      dedupeLedger: {},
+    };
+  }
+}
+
+function writeEarlySetupStore(store: PersistedEarlySetupAlertsStore): void {
+  store.alerts = store.alerts.slice(0, MAX_EARLY_SETUP_ALERTS);
+  store.updatedAt = new Date().toISOString();
+  atomicWriteJsonFile(getEarlySetupStorePath(), store, true);
+}
+
+export function clearEarlySetupAlertsForTests(): void {
+  const filePath = getEarlySetupStorePath();
+  if (fs.existsSync(filePath)) {
+    fs.unlinkSync(filePath);
+  }
+}
+
+export function recordEarlySetupAlerts(
+  candidates: AutomatedPipelineCandidateResult[],
+  nowMs = Date.now()
+): EarlySetupAlertRecord[] {
+  const store = readEarlySetupStore();
+  const created: EarlySetupAlertRecord[] = [];
+  const createdAt = new Date(nowMs).toISOString();
+
+  for (const cand of candidates) {
+    if (cand.overallOutcome === 'QUALIFIED_RESEARCH_CANDIDATE') continue;
+    const es = cand.earlySetup;
+    if (!es || !es.isEarlySetupOnly || !es.earlySetupAlertEligible) continue;
+    if (es.candidateDirection !== 'LONG' && es.candidateDirection !== 'SHORT') continue;
+
+    const dedupeKey = `${cand.canonicalAssetId}:${cand.timeframe}:${es.candidateDirection}:${es.state}`;
+    const lastRecordedMs = store.dedupeLedger[dedupeKey];
+    if (lastRecordedMs && nowMs - lastRecordedMs < EARLY_SETUP_DEDUPE_MS) {
+      continue;
+    }
+
+    const alert: EarlySetupAlertRecord = {
+      alertId: `ESA-${nowMs.toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+      canonicalAssetId: cand.canonicalAssetId,
+      exchange: cand.preferredExchange ?? cand.analysisExchange,
+      exchangeSymbol: cand.preferredSymbol ?? cand.analysisSymbol,
+      timeframe: cand.timeframe,
+      direction: es.candidateDirection,
+      earlySetupState: es.state,
+      setupQualityScore: es.setupQuality.score,
+      setupQualityGrade: es.setupQuality.grade,
+      explanation: sanitizeLine(es.explanation, 320),
+      triggerReasons: es.triggerReasons.slice(0, 5),
+      missingConfirmations: es.missingConfirmations.slice(0, 5),
+      premiumDiscountZone: es.premiumDiscount?.zone ?? null,
+      hierarchicalRegimeDecision: es.hierarchicalRegimeDecision,
+      alertKind: 'EARLY_SETUP_WATCH_ONLY',
+      confirmedResearchSignal: false,
+      createdAt,
+      signal_approved: false,
+      execution_enabled: false,
+    };
+
+    store.alerts.unshift(alert);
+    store.dedupeLedger[dedupeKey] = nowMs;
+    created.push(alert);
+  }
+
+  if (created.length > 0) {
+    writeEarlySetupStore(store);
+  }
+
+  return created;
+}
+
+export function listEarlySetupAlerts(options?: {
+  asset?: string;
+  limit?: number;
+}): {
+  alerts: EarlySetupAlertRecord[];
+  totalCount: number;
+  separatedFromConfirmedSignals: true;
+  signal_approved: false;
+  execution_enabled: false;
+} {
+  const store = readEarlySetupStore();
+  let filtered = store.alerts;
+  if (options?.asset) {
+    const assetUpper = options.asset.toUpperCase().trim();
+    filtered = filtered.filter((a) => a.canonicalAssetId.toUpperCase() === assetUpper);
+  }
+  const limit = Math.max(1, Math.min(120, options?.limit ?? 40));
+  return {
+    alerts: filtered.slice(0, limit),
+    totalCount: store.alerts.length,
+    separatedFromConfirmedSignals: true,
+    signal_approved: false,
+    execution_enabled: false,
+  };
+}
