@@ -382,6 +382,174 @@ export interface LiquidityAnalysisResult {
   };
   blockingReasons: string[];
   disclaimer: string;
+  intelligence?: LiquidityIntelligenceResult;
+}
+
+export type MarketRegimeType =
+  | 'STRONG_BULLISH_TREND'
+  | 'STRONG_BEARISH_TREND'
+  | 'SIDEWAYS_RANGE'
+  | 'HIGH_VOLATILITY'
+  | 'LOW_VOLATILITY'
+  | 'TRANSITION_UNCERTAIN';
+
+export interface MarketRegimeEvidence {
+  adx14: number | null;
+  plusDi14: number | null;
+  minusDi14: number | null;
+  atrRelativePct: number | null;
+  atrPercentile: number | null;
+  bbWidthPct: number | null;
+  bbWidthPercentile: number | null;
+  emaAlignment: 'BULLISH' | 'BEARISH' | 'MIXED' | 'UNAVAILABLE';
+  ema20SlopePct: number | null;
+  ema50SlopePct: number | null;
+  efficiencyRatio: number | null;
+  structureBias: DirectionalBias;
+  recentSwingCount: number;
+}
+
+export interface MarketRegimeAssessment {
+  regime: MarketRegimeType;
+  confidenceScore: number;
+  directionalSuitable: boolean;
+  allowedDirections: Array<'LONG' | 'SHORT'>;
+  blocksDirectionalSignals: boolean;
+  supportingEvidence: MarketRegimeEvidence;
+  dataFreshness: {
+    status: CheckStatus;
+    latestCandleCloseTime: number | null;
+    ageMs: number | null;
+    closedCandleCount: number;
+  };
+  reason: string;
+  evaluatedAt: string;
+}
+
+export interface LiquidityPool {
+  id: string;
+  side: 'BUY_SIDE' | 'SELL_SIDE';
+  kind: 'EQUAL_HIGHS' | 'EQUAL_LOWS' | 'SWING_HIGH_POOL' | 'SWING_LOW_POOL';
+  priceLow: number;
+  priceHigh: number;
+  referencePrice: number;
+  touchCount: number;
+  strength: number;
+  swept: boolean;
+  sweptAtTime: number | null;
+  description: string;
+}
+
+export interface LiquiditySweepEvent {
+  side: 'BUY_SIDE' | 'SELL_SIDE';
+  poolId: string;
+  sweptLevel: number;
+  wickExtreme: number;
+  closePrice: number;
+  candleOpenTime: number;
+  reclaimed: boolean;
+  volumeExpansion: boolean;
+  description: string;
+}
+
+export interface StopHuntPattern {
+  detected: boolean;
+  directionBias: 'BULLISH_REVERSAL' | 'BEARISH_REVERSAL' | 'NONE';
+  sweptLevel: number | null;
+  wickExtreme: number | null;
+  reclaimClose: number | null;
+  wickToBodyRatio: number | null;
+  relativeVolume: number | null;
+  confidenceScore: number;
+  description: string;
+}
+
+export interface OrderBookImbalanceMetrics {
+  available: boolean;
+  bidDepthUsdt: number | null;
+  askDepthUsdt: number | null;
+  imbalanceRatio: number | null;
+  topLevelsChecked: number;
+  bias: 'BID_DOMINANT' | 'ASK_DOMINANT' | 'BALANCED' | 'UNAVAILABLE';
+}
+
+export interface OrderBookAbsorptionMetrics {
+  detected: boolean;
+  side: 'BID_ABSORPTION' | 'ASK_ABSORPTION' | 'NONE';
+  evidence: string;
+}
+
+export interface LiquidityZoneValidation {
+  status: CheckStatus;
+  nearbyPoolCount: number;
+  conflictingOpposingPoolNearby: boolean;
+  alignedSweepPresent: boolean;
+  notes: string[];
+}
+
+export interface LiquidityIntelligenceResult {
+  equalHighs: LiquidityPool[];
+  equalLows: LiquidityPool[];
+  buySideLiquidity: LiquidityPool[];
+  sellSideLiquidity: LiquidityPool[];
+  sweeps: LiquiditySweepEvent[];
+  stopHunts: StopHuntPattern[];
+  orderBookImbalance: OrderBookImbalanceMetrics;
+  orderBookAbsorption: OrderBookAbsorptionMetrics;
+  zoneValidation: LiquidityZoneValidation;
+  observableEvidenceOnly: true;
+  hiddenOrdersDisclaimer: string;
+  evaluatedAt: string;
+}
+
+export type EntryPrecisionState =
+  | 'WAITING_FOR_SETUP'
+  | 'WAITING_FOR_CONFIRMATION'
+  | 'ENTRY_READY'
+  | 'ENTRY_EXPIRED'
+  | 'INVALIDATED';
+
+export interface EntryConfirmationItem {
+  id:
+    | 'breakout'
+    | 'retest'
+    | 'bos'
+    | 'choch'
+    | 'volume'
+    | 'momentum'
+    | 'htf_bias'
+    | 'entry_zone'
+    | 'entry_deviation'
+    | 'regime_suitability';
+  label: string;
+  passed: boolean;
+  status: CheckStatus;
+  detail: string;
+}
+
+export interface EntryPrecisionResult {
+  state: EntryPrecisionState;
+  candidateDirection: CandidateDirection;
+  entryReady: boolean;
+  status: CheckStatus;
+  referenceEntry: number | null;
+  entryZoneLow: number | null;
+  entryZoneHigh: number | null;
+  currentMarketPrice: number | null;
+  entryDeviationPct: number | null;
+  maxEntryDeviationPct: number;
+  confirmations: EntryConfirmationItem[];
+  breakoutConfirmed: boolean;
+  retestConfirmed: boolean;
+  bosConfirmed: boolean;
+  chochConfirmed: boolean;
+  volumeConfirmed: boolean;
+  momentumConfirmed: boolean;
+  htfBiasAligned: boolean;
+  entryZoneValid: boolean;
+  entryDeviationValid: boolean;
+  reasons: string[];
+  evaluatedAt: string;
 }
 
 export interface FundingConfig {
@@ -454,6 +622,9 @@ export interface IndependentVerificationResult {
   timestamp: string;
   inputSnapshotRef: string;
   checks: VerificationCheck[];
+  extendedChecks?: VerificationCheck[];
+  instrumentIdentityVerified?: boolean;
+  dataFreshnessVerified?: boolean;
   overallStatus: 'PASS' | 'FAIL' | 'BLOCKED';
   rejectionReasons: string[];
   signal_approved: false;
@@ -471,6 +642,9 @@ export interface FullAnalysisReport {
   dataQuality: DataQualityReport;
   technical: TechnicalAnalysisResult | null;
   structure: MarketStructureResult | null;
+  marketRegime?: MarketRegimeAssessment;
+  liquidityIntelligence?: LiquidityIntelligenceResult;
+  entryPrecision?: EntryPrecisionResult;
   mtf: MtfConfirmationResult;
   liquidity: LiquidityAnalysisResult;
   funding: FundingConfirmationResult;
@@ -746,6 +920,16 @@ export interface BacktestTradeRecord {
   rMultiple: number | null;
   segment: 'IN_SAMPLE' | 'OUT_OF_SAMPLE' | 'WALK_FORWARD_OOS';
   walkForwardWindow?: number;
+  partialExits?: Array<{
+    level: 'T1' | 'T2' | 'T3';
+    share: number;
+    price: number;
+    time: number;
+    realizedR: number;
+  }>;
+  maeR?: number | null;
+  mfeR?: number | null;
+  intrabarAmbiguous?: boolean;
 }
 
 export interface BacktestMetrics {
@@ -772,6 +956,18 @@ export interface BacktestMetrics {
   totalFundingUsdt: number;
   totalSlippageUsdt: number;
   totalSpreadUsdt: number;
+  averageR?: number | null;
+  sharpeRatio?: number | null;
+  sortinoRatio?: number | null;
+  avgMaeR?: number | null;
+  avgMfeR?: number | null;
+  maxMaeR?: number | null;
+  maxMfeR?: number | null;
+  maxConsecutiveLosses?: number;
+  maxConsecutiveWins?: number;
+  recoveryFactor?: number | null;
+  intrabarAmbiguityCount?: number;
+  partialTargetExitCount?: number;
 }
 
 export interface WalkForwardWindowResult {
@@ -786,6 +982,14 @@ export interface WalkForwardWindowResult {
   inSampleMetrics: BacktestMetrics;
   outOfSampleMetrics: BacktestMetrics;
   metrics: BacktestMetrics;
+}
+
+export interface SurvivorshipBiasReport {
+  selectionMethod: 'SINGLE_INSTRUMENT_HISTORICAL' | 'SURVIVOR_LIST_ONLY';
+  delistedContractsIncluded: false;
+  universeAgeBiasRisk: 'MODERATE' | 'HIGH';
+  biasPenaltyNote: string;
+  mitigationSteps: string[];
 }
 
 export interface BacktestResult {
@@ -813,6 +1017,9 @@ export interface BacktestResult {
   walkForwardWindows: WalkForwardWindowResult[];
   equityCurve: Array<{ time: number; equity: number; drawdownPct: number }>;
   trades: BacktestTradeRecord[];
+  survivorshipBias?: SurvivorshipBiasReport;
+  lookAheadChecksPassed?: boolean;
+  isSimulated?: true;
   evaluatedAt: string;
   disclaimer: string;
 }
@@ -994,6 +1201,11 @@ export interface AutoSignalRiskConfig {
   maxStopDistancePct: number;
   signalExpiryMinutes: number;
   cooldownMinutes: number;
+  accountCapitalUsdt?: number;
+  riskPerTradePct?: number;
+  maxPortfolioExposurePct?: number;
+  maxConcurrentSignals?: number;
+  requireStructuralTargets?: boolean;
 }
 
 export interface AutoSignalDigestConfig {
@@ -1345,6 +1557,9 @@ export interface AutomatedPipelineCandidateResult {
   blockingReasons: string[];
   rejectionReasons: string[];
   strategyEvaluation: StrategyEvaluationResult;
+  marketRegime?: MarketRegimeAssessment;
+  liquidityIntelligence?: LiquidityIntelligenceResult;
+  entryPrecision?: EntryPrecisionResult;
   bestVenue: BestVenueSelectionResult | null;
   riskPlan?: MultiTargetRiskPlan;
   verification: IndependentVerificationResult;
@@ -1381,7 +1596,13 @@ export interface AutomatedPipelineRunResult {
  * PHASE F: UPGRADED DETERMINISTIC ENTRY / SL / TARGET 1-2-3 ENGINE
  * ============================================================ */
 
-export type RiskTargetBasis = 'STRUCTURAL_CONFLUENCE' | 'RISK_MULTIPLE_PROJECTION';
+export type RiskTargetBasis =
+  | 'STRUCTURAL_CONFLUENCE'
+  | 'STRUCTURAL_SWING'
+  | 'STRUCTURAL_LIQUIDITY_POOL'
+  | 'STRUCTURAL_FVG'
+  | 'MEASURED_SWING_EXTENSION'
+  | 'RISK_MULTIPLE_PROJECTION';
 
 export interface MultiTargetLevel {
   level: 'T1' | 'T2' | 'T3';
@@ -1401,6 +1622,32 @@ export interface MultiTargetRiskChecks {
   stopDistance: CheckStatus;
   targetLadder: CheckStatus;
   riskReward: CheckStatus;
+}
+
+export interface PositionSizingPlan {
+  accountCapitalUsdt: number;
+  riskPerTradePct: number;
+  riskAmountUsdt: number;
+  recommendedPositionUsdt: number;
+  recommendedBaseQty: number;
+  effectiveLeverage: number;
+  portfolioExposureAfterPct: number;
+  maxPortfolioExposurePct: number;
+  withinExposureCap: boolean;
+  activeSignalsCount: number;
+  maxConcurrentSignals: number;
+}
+
+export interface PortfolioExposureSummary {
+  accountCapitalUsdt: number;
+  activeSignalsCount: number;
+  maxConcurrentSignals: number;
+  currentRiskExposurePct: number;
+  maxPortfolioExposurePct: number;
+  currentNotionalExposurePct: number;
+  remainingRiskBudgetPct: number;
+  canOpenNewSignal: boolean;
+  blockingReasons: string[];
 }
 
 export interface MultiTargetRiskPlan {
@@ -1427,6 +1674,11 @@ export interface MultiTargetRiskPlan {
   signalExpiryMinutes: number;
   expiresAt: string | null;
   checks: MultiTargetRiskChecks;
+  stopPlacementBasis?: 'SWING_ATR_LIQUIDITY' | 'INFERRED_ATR';
+  volatilityAdjustedStopMult?: number | null;
+  structuralInvalidationRef?: string | null;
+  positionSizing?: PositionSizingPlan | null;
+  structuralTargetsOnly?: boolean;
   rationale: string[];
   invalidationConditions: string[];
   rejectionReasons: string[];
@@ -1434,6 +1686,20 @@ export interface MultiTargetRiskPlan {
   evaluatedAt: string;
   signal_approved: false;
   execution_enabled: false;
+}
+
+export interface PublishedSignalResearchMeta {
+  marketRegime?: MarketRegimeType;
+  regimeConfidence?: number;
+  entryPrecisionState?: EntryPrecisionState;
+  entryStrategy?: string;
+  liquiditySweepDetected?: boolean;
+  stopHuntDetected?: boolean;
+  orderBookBias?: OrderBookImbalanceMetrics['bias'];
+  recommendedPositionUsdt?: number;
+  riskPerTradePct?: number;
+  instrumentVerified?: boolean;
+  structuralTargetsOnly?: boolean;
 }
 
 /* ============================================================
@@ -1507,6 +1773,7 @@ export interface PublishedResearchSignal {
   lowestObservedPrice?: number | null;
   targetsObserved?: Array<'T1' | 'T2' | 'T3'>;
   resolvedOutcome?: SignalResolvedOutcome | null;
+  researchMeta?: PublishedSignalResearchMeta;
   disclaimer: string;
   signal_approved: false;
   execution_enabled: false;
@@ -1767,6 +2034,15 @@ export interface AutomatedSignalPerformanceSummary {
   avgAdverseFundingBps: number | null;
 }
 
+export interface ConditionPerformanceInsight {
+  dimension: 'REGIME' | 'STRATEGY' | 'EXCHANGE' | 'TIMEFRAME' | 'DIRECTION' | 'COIN_TIER';
+  key: string;
+  resolvedDecisiveCount: number;
+  avgConservativeR: number | null;
+  targetReachedBeforeStopPct: number | null;
+  rating: 'STRONGEST' | 'WEAKEST';
+}
+
 export interface AutomatedSignalPerformanceReport {
   datasetType: 'AUTOMATED_RESEARCH_SIGNALS_ONLY';
   segregatedFromPaperAndBacktest: true;
@@ -1784,6 +2060,17 @@ export interface AutomatedSignalPerformanceReport {
   byExchange: SignalPerformanceGroupRow[];
   byTimeframe: SignalPerformanceGroupRow[];
   byProfile: SignalPerformanceGroupRow[];
+  byRegime?: SignalPerformanceGroupRow[];
+  byEntryStrategy?: SignalPerformanceGroupRow[];
+  byCoinCapTier?: SignalPerformanceGroupRow[];
+  strongestConditions?: ConditionPerformanceInsight[];
+  weakestConditions?: ConditionPerformanceInsight[];
+  datasetIsolation?: {
+    optimizationScope: 'HISTORICAL_IN_SAMPLE_ONLY';
+    validationScope: 'LIVE_PUBLISHED_AUTOMATED_SIGNALS_ONLY';
+    sharedDatasetOptimizationBlocked: true;
+    notes: string;
+  };
   signal_approved: false;
   execution_enabled: false;
 }

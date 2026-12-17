@@ -9,6 +9,7 @@ import {
   type OhlcvCandle,
   type Timeframe,
 } from '../../src/types/market.ts';
+import { atomicWriteJsonFile } from './fileMutex.ts';
 
 const VALID_EXCHANGES = new Set<string>(SUPPORTED_EXCHANGES);
 const VALID_TIMEFRAMES = new Set<string>(Object.keys(TIMEFRAME_MS));
@@ -92,11 +93,7 @@ export function detectHistoricalGaps(
 }
 
 function atomicWriteJson(filePath: string, payload: unknown): void {
-  const dir = path.dirname(filePath);
-  ensureDirExists(dir);
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteJsonFile(filePath, payload, false);
 }
 
 function toSummary(record: HistoricalDatasetRecord): HistoricalDatasetSummary {

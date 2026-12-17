@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {
@@ -24,6 +27,21 @@ import { evaluateFundingConfirmation } from '../server/engines/funding.ts';
 import { evaluateLiquidityAndSlippage } from '../server/engines/liquidity.ts';
 import { evaluateMtfConfirmation } from '../server/engines/mtf.ts';
 import { buildResearchSetup } from '../server/engines/riskSetup.ts';
+import {
+  clearSignalPublicationStoreForTests,
+  setSignalPublicationDataDirForTests,
+} from '../server/storage/signalPublicationStore.ts';
+
+let tempPhaseFDir: string | null = null;
+test.before(() => {
+  tempPhaseFDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctaquant-phaseF-'));
+  setSignalPublicationDataDirForTests(tempPhaseFDir);
+  clearSignalPublicationStoreForTests();
+});
+test.after(() => {
+  setSignalPublicationDataDirForTests(null);
+  if (tempPhaseFDir) fs.rmSync(tempPhaseFDir, { recursive: true, force: true });
+});
 
 // SYNTHETIC TEST FIXTURES — strictly for deterministic Phase F unit & integration testing.
 

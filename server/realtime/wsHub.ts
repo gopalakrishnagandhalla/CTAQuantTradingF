@@ -3,11 +3,37 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { SUPPORTED_EXCHANGES, type ExchangeId } from '../../src/types/market.ts';
 import type { RealtimeClientMessage, RealtimeServerMessage } from '../../src/types/realtime.ts';
 import { computeStoredTelegramSignalScorecard } from '../engines/signalPerformanceEngine.ts';
+import { verifyBearerTokenHeader } from '../middleware/auth.ts';
+import { recordSecurityAuditEvent } from '../monitoring/securityAudit.ts';
 import { marketStreamManager } from '../providers/streamManager.ts';
 import { loadAutoSignalConfig } from '../storage/signalConfigStore.ts';
 import { listPublishedSignals } from '../storage/signalPublicationStore.ts';
 import { scanWorker } from '../worker/scanWorker.ts';
 import { realtimeEventBus, type ServerRealtimeEvent } from './eventBus.ts';
+
+function isAllowedWsOrigin(originHeader: string | undefined, hostHeader: string | undefined): boolean {
+  if (!originHeader) return true; // Non-browser clients (CLI, integration tests) do not send Origin
+  try {
+    const parsedOrigin = new URL(originHeader);
+    if (hostHeader && parsedOrigin.host === hostHeader) {
+      return true;
+    }
+    if (parsedOrigin.hostname === 'localhost' || parsedOrigin.hostname === '127.0.0.1') {
+      return true;
+    }
+    const appUrl = process.env.APP_URL?.trim();
+    if (appUrl && !appUrl.includes('MY_APP_URL')) {
+      try {
+        if (parsedOrigin.origin === new URL(appUrl).origin) return true;
+      } catch {
+        // Ignore invalid APP_URL
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 const MAX_WS_CLIENTS = 100;
 const HEARTBEAT_INTERVAL_MS = 30_000;
@@ -137,17 +163,53 @@ export function attachRealtimeWsHub(
 
   const unsubBus = realtimeEventBus.subscribe(handleServerEvent);
 
-  const onUpgrade = (request: http.IncomingMessage, socket: import('stream').Duplex, head: Buffer) => {
-    let pathname = '/';
+  const onUpgrade = async (request: http.IncomingMessage, socket: import('stream').Duplex, head: Buffer) => {
+    let parsedUrl: URL;
     try {
-      pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
+      parsedUrl = new URL(request.url ?? '/', 'http://localhost');
     } catch {
       socket.destroy();
       return;
     }
 
-    if (pathname !== wsPath) {
+    if (parsedUrl.pathname !== wsPath) {
       return;
+    }
+
+    const originHeader =
+      typeof request.headers.origin === 'string' ? request.headers.origin : undefined;
+    const hostHeader =
+      typeof request.headers.host === 'string' ? request.headers.host : undefined;
+
+    if (!isAllowedWsOrigin(originHeader, hostHeader)) {
+      recordSecurityAuditEvent({
+        eventType: 'WS_ORIGIN_BLOCKED',
+        severity: 'HIGH',
+        ip: request.socket.remoteAddress ?? null,
+        method: 'UPGRADE',
+        path: wsPath,
+        outcome: 'BLOCKED',
+        detail: `Rejected cross-origin WebSocket upgrade from ${originHeader ?? 'unknown'}`,
+      });
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const queryToken = parsedUrl.searchParams.get('token');
+    if (queryToken) {
+      try {
+        const verified = await verifyBearerTokenHeader(`Bearer ${queryToken}`);
+        if (!verified) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      } catch {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
     }
 
     if (wss.clients.size >= MAX_WS_CLIENTS) {

@@ -236,7 +236,9 @@ function buildPingPayload(exchange: ExchangeId): string | null {
   return null;
 }
 
-const MAX_RECONNECT_ATTEMPTS = 3;
+const MAX_RECONNECT_BACKOFF_MS = 60_000;
+const STALE_TICK_THRESHOLD_MS = 90_000;
+const FRESHNESS_CHECK_INTERVAL_MS = 30_000;
 
 export class MarketStreamManager {
   private active = false;
@@ -250,6 +252,7 @@ export class MarketStreamManager {
   private wsFactory: WebSocketFactory;
   private fallbackPollTimer: ReturnType<typeof setInterval> | null = null;
   private initialFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private freshnessTimer: ReturnType<typeof setInterval> | null = null;
   private fallbackPollInFlight = false;
   private enableFallbackPoll = false;
 
@@ -312,6 +315,47 @@ export class MarketStreamManager {
     if (this.fallbackPollTimer) {
       clearInterval(this.fallbackPollTimer);
       this.fallbackPollTimer = null;
+    }
+    if (this.freshnessTimer) {
+      clearInterval(this.freshnessTimer);
+      this.freshnessTimer = null;
+    }
+  }
+
+  private startFreshnessWatchdog(): void {
+    if (this.freshnessTimer) {
+      clearInterval(this.freshnessTimer);
+      this.freshnessTimer = null;
+    }
+    this.freshnessTimer = setInterval(() => {
+      if (!this.active) return;
+      const nowMs = Date.now();
+      let changed = false;
+      for (const ex of this.activeExchanges) {
+        const entry = this.health.get(ex);
+        if (!entry || entry.state !== 'CONNECTED') continue;
+        const lastMs = entry.lastMessageAt ? Date.parse(entry.lastMessageAt) : 0;
+        if (lastMs > 0 && nowMs - lastMs > STALE_TICK_THRESHOLD_MS) {
+          entry.state = 'DEGRADED_REST_FALLBACK';
+          entry.transport = 'REST_FALLBACK';
+          entry.lastError = `Stream data stale (> ${Math.round(STALE_TICK_THRESHOLD_MS / 1000)}s without ticks); recycling connection`;
+          changed = true;
+          const sock = this.sockets.get(ex);
+          if (sock) {
+            try {
+              sock.close(4000, 'Stale feed reconnect');
+            } catch {
+              // ignore close error
+            }
+          }
+        }
+      }
+      if (changed) {
+        this.emitStatus();
+      }
+    }, FRESHNESS_CHECK_INTERVAL_MS);
+    if (typeof this.freshnessTimer.unref === 'function') {
+      this.freshnessTimer.unref();
     }
   }
 
@@ -380,6 +424,7 @@ export class MarketStreamManager {
     if (this.enableFallbackPoll) {
       this.startFallbackPollingLoop();
     }
+    this.startFreshnessWatchdog();
 
     this.emitStatus();
     return this.getStatus();
@@ -549,23 +594,22 @@ export class MarketStreamManager {
         return;
       }
 
-      if (entry.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
-        entry.reconnectAttempts += 1;
-        entry.state = 'DEGRADED_REST_FALLBACK';
-        entry.transport = 'REST_FALLBACK';
-        const delayMs = Math.min(15_000, 1500 * Math.pow(2, entry.reconnectAttempts - 1));
-        const rTimer = setTimeout(() => {
-          if (this.active) {
-            this.connectExchange(exchange, this.activeSymbols);
-          }
-        }, delayMs);
-        if (typeof rTimer.unref === 'function') rTimer.unref();
-        this.reconnectTimers.set(exchange, rTimer);
-      } else {
-        entry.state = 'DEGRADED_REST_FALLBACK';
-        entry.transport = 'REST_FALLBACK';
-        entry.lastError = entry.lastError ?? 'Max WebSocket reconnect attempts reached; operating via REST fallback';
-      }
+      entry.reconnectAttempts += 1;
+      entry.state = 'DEGRADED_REST_FALLBACK';
+      entry.transport = 'REST_FALLBACK';
+      const exp = Math.min(entry.reconnectAttempts - 1, 5);
+      const jitterMs = Math.round(Math.random() * 500);
+      const delayMs = Math.min(MAX_RECONNECT_BACKOFF_MS, 1_500 * Math.pow(2, exp) + jitterMs);
+      entry.lastError =
+        entry.lastError ??
+        `WebSocket closed; REST fallback active, reconnect attempt #${entry.reconnectAttempts} scheduled in ${Math.round(delayMs / 1000)}s`;
+      const rTimer = setTimeout(() => {
+        if (this.active) {
+          this.connectExchange(exchange, this.activeSymbols);
+        }
+      }, delayMs);
+      if (typeof rTimer.unref === 'function') rTimer.unref();
+      this.reconnectTimers.set(exchange, rTimer);
       this.emitStatus();
     });
   }

@@ -2,6 +2,7 @@ import type {
   AutomatedSignalPerformanceReport,
   AutomatedSignalPerformanceSummary,
   CandidateProfileTag,
+  ConditionPerformanceInsight,
   ExchangeId,
   PrimaryTimeframe,
   PublishedResearchSignal,
@@ -357,6 +358,70 @@ export function computeAutomatedSignalPerformance(
     avgAdverseFundingBps: meanOrNull(fundingValues),
   };
 
+  const byDirection = groupByKey(filtered, (s) => [s.direction]);
+  const byExchange = groupByKey(filtered, (s) => [s.preferredExchange.toUpperCase()]);
+  const byTimeframe = groupByKey(filtered, (s) => [s.timeframe]);
+  const byProfile = groupByKey(filtered, (s) => (s.profiles.length > 0 ? s.profiles : ['UNASSIGNED']));
+  const byRegime = groupByKey(filtered, (s) => [s.researchMeta?.marketRegime ?? 'UNCLASSIFIED']);
+  const byEntryStrategy = groupByKey(filtered, (s) => [
+    s.researchMeta?.entryStrategy ??
+      (s.retestObserved ? 'BREAKOUT_RETEST' : 'STRUCTURE_CONTINUATION'),
+  ]);
+  const byCoinCapTier = groupByKey(filtered, (s) => {
+    const tiers = s.profiles.filter(
+      (p): p is CandidateProfileTag => p === 'MAJOR_COINS' || p === 'SMALL_CAP_FUTURES'
+    );
+    return tiers.length > 0 ? tiers : ['UNCLASSIFIED'];
+  });
+
+  const allCandidates: Array<Omit<ConditionPerformanceInsight, 'rating'> & { score: number }> = [];
+  const collectInsights = (
+    dimension: ConditionPerformanceInsight['dimension'],
+    rows: SignalPerformanceGroupRow[]
+  ) => {
+    for (const row of rows) {
+      if (row.resolvedDecisiveCount < 1) continue;
+      const avgR = row.avgConservativeR ?? 0;
+      const hitPct = row.targetReachedBeforeStopPct ?? 0;
+      const score = avgR * 100 + hitPct * 0.25;
+      allCandidates.push({
+        dimension,
+        key: row.key,
+        resolvedDecisiveCount: row.resolvedDecisiveCount,
+        avgConservativeR: row.avgConservativeR,
+        targetReachedBeforeStopPct: row.targetReachedBeforeStopPct,
+        score,
+      });
+    }
+  };
+
+  collectInsights('REGIME', byRegime);
+  collectInsights('STRATEGY', byEntryStrategy);
+  collectInsights('EXCHANGE', byExchange);
+  collectInsights('TIMEFRAME', byTimeframe);
+  collectInsights('DIRECTION', byDirection);
+  collectInsights('COIN_TIER', byCoinCapTier);
+
+  const strongestConditions: ConditionPerformanceInsight[] = [...allCandidates]
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.resolvedDecisiveCount - a.resolvedDecisiveCount ||
+        a.key.localeCompare(b.key)
+    )
+    .slice(0, 5)
+    .map(({ score: _s, ...item }) => ({ ...item, rating: 'STRONGEST' as const }));
+
+  const weakestConditions: ConditionPerformanceInsight[] = [...allCandidates]
+    .sort(
+      (a, b) =>
+        a.score - b.score ||
+        b.resolvedDecisiveCount - a.resolvedDecisiveCount ||
+        a.key.localeCompare(b.key)
+    )
+    .slice(0, 5)
+    .map(({ score: _s, ...item }) => ({ ...item, rating: 'WEAKEST' as const }));
+
   return {
     datasetType: 'AUTOMATED_RESEARCH_SIGNALS_ONLY',
     segregatedFromPaperAndBacktest: true,
@@ -370,10 +435,22 @@ export function computeAutomatedSignalPerformance(
     },
     summary,
     byState,
-    byDirection: groupByKey(filtered, (s) => [s.direction]),
-    byExchange: groupByKey(filtered, (s) => [s.preferredExchange.toUpperCase()]),
-    byTimeframe: groupByKey(filtered, (s) => [s.timeframe]),
-    byProfile: groupByKey(filtered, (s) => (s.profiles.length > 0 ? s.profiles : ['UNASSIGNED'])),
+    byDirection,
+    byExchange,
+    byTimeframe,
+    byProfile,
+    byRegime,
+    byEntryStrategy,
+    byCoinCapTier,
+    strongestConditions,
+    weakestConditions,
+    datasetIsolation: {
+      optimizationScope: 'HISTORICAL_IN_SAMPLE_ONLY',
+      validationScope: 'LIVE_PUBLISHED_AUTOMATED_SIGNALS_ONLY',
+      sharedDatasetOptimizationBlocked: true,
+      notes:
+        'Live automated signal performance is computed strictly out-of-sample on persisted signals and is never recycled to optimize parameters on the same validation cohort.',
+    },
     signal_approved: false,
     execution_enabled: false,
   };

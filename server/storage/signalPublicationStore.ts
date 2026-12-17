@@ -16,7 +16,9 @@ import type {
   SignalStateTransition,
   SignalStoreSummary,
 } from '../../src/types/market.ts';
+import { evaluatePortfolioExposure } from '../engines/riskGeometryEngine.ts';
 import { realtimeEventBus } from '../realtime/eventBus.ts';
+import { atomicWriteJsonFile } from './fileMutex.ts';
 import { DEFAULT_AUTO_SIGNAL_CONFIG, loadAutoSignalConfig } from './signalConfigStore.ts';
 
 const SIGNAL_DISCLAIMER =
@@ -91,18 +93,10 @@ function readStore(): PersistedSignalStore {
 }
 
 function writeStore(store: PersistedSignalStore): void {
-  const filePath = getStoreFilePath();
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
   store.signals = store.signals.slice(0, MAX_STORED_SIGNALS);
   store.auditLog = store.auditLog.slice(0, MAX_AUDIT_RECORDS);
   store.updatedAt = new Date().toISOString();
-
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteJsonFile(getStoreFilePath(), store, true);
 }
 
 function makeSignalId(seed: string, nowMs: number): string {
@@ -503,6 +497,38 @@ export function publishPipelineRunSignals(
       continue;
     }
 
+    // 3b. Portfolio exposure & concurrent signal cap check
+    const activeSignalsNow = store.signals.filter((s) => isActiveSignalState(s.state));
+    const exposureCheck = evaluatePortfolioExposure({
+      activeSignals: activeSignalsNow,
+      accountCapitalUsdt: cfg.risk.accountCapitalUsdt,
+      riskPerTradePct: cfg.risk.riskPerTradePct,
+      maxPortfolioExposurePct: cfg.risk.maxPortfolioExposurePct,
+      maxConcurrentSignals: cfg.risk.maxConcurrentSignals,
+    });
+    if (!exposureCheck.canOpenNewSignal) {
+      rejectedNotQualifiedCount += 1;
+      const rec: SignalPublicationAuditRecord = {
+        auditId: makeAuditId(nowMs),
+        pipelineRunId: run.pipelineRunId,
+        recordedAt: processedAt,
+        outcome: 'REJECTED_NOT_QUALIFIED',
+        canonicalAssetId: cand.canonicalAssetId,
+        direction,
+        timeframe: cand.timeframe,
+        preferredExchange: cand.preferredExchange,
+        signalId: null,
+        conflictingSignalId: null,
+        cooldownUntil: null,
+        reason: exposureCheck.blockingReasons[0] ?? 'Portfolio exposure cap reached',
+        signal_approved: false,
+        execution_enabled: false,
+      };
+      auditRecords.push(rec);
+      store.auditLog.unshift(rec);
+      continue;
+    }
+
     // 4. Publish new research signal atomically
     const rp = cand.riskPlan!;
     const signalId = makeSignalId(
@@ -511,6 +537,20 @@ export function publishPipelineRunSignals(
     );
     const expiresAt = rp.expiresAt ?? new Date(nowMs + expiryMs).toISOString();
     const cooldownUntil = new Date(nowMs + cooldownMs).toISOString();
+
+    const researchMeta = {
+      marketRegime: cand.marketRegime?.regime,
+      regimeConfidence: cand.marketRegime?.confidenceScore,
+      entryPrecisionState: cand.entryPrecision?.state,
+      entryStrategy: `${cand.strategyEvaluation.configSnapshot.structureConfirmationMode}_${direction}`,
+      liquiditySweepDetected: (cand.liquidityIntelligence?.sweeps.length ?? 0) > 0,
+      stopHuntDetected: (cand.liquidityIntelligence?.stopHunts.length ?? 0) > 0,
+      orderBookBias: cand.liquidityIntelligence?.orderBookImbalance.bias,
+      recommendedPositionUsdt: rp.positionSizing?.recommendedPositionUsdt,
+      riskPerTradePct: rp.positionSizing?.riskPerTradePct ?? cfg.risk.riskPerTradePct,
+      instrumentVerified: cand.verification.instrumentIdentityVerified ?? true,
+      structuralTargetsOnly: rp.structuralTargetsOnly ?? true,
+    };
 
     const published: PublishedResearchSignal = {
       signalId,
@@ -553,10 +593,11 @@ export function publishPipelineRunSignals(
           fromState: null,
           toState: 'PUBLISHED',
           at: processedAt,
-          reason: `Published after passing all 8 pipeline stages and Independent 13-Check Verifier (${cand.verificationId}) on ${cand.preferredExchange!.toUpperCase()} (${cand.preferredSymbol}).`,
+          reason: `Published after passing all 8 pipeline stages and Independent Research Verifier (${cand.verificationId}) on ${cand.preferredExchange!.toUpperCase()} (${cand.preferredSymbol}).`,
           observedPrice: rp.currentMarketPrice ?? rp.referenceEntry,
         },
       ],
+      researchMeta,
       disclaimer: SIGNAL_DISCLAIMER,
       signal_approved: false,
       execution_enabled: false,

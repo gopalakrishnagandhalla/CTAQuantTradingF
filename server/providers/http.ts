@@ -245,21 +245,22 @@ export async function safeFetchJson<T>(options: FetchJsonOptions): Promise<Fetch
         metric.rateLimitRemaining = rlRemaining;
       }
 
-      if (response.status === 429) {
+      if (response.status === 429 || response.status === 418) {
         metric.rateLimitErrors += 1;
         metric.failedRequests += 1;
         const detail = await extractProviderErrorDetail(response);
         lastError = redactSensitiveTokens(
           detail
-            ? `Rate limited by ${provider} (HTTP 429: ${detail})`
-            : `Rate limited by ${provider} (HTTP 429)`
+            ? `Rate limited by ${provider} (HTTP ${response.status}: ${detail})`
+            : `Rate limited by ${provider} (HTTP ${response.status})`
         );
         metric.lastError = lastError;
         metric.status = 'DEGRADED';
         recordFailure(provider, response.status, latencyMs, lastError);
         if (attempt <= retries) {
           const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'));
-          await sleep(retryAfter ?? retryBaseDelayMs * attempt);
+          const backoffMs = Math.min(3_000, retryBaseDelayMs * Math.pow(2, attempt - 1)) + Math.round(Math.random() * 120);
+          await sleep(retryAfter ?? backoffMs);
           continue;
         }
         return {
@@ -285,7 +286,8 @@ export async function safeFetchJson<T>(options: FetchJsonOptions): Promise<Fetch
           response.status >= 500 || response.status === 451 || response.status === 403 ? 'UNAVAILABLE' : 'DEGRADED';
         recordFailure(provider, response.status, latencyMs, lastError);
         if (response.status >= 500 && attempt <= retries) {
-          await sleep(retryBaseDelayMs * attempt);
+          const jitter = Math.round(Math.random() * 120);
+          await sleep(retryBaseDelayMs * Math.pow(2, attempt - 1) + jitter);
           continue;
         }
         return {

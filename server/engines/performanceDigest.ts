@@ -12,6 +12,7 @@ import type {
   SignalNotificationRecord,
   TelegramScorecardScope,
 } from '../../src/types/market.ts';
+import { atomicWriteJsonFile } from '../storage/fileMutex.ts';
 import { loadAutoSignalConfig } from '../storage/signalConfigStore.ts';
 import { listPublishedSignals } from '../storage/signalPublicationStore.ts';
 import { isTelegramConfigured, resolveTelegramTarget } from './alerts.ts';
@@ -80,14 +81,7 @@ export function loadDigestScheduleState(): DigestScheduleState {
 }
 
 function saveDigestScheduleState(state: DigestScheduleState): void {
-  const filePath = getDigestStateFilePath();
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteJsonFile(getDigestStateFilePath(), state, true);
 }
 
 export function getUtcDateKey(ms: number): string {

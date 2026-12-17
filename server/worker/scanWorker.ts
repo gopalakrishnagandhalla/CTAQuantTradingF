@@ -12,10 +12,11 @@ import type {
 } from '../../src/types/market.ts';
 import { checkAndDispatchScheduledDigests } from '../engines/performanceDigest.ts';
 import { runSignalLifecycleMonitorCycle } from '../engines/signalLifecycleMonitor.ts';
-import { dispatchSystemFailureAlert } from '../engines/signalNotifier.ts';
+import { dispatchSystemFailureAlert, retryFailedSignalNotifications } from '../engines/signalNotifier.ts';
 import { runAutomatedSignalPipeline } from '../engines/signalPipeline.ts';
 import { marketStreamManager } from '../providers/streamManager.ts';
 import { realtimeEventBus } from '../realtime/eventBus.ts';
+import { atomicWriteJsonFile } from '../storage/fileMutex.ts';
 import {
   computeAutoSignalConfigHash,
   loadAutoSignalConfig,
@@ -99,13 +100,7 @@ function resolveWorkerFile(fileName: string): string {
 }
 
 function atomicWriteJson(filePath: string, payload: unknown): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteJsonFile(filePath, payload, true);
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -188,6 +183,17 @@ async function defaultPhaseECycleExecutor(context: {
   for (const ev of lifecycleRun.events.slice(0, 6)) {
     notes.push(
       `LIFECYCLE ${ev.signalId}: ${ev.fromState} -> ${ev.toState} (${ev.eventType})`
+    );
+  }
+
+  // Recover any previously failed Telegram deliveries using bounded retry batches
+  const retryRes = await retryFailedSignalNotifications({ maxBatch: 3 }).catch(() => ({
+    retried: 0,
+    delivered: 0,
+  }));
+  if (retryRes.retried > 0) {
+    notes.push(
+      `Telegram Reliability Retry: retried=${retryRes.retried}, delivered=${retryRes.delivered}`
     );
   }
 

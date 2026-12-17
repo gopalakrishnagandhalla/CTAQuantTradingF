@@ -5,6 +5,7 @@ import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { apiHealthMiddleware, getApiHealthMetrics, recordRateLimitRejection } from './server/monitoring/apiMetrics.ts';
+import { recordSecurityAuditEvent } from './server/monitoring/securityAudit.ts';
 import { checkAndDispatchScheduledDigests } from './server/engines/performanceDigest.ts';
 import { marketStreamManager } from './server/providers/streamManager.ts';
 import { attachRealtimeWsHub } from './server/realtime/wsHub.ts';
@@ -34,6 +35,15 @@ function apiRateLimiter(req: Request, res: Response, next: NextFunction): void {
   entry.count += 1;
   if (entry.count > RATE_MAX_REQUESTS) {
     recordRateLimitRejection();
+    recordSecurityAuditEvent({
+      eventType: 'RATE_LIMIT_EXCEEDED',
+      severity: 'WARN',
+      ip,
+      method: req.method,
+      path: req.originalUrl,
+      outcome: 'BLOCKED',
+      detail: `Global /api rate limit exceeded (${entry.count}/${RATE_MAX_REQUESTS})`,
+    });
     res.status(429).json({
       error: 'Too many API requests from this client. Please wait before retrying.',
       retryAfterSec: Math.ceil((entry.windowStart + RATE_WINDOW_MS - now) / 1000),
@@ -57,7 +67,7 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '512kb' }));
 
   // Lightweight Cloud Run / container liveness endpoint
   app.get('/healthz', (_req: Request, res: Response) => {

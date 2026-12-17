@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import type { ActiveCooldownInfo, AlertRecord, AlertType, ExchangeId } from '../../src/types/market.ts';
 import { redactSensitiveTokens, safeFetchJson } from '../providers/http.ts';
+import { atomicWriteJsonFile } from '../storage/fileMutex.ts';
 
 interface PersistedAlertsState {
   history: AlertRecord[];
@@ -49,11 +50,7 @@ function readAlertsState(): PersistedAlertsState {
 }
 
 function writeAlertsState(state: PersistedAlertsState): void {
-  const filePath = getAlertsFilePath();
-  ensureDirExists(path.dirname(filePath));
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteJsonFile(getAlertsFilePath(), state, true);
 }
 
 export function resetAlertsForTests(): void {

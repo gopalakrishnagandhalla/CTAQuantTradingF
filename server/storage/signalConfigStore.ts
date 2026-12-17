@@ -12,6 +12,7 @@ import {
   type StoredAutoSignalConfig,
   type StructureConfirmationMode,
 } from '../../src/types/market.ts';
+import { atomicWriteJsonFile } from './fileMutex.ts';
 
 const VALID_EXCHANGES = new Set<string>(SUPPORTED_EXCHANGES);
 const VALID_INTERVALS = new Set<number>([60, 180, 300, 900]);
@@ -80,6 +81,11 @@ export const DEFAULT_AUTO_SIGNAL_CONFIG: AutoSignalConfig = {
     maxStopDistancePct: 5.0,
     signalExpiryMinutes: 240,
     cooldownMinutes: 60,
+    accountCapitalUsdt: 10000,
+    riskPerTradePct: 1.0,
+    maxPortfolioExposurePct: 5.0,
+    maxConcurrentSignals: 5,
+    requireStructuralTargets: true,
   },
   notifications: {
     telegramEnabled: false,
@@ -461,6 +467,41 @@ export function validateAutoSignalConfig(raw: unknown): {
       base.risk.cooldownMinutes = v;
     }
   }
+  if (rk.accountCapitalUsdt !== undefined) {
+    const v = asFiniteNumber(rk.accountCapitalUsdt);
+    if (v === null || v < 100 || v > 100_000_000) {
+      errors.push('risk.accountCapitalUsdt must be between 100 and 100,000,000 USDT');
+    } else {
+      base.risk.accountCapitalUsdt = v;
+    }
+  }
+  if (rk.riskPerTradePct !== undefined) {
+    const v = asFiniteNumber(rk.riskPerTradePct);
+    if (v === null || v < 0.1 || v > 5.0) {
+      errors.push('risk.riskPerTradePct must be between 0.1% and 5.0%');
+    } else {
+      base.risk.riskPerTradePct = v;
+    }
+  }
+  if (rk.maxPortfolioExposurePct !== undefined) {
+    const v = asFiniteNumber(rk.maxPortfolioExposurePct);
+    if (v === null || v < 0.5 || v > 25.0) {
+      errors.push('risk.maxPortfolioExposurePct must be between 0.5% and 25.0%');
+    } else {
+      base.risk.maxPortfolioExposurePct = v;
+    }
+  }
+  if (rk.maxConcurrentSignals !== undefined) {
+    const v = asFiniteNumber(rk.maxConcurrentSignals);
+    if (v === null || !Number.isInteger(v) || v < 1 || v > 20) {
+      errors.push('risk.maxConcurrentSignals must be an integer between 1 and 20');
+    } else {
+      base.risk.maxConcurrentSignals = v;
+    }
+  }
+  if (rk.requireStructuralTargets !== undefined) {
+    base.risk.requireStructuralTargets = Boolean(rk.requireStructuralTargets);
+  }
 
   // 5. Notifications
   const nt = input.notifications ?? {};
@@ -538,14 +579,7 @@ export function validateAutoSignalConfig(raw: unknown): {
 }
 
 function writeStoredConfig(stored: StoredAutoSignalConfig): void {
-  const filePath = getConfigFilePath();
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(stored, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteJsonFile(getConfigFilePath(), stored, true);
 }
 
 export function loadAutoSignalConfig(): StoredAutoSignalConfig {

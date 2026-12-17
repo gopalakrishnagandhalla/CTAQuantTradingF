@@ -1,9 +1,16 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { evaluateCandidatePipelineFromSnapshot } from '../server/engines/signalPipeline.ts';
 import { analyzeMarketStructure } from '../server/engines/structure.ts';
 import type { VenueSnapshotInput } from '../server/engines/venueSelector.ts';
 import { DEFAULT_AUTO_SIGNAL_CONFIG } from '../server/storage/signalConfigStore.ts';
+import {
+  clearSignalPublicationStoreForTests,
+  setSignalPublicationDataDirForTests,
+} from '../server/storage/signalPublicationStore.ts';
 import {
   SUPPORTED_EXCHANGES,
   TIMEFRAME_MS,
@@ -216,6 +223,17 @@ function makeCandidateDescriptor(base: string): AutomatedCandidateDescriptor {
 function cloneDefaultConfig(): AutoSignalConfig {
   return JSON.parse(JSON.stringify(DEFAULT_AUTO_SIGNAL_CONFIG)) as AutoSignalConfig;
 }
+
+let tempSigDir: string | null = null;
+test.before(() => {
+  tempSigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctaquant-phaseE-'));
+  setSignalPublicationDataDirForTests(tempSigDir);
+  clearSignalPublicationStoreForTests();
+});
+test.after(() => {
+  setSignalPublicationDataDirForTests(null);
+  if (tempSigDir) fs.rmSync(tempSigDir, { recursive: true, force: true });
+});
 
 test('Phase E End-to-End Pipeline: valid LONG candidate passes all 8 stages, selects best venue, and passes 13-check verifier', () => {
   const nowMs = Date.UTC(2026, 5, 10, 12, 0, 0);

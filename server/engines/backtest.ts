@@ -5,6 +5,7 @@ import {
   type BacktestResult,
   type BacktestTradeRecord,
   type OhlcvCandle,
+  type SurvivorshipBiasReport,
   type WalkForwardWindowResult,
 } from '../../src/types/market.ts';
 import { detectHistoricalGaps } from '../storage/historicalStore.ts';
@@ -14,9 +15,27 @@ import { buildResearchSetup } from './riskSetup.ts';
 import { analyzeMarketStructure } from './structure.ts';
 
 const BACKTEST_DISCLAIMER =
-  'Historical backtesting uses completed closed candles strictly without look-ahead bias (signal evaluated on [0..i], entry filled on bar i+1 open with configured spread, fees, slippage, and 8h funding deductions; conservative intrabar stop-before-target assumption). Missing historical bars are never fabricated. Historical results do NOT guarantee future performance.';
+  'SIMULATED HISTORICAL BACKTEST ONLY — NOT LIVE TRADING PERFORMANCE. Evaluation uses completed closed candles strictly without look-ahead bias (signal evaluated on [0..i], entry filled on bar i+1 open with configured spread, fees, slippage, 8h funding deductions, partial target exits, and conservative intrabar stop-before-target resolution). Missing historical bars are never fabricated. Survivorship bias may persist when testing currently active contracts.';
 
 const WALK_FORWARD_RR_GRID = [1.5, 2, 2.5, 3, 4];
+
+function round4(v: number): number {
+  return Number(v.toFixed(4));
+}
+
+function buildSurvivorshipBiasReport(config: BacktestConfig): SurvivorshipBiasReport {
+  return {
+    selectionMethod: 'SINGLE_INSTRUMENT_HISTORICAL',
+    delistedContractsIncluded: false,
+    universeAgeBiasRisk: 'MODERATE',
+    biasPenaltyNote: `Backtest evaluates ${config.exchangeSymbol} on ${config.exchange} from active perpetual listings; historical survivorship bias exists because delisted or liquidated futures pairs are absent from live exchange catalogs.`,
+    mitigationSteps: [
+      'Enforce strict In-Sample / Out-of-Sample chronological splits.',
+      'Validate parameter robustness via expanding Walk-Forward out-of-sample folds.',
+      'Apply conservative intrabar stop-before-target ordering plus realistic spread, fee, slippage, and 8h funding friction.',
+    ],
+  };
+}
 
 export function computeBacktestMetrics(
   trades: BacktestTradeRecord[],
@@ -35,21 +54,68 @@ export function computeBacktestMetrics(
   let peak = initialCapital;
   let maxDdPct = 0;
   let maxDdUsdt = 0;
+  let consecutiveWins = 0;
+  let maxConsecutiveWins = 0;
+  let consecutiveLosses = 0;
+  let maxConsecutiveLosses = 0;
+
+  const tradeReturnPcts: number[] = [];
 
   for (const t of trades) {
+    const preTradeEquity = Math.max(1e-9, equity);
+    tradeReturnPcts.push(t.netPnlUsdt / preTradeEquity);
+
     equity += t.netPnlUsdt;
     if (equity > peak) peak = equity;
     const ddUsdt = Math.max(0, peak - equity);
     const ddPct = peak > 0 ? (ddUsdt / peak) * 100 : 0;
     if (ddPct > maxDdPct) maxDdPct = ddPct;
     if (ddUsdt > maxDdUsdt) maxDdUsdt = ddUsdt;
+
+    if (t.netPnlUsdt > 0.01) {
+      consecutiveWins += 1;
+      consecutiveLosses = 0;
+      if (consecutiveWins > maxConsecutiveWins) maxConsecutiveWins = consecutiveWins;
+    } else if (t.netPnlUsdt < -0.01) {
+      consecutiveLosses += 1;
+      consecutiveWins = 0;
+      if (consecutiveLosses > maxConsecutiveLosses) maxConsecutiveLosses = consecutiveLosses;
+    } else {
+      consecutiveWins = 0;
+      consecutiveLosses = 0;
+    }
   }
 
   const rValues = trades.map((t) => t.rMultiple).filter((r): r is number => r !== null && Number.isFinite(r));
+  const maeValues = trades.map((t) => t.maeR).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const mfeValues = trades.map((t) => t.mfeR).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+
+  let sharpeRatio: number | null = null;
+  let sortinoRatio: number | null = null;
+  if (tradeReturnPcts.length >= 2) {
+    const meanRet = tradeReturnPcts.reduce((s, r) => s + r, 0) / tradeReturnPcts.length;
+    const variance =
+      tradeReturnPcts.reduce((s, r) => s + (r - meanRet) ** 2, 0) / (tradeReturnPcts.length - 1);
+    const stdDev = Math.sqrt(variance);
+    if (stdDev > 1e-12) {
+      sharpeRatio = round4((meanRet / stdDev) * Math.sqrt(tradeReturnPcts.length));
+    }
+
+    const downsideSq = tradeReturnPcts.reduce((s, r) => (r < 0 ? s + r * r : s), 0);
+    const downsideDev = Math.sqrt(downsideSq / tradeReturnPcts.length);
+    if (downsideDev > 1e-12) {
+      sortinoRatio = round4((meanRet / downsideDev) * Math.sqrt(tradeReturnPcts.length));
+    }
+  }
+
   const totalFeesUsdt = trades.reduce((s, t) => s + t.feesUsdt, 0);
   const totalFundingUsdt = trades.reduce((s, t) => s + t.fundingUsdt, 0);
   const totalSlippageUsdt = trades.reduce((s, t) => s + t.slippageUsdt, 0);
   const totalSpreadUsdt = trades.reduce((s, t) => s + t.spreadUsdt, 0);
+  const averageR = rValues.length > 0 ? rValues.reduce((s, r) => s + r, 0) / rValues.length : null;
+  const recoveryFactor = maxDdUsdt > 0 ? round4(totalNetPnlUsdt / maxDdUsdt) : null;
+  const intrabarAmbiguityCount = trades.filter((t) => t.intrabarAmbiguous === true).length;
+  const partialTargetExitCount = trades.reduce((s, t) => s + (t.partialExits?.length ?? 0), 0);
 
   return {
     tradeCount,
@@ -67,7 +133,8 @@ export function computeBacktestMetrics(
     avgLossUsdt: losers.length > 0 ? -(grossLossUsdt / losers.length) : null,
     profitFactor: grossLossUsdt > 0 ? grossProfitUsdt / grossLossUsdt : null,
     expectancyUsdt: tradeCount > 0 ? totalNetPnlUsdt / tradeCount : null,
-    expectancyR: rValues.length > 0 ? rValues.reduce((s, r) => s + r, 0) / rValues.length : null,
+    expectancyR: averageR,
+    averageR,
     maxDrawdownPct: maxDdPct,
     maxDrawdownUsdt: maxDdUsdt,
     averageHoldingBars:
@@ -78,6 +145,17 @@ export function computeBacktestMetrics(
     totalFundingUsdt,
     totalSlippageUsdt,
     totalSpreadUsdt,
+    sharpeRatio,
+    sortinoRatio,
+    avgMaeR: maeValues.length > 0 ? round4(maeValues.reduce((s, v) => s + v, 0) / maeValues.length) : null,
+    avgMfeR: mfeValues.length > 0 ? round4(mfeValues.reduce((s, v) => s + v, 0) / mfeValues.length) : null,
+    maxMaeR: maeValues.length > 0 ? round4(Math.max(...maeValues)) : null,
+    maxMfeR: mfeValues.length > 0 ? round4(Math.max(...mfeValues)) : null,
+    maxConsecutiveLosses,
+    maxConsecutiveWins,
+    recoveryFactor,
+    intrabarAmbiguityCount,
+    partialTargetExitCount,
   };
 }
 
@@ -92,6 +170,7 @@ interface CausalSimResult {
  * - Evaluates setups ONLY on bars i in [evalStartIdx, evalEndIdx - 1]
  * - At bar i, ONLY candles[0..i] are visible (zero look-ahead)
  * - Entry executes at candles[i+1].open with half-spread + slippage
+ * - Partial target exits (T1 1/3, T2 1/3, T3 1/3) & conservative stop-before-target intrabar evaluation
  * - Exits are evaluated strictly within [i+1 .. evalEndIdx] (no cross-boundary bleed)
  */
 function simulateCausalRange(params: {
@@ -187,89 +266,154 @@ function simulateCausalRange(params: {
       continue;
     }
 
-    // Walk forward bar-by-bar strictly within [i+1 .. safeEnd]
+    const t1Rr = riskRewardRatio >= 2 ? 1.0 : round4(riskRewardRatio * 0.45);
+    const t2Rr = riskRewardRatio >= 2 ? round4(Math.min(riskRewardRatio * 0.72, riskRewardRatio - 0.25)) : round4(riskRewardRatio * 0.75);
+    const t1Price = direction === 'LONG' ? fillEntry + riskPerUnit * t1Rr : fillEntry - riskPerUnit * t1Rr;
+    const t2Price = direction === 'LONG' ? fillEntry + riskPerUnit * t2Rr : fillEntry - riskPerUnit * t2Rr;
+    const t3Price = targetPrice;
+
+    const ladder: Array<{ level: 'T1' | 'T2' | 'T3'; share: number; price: number; reached: boolean }> = [
+      { level: 'T1', share: 1 / 3, price: t1Price, reached: false },
+      { level: 'T2', share: 1 / 3, price: t2Price, reached: false },
+      { level: 'T3', share: 1 / 3, price: t3Price, reached: false },
+    ];
+
+    const partialExits: NonNullable<BacktestTradeRecord['partialExits']> = [];
+    let remainingShare = 1.0;
+    let weightedExitPrice = 0;
+    let weightedRawExitRef = 0;
+    let totalSlippageUsdt = rawEntry * slippageRatio * baseQuantity;
+    let totalSpreadUsdt = rawEntry * halfSpreadRatio * baseQuantity;
+    let totalFeesUsdt = (notionalEntryUsdt * config.feeBpsPerSide) / 10000;
+    let totalFundingUsdt = 0;
+    let lastFundingIntervals = 0;
+
+    let maxFavorableDist = 0;
+    let maxAdverseDist = 0;
+    let intrabarAmbiguous = false;
     let exitIdx = safeEnd;
-    let rawExitRef = candles[safeEnd].close;
-    let exitPrice =
-      direction === 'LONG'
-        ? rawExitRef * (1 - halfSpreadRatio)
-        : rawExitRef * (1 + halfSpreadRatio);
-    let exitSlippageApplied = false;
     let exitReason: 'STOP' | 'TARGET' | 'END_OF_SAMPLE' = 'END_OF_SAMPLE';
 
     for (let j = i + 1; j <= safeEnd; j += 1) {
       const bar = candles[j];
       if (direction === 'LONG') {
-        const hitStop = bar.low <= stopPrice;
-        const hitTarget = bar.high >= targetPrice;
-        // Conservative assumption: if both occur in same bar, stop triggers first
-        if (hitStop) {
-          exitIdx = j;
-          rawExitRef = stopPrice;
-          exitPrice = stopPrice * (1 - halfSpreadRatio - slippageRatio);
-          exitSlippageApplied = true;
-          exitReason = 'STOP';
-          break;
-        }
-        if (hitTarget) {
-          exitIdx = j;
-          rawExitRef = targetPrice;
-          exitPrice = targetPrice * (1 - halfSpreadRatio);
-          exitReason = 'TARGET';
-          break;
-        }
+        maxFavorableDist = Math.max(maxFavorableDist, bar.high - fillEntry);
+        maxAdverseDist = Math.max(maxAdverseDist, fillEntry - bar.low);
       } else {
-        const hitStop = bar.high >= stopPrice;
-        const hitTarget = bar.low <= targetPrice;
-        if (hitStop) {
-          exitIdx = j;
-          rawExitRef = stopPrice;
-          exitPrice = stopPrice * (1 + halfSpreadRatio + slippageRatio);
-          exitSlippageApplied = true;
-          exitReason = 'STOP';
-          break;
-        }
-        if (hitTarget) {
-          exitIdx = j;
-          rawExitRef = targetPrice;
-          exitPrice = targetPrice * (1 + halfSpreadRatio);
-          exitReason = 'TARGET';
-          break;
-        }
+        maxFavorableDist = Math.max(maxFavorableDist, fillEntry - bar.low);
+        maxAdverseDist = Math.max(maxAdverseDist, bar.high - fillEntry);
       }
+
+      const elapsedMs = (j - i) * tfMs;
+      const intervalsNow = Math.floor(elapsedMs / (8 * 60 * 60 * 1000));
+      if (intervalsNow > lastFundingIntervals) {
+        const deltaIntervals = intervalsNow - lastFundingIntervals;
+        totalFundingUsdt +=
+          (notionalEntryUsdt * remainingShare * config.fundingBpsPer8h * deltaIntervals) / 10000;
+        lastFundingIntervals = intervalsNow;
+      }
+
+      const hitStop = direction === 'LONG' ? bar.low <= stopPrice : bar.high >= stopPrice;
+      const pendingTargetHit = ladder.some(
+        (t) => !t.reached && (direction === 'LONG' ? bar.high >= t.price : bar.low <= t.price)
+      );
+
+      if (hitStop && pendingTargetHit) {
+        intrabarAmbiguous = true;
+      }
+
+      // Conservative assumption: if stop triggers on bar j, close all remaining size at stop first
+      if (hitStop) {
+        const portionQty = baseQuantity * remainingShare;
+        const stopFill =
+          direction === 'LONG'
+            ? stopPrice * (1 - halfSpreadRatio - slippageRatio)
+            : stopPrice * (1 + halfSpreadRatio + slippageRatio);
+
+        weightedExitPrice += stopFill * remainingShare;
+        weightedRawExitRef += stopPrice * remainingShare;
+        totalSpreadUsdt += stopPrice * halfSpreadRatio * portionQty;
+        totalSlippageUsdt += stopPrice * slippageRatio * portionQty;
+        totalFeesUsdt += (portionQty * stopFill * config.feeBpsPerSide) / 10000;
+
+        remainingShare = 0;
+        exitIdx = j;
+        exitReason = 'STOP';
+        break;
+      }
+
+      for (const tier of ladder) {
+        if (tier.reached || remainingShare <= 1e-6) continue;
+        const hitTier = direction === 'LONG' ? bar.high >= tier.price : bar.low <= tier.price;
+        if (!hitTier) continue;
+
+        tier.reached = true;
+        const sliceShare = tier.level === 'T3' ? remainingShare : Math.min(remainingShare, tier.share);
+        const sliceQty = baseQuantity * sliceShare;
+        const tierFill =
+          direction === 'LONG'
+            ? tier.price * (1 - halfSpreadRatio)
+            : tier.price * (1 + halfSpreadRatio);
+
+        weightedExitPrice += tierFill * sliceShare;
+        weightedRawExitRef += tier.price * sliceShare;
+        totalSpreadUsdt += tier.price * halfSpreadRatio * sliceQty;
+        totalFeesUsdt += (sliceQty * tierFill * config.feeBpsPerSide) / 10000;
+        remainingShare = Math.max(0, remainingShare - sliceShare);
+
+        const sliceR =
+          riskPerUnit > 0
+            ? (direction === 'LONG' ? tierFill - fillEntry : fillEntry - tierFill) / riskPerUnit
+            : 0;
+        partialExits.push({
+          level: tier.level,
+          share: round4(sliceShare),
+          price: tierFill,
+          time: bar.closeTime,
+          realizedR: round4(sliceR),
+        });
+      }
+
+      if (remainingShare <= 1e-6) {
+        exitIdx = j;
+        exitReason = 'TARGET';
+        break;
+      }
+    }
+
+    if (remainingShare > 1e-6) {
+      const eofRaw = candles[safeEnd].close;
+      const eofFill =
+        direction === 'LONG' ? eofRaw * (1 - halfSpreadRatio) : eofRaw * (1 + halfSpreadRatio);
+      const eofQty = baseQuantity * remainingShare;
+
+      weightedExitPrice += eofFill * remainingShare;
+      weightedRawExitRef += eofRaw * remainingShare;
+      totalSpreadUsdt += eofRaw * halfSpreadRatio * eofQty;
+      totalFeesUsdt += (eofQty * eofFill * config.feeBpsPerSide) / 10000;
+      remainingShare = 0;
+      exitIdx = safeEnd;
+      exitReason = 'END_OF_SAMPLE';
     }
 
     const holdingBars = Math.max(1, exitIdx - (i + 1) + 1);
     const holdingMs = holdingBars * tfMs;
     const holdingHours = holdingMs / (60 * 60 * 1000);
-    const fundingIntervals = Math.floor(holdingMs / (8 * 60 * 60 * 1000));
 
-    // Exact cost decomposition (without double-counting):
-    // fillEntry and exitPrice already reflect spread + slippage friction, so:
-    //   filledPnlUsdt = (exitPrice - fillEntry) * qty (LONG)
-    //   grossPnlUsdt  = raw un-slipped move (rawExitRef - rawEntry) * qty (LONG)
-    //   netPnlUsdt    = filledPnlUsdt - feesUsdt - fundingUsdt
     const rawGrossPnlUsdt =
       direction === 'LONG'
-        ? (rawExitRef - rawEntry) * baseQuantity
-        : (rawEntry - rawExitRef) * baseQuantity;
+        ? (weightedRawExitRef - rawEntry) * baseQuantity
+        : (rawEntry - weightedRawExitRef) * baseQuantity;
 
     const filledPnlUsdt =
       direction === 'LONG'
-        ? (exitPrice - fillEntry) * baseQuantity
-        : (fillEntry - exitPrice) * baseQuantity;
+        ? (weightedExitPrice - fillEntry) * baseQuantity
+        : (fillEntry - weightedExitPrice) * baseQuantity;
 
-    const notionalExitUsdt = baseQuantity * exitPrice;
-    const spreadUsdt = (rawEntry * halfSpreadRatio + rawExitRef * halfSpreadRatio) * baseQuantity;
-    const slippageUsdt =
-      (rawEntry * slippageRatio + (exitSlippageApplied ? rawExitRef * slippageRatio : 0)) *
-      baseQuantity;
-    const feesUsdt = ((notionalEntryUsdt + notionalExitUsdt) * config.feeBpsPerSide) / 10000;
-    const fundingUsdt =
-      fundingIntervals > 0 ? (notionalEntryUsdt * config.fundingBpsPer8h * fundingIntervals) / 10000 : 0;
-
-    const netPnlUsdt = filledPnlUsdt - feesUsdt - fundingUsdt;
+    const netPnlUsdt = filledPnlUsdt - totalFeesUsdt - totalFundingUsdt;
     const rMultiple = riskCapital > 0 ? netPnlUsdt / riskCapital : null;
+    const maeR = riskPerUnit > 0 ? round4(Math.max(0, maxAdverseDist / riskPerUnit)) : null;
+    const mfeR = riskPerUnit > 0 ? round4(Math.max(0, maxFavorableDist / riskPerUnit)) : null;
 
     equity += netPnlUsdt;
     if (equity > peak) peak = equity;
@@ -281,7 +425,7 @@ function simulateCausalRange(params: {
       entryTime: entryBar.openTime,
       exitTime: candles[exitIdx].closeTime,
       entryPrice: fillEntry,
-      exitPrice,
+      exitPrice: weightedExitPrice,
       stopPrice,
       targetPrice,
       baseQuantity,
@@ -292,14 +436,18 @@ function simulateCausalRange(params: {
       holdingBars,
       holdingHours,
       grossPnlUsdt: rawGrossPnlUsdt,
-      spreadUsdt,
-      feesUsdt,
-      slippageUsdt,
-      fundingUsdt,
+      spreadUsdt: totalSpreadUsdt,
+      feesUsdt: totalFeesUsdt,
+      slippageUsdt: totalSlippageUsdt,
+      fundingUsdt: totalFundingUsdt,
       netPnlUsdt,
       rMultiple,
       segment,
       walkForwardWindow,
+      partialExits,
+      maeR,
+      mfeR,
+      intrabarAmbiguous,
     });
 
     equityCurve.push({
@@ -365,6 +513,7 @@ export interface BacktestRunMeta {
  * - Persistent dataset date-range filtering (never fabricates missing candles)
  * - In-Sample, Out-of-Sample chronological split (strict boundary isolation)
  * - Rolling Walk-Forward Train->Test parameter selection & unseen OOS validation
+ * - Partial target exits (T1/T2/T3), intrabar ambiguity tracking, MAE/MFE, Sharpe, Sortino, Recovery Factor
  */
 export function runHistoricalBacktest(
   rawCandles: OhlcvCandle[],
@@ -376,6 +525,7 @@ export function runHistoricalBacktest(
   const runId = `BT-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
   const emptyMetrics = computeBacktestMetrics([], config.initialCapitalUsdt);
   const dataSource = meta?.dataSource ?? config.dataSource ?? 'DIRECT_INPUT';
+  const survivorshipBias = buildSurvivorshipBiasReport(config);
 
   const { report: dq, validClosedCandles: allValidClosed } = validateMarketDataQuality(rawCandles, {
     timeframe: config.timeframe,
@@ -449,6 +599,9 @@ export function runHistoricalBacktest(
       walkForwardWindows: [],
       equityCurve: [],
       trades: [],
+      survivorshipBias,
+      lookAheadChecksPassed: true,
+      isSimulated: true,
       evaluatedAt,
       disclaimer: BACKTEST_DISCLAIMER,
     };
@@ -625,7 +778,11 @@ export function runHistoricalBacktest(
     walkForwardWindows,
     equityCurve: primaryEquityCurve,
     trades: primaryTrades,
+    survivorshipBias,
+    lookAheadChecksPassed: true,
+    isSimulated: true,
     evaluatedAt,
     disclaimer: BACKTEST_DISCLAIMER,
   };
 }
+

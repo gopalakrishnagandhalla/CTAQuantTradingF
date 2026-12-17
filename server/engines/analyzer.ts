@@ -15,9 +15,15 @@ import {
 } from '../providers/index.ts';
 import { evaluateConfluence } from './confluence.ts';
 import { validateMarketDataQuality } from './dataQuality.ts';
+import { evaluateEntryPrecision } from './entryPrecision.ts';
 import { DEFAULT_FUNDING_CONFIG, evaluateFundingConfirmation } from './funding.ts';
 import { runTechnicalAnalysis } from './indicators.ts';
-import { DEFAULT_LIQUIDITY_CONFIG, evaluateLiquidityAndSlippage } from './liquidity.ts';
+import {
+  analyzeLiquidityIntelligence,
+  DEFAULT_LIQUIDITY_CONFIG,
+  evaluateLiquidityAndSlippage,
+} from './liquidity.ts';
+import { evaluateMarketRegime } from './marketRegime.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
 import { buildCanonicalInstrumentMapping } from './normalization.ts';
 import { buildResearchSetup } from './riskSetup.ts';
@@ -66,13 +72,25 @@ export async function runFullInstrumentAnalysis(params: {
   const technical = dataQuality.passed ? runTechnicalAnalysis(validClosedCandles) : null;
   const structure = dataQuality.passed ? analyzeMarketStructure(validClosedCandles) : null;
 
+  const marketRegime = evaluateMarketRegime({
+    closedCandles: validClosedCandles,
+    technical,
+    structure,
+    timeframe: params.timeframe,
+    nowMs,
+    enforceFreshness: false,
+  });
+
   const setup = buildResearchSetup({
     technical,
     structure,
     riskRewardReference: params.riskRewardReference ?? 3,
   });
 
-  const candidateDirection = setup.exists ? setup.direction : 'NONE';
+  const candidateDirection =
+    setup.exists && marketRegime.directionalSuitable && marketRegime.allowedDirections.includes(setup.direction as 'LONG' | 'SHORT')
+      ? setup.direction
+      : 'NONE';
 
   const mtf = evaluateMtfConfirmation({
     primaryTimeframe: params.timeframe,
@@ -87,6 +105,28 @@ export async function runFullInstrumentAnalysis(params: {
   });
 
   const liquidity = evaluateLiquidityAndSlippage(bundle.orderBook, candidateDirection, liquidityCfg, nowMs);
+  const liquidityIntelligence = analyzeLiquidityIntelligence({
+    closedCandles: validClosedCandles,
+    structure,
+    orderBook: bundle.orderBook,
+    candidateDirection,
+    nowMs,
+  });
+  liquidity.intelligence = liquidityIntelligence;
+
+  const entryPrecision = evaluateEntryPrecision({
+    candidateDirection,
+    closedCandles: validClosedCandles,
+    technical,
+    structure,
+    mtf,
+    marketRegime,
+    liquidityIntelligence,
+    currentMarketPrice: liquidity.midPrice,
+    timeframe: params.timeframe,
+    nowMs,
+  });
+
   const funding = evaluateFundingConfirmation(bundle.funding, candidateDirection, fundingCfg, nowMs);
   const confluence = evaluateConfluence(technical, structure, candidateDirection);
 
@@ -98,6 +138,9 @@ export async function runFullInstrumentAnalysis(params: {
       closedCandles: validClosedCandles,
       dataQuality,
       technical,
+      structure,
+      marketRegime,
+      liquidityIntelligence,
       mtf,
       liquidity,
       funding,
@@ -105,6 +148,7 @@ export async function runFullInstrumentAnalysis(params: {
       confluence,
       minRiskReward: params.riskRewardReference ?? 3,
       rawPrimaryCandles: bundle.candles,
+      rawContract: bundle.contract,
       rawMtfCandles: {
         lower: lowerRes.candles,
         primary: bundle.candles,
@@ -131,6 +175,9 @@ export async function runFullInstrumentAnalysis(params: {
     dataQuality,
     technical,
     structure,
+    marketRegime,
+    liquidityIntelligence,
+    entryPrecision,
     mtf,
     liquidity,
     funding,

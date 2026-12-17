@@ -42,6 +42,8 @@ import {
   getLatestCandidateDiscovery,
   runAutomatedCandidateDiscovery,
 } from '../engines/candidateDiscovery.ts';
+import { evaluateEntryPrecision } from '../engines/entryPrecision.ts';
+import { evaluateMarketRegime } from '../engines/marketRegime.ts';
 import { buildMultiTargetRiskPlan } from '../engines/riskGeometryEngine.ts';
 import {
   getLatestLifecycleMonitorRun,
@@ -74,7 +76,9 @@ import {
 import { fetchSignalReplayReport } from '../engines/signalReplay.ts';
 import { evaluateSignalStrategy } from '../engines/signalStrategy.ts';
 import { selectBestVenueLive } from '../engines/venueSelector.ts';
-import { getApiHealthMetrics } from '../monitoring/apiMetrics.ts';
+import { attachOptionalAuth, requireAuth, requireRole } from '../middleware/auth.ts';
+import { getApiHealthMetrics, recordRateLimitRejection } from '../monitoring/apiMetrics.ts';
+import { getSecurityAuditLog, recordSecurityAuditEvent } from '../monitoring/securityAudit.ts';
 import { fetchCoinGeckoDiscovery } from '../providers/coingecko.ts';
 import { getProviderFailureLog, getProviderHealthSnapshot } from '../providers/http.ts';
 import {
@@ -167,9 +171,88 @@ function validatePrimaryTimeframe(raw: unknown): PrimaryTimeframe | null {
   return VALID_PRIMARY_TIMEFRAMES.has(tf) ? (tf as PrimaryTimeframe) : null;
 }
 
+function createScopedRateLimiter(maxPerMinute: number, scopeLabel: string) {
+  const hits = new Map<string, { count: number; windowStart: number }>();
+  const windowMs = 60_000;
+  return (req: Request, res: Response, next: () => void): void => {
+    const key = `${req.authUser?.uid ?? req.ip ?? 'unknown'}:${scopeLabel}`;
+    const now = Date.now();
+    const entry = hits.get(key);
+    if (!entry || now - entry.windowStart > windowMs) {
+      hits.set(key, { count: 1, windowStart: now });
+      next();
+      return;
+    }
+    entry.count += 1;
+    if (entry.count > maxPerMinute) {
+      recordRateLimitRejection();
+      recordSecurityAuditEvent({
+        eventType: 'RATE_LIMIT_EXCEEDED',
+        severity: 'WARN',
+        actorUid: req.authUser?.uid ?? null,
+        actorEmail: req.authUser?.email ?? null,
+        actorRole: req.authUser?.role ?? null,
+        ip: req.ip,
+        method: req.method,
+        path: req.originalUrl,
+        outcome: 'BLOCKED',
+        detail: `Scoped rate limit exceeded for ${scopeLabel} (${entry.count}/${maxPerMinute})`,
+      });
+      res.status(429).json({
+        error: `Rate limit exceeded for ${scopeLabel}. Please wait before retrying.`,
+        retryAfterSec: Math.ceil((entry.windowStart + windowMs - now) / 1000),
+      });
+      return;
+    }
+    next();
+  };
+}
+
+function stripUnsafeObjectKeys<T>(input: T, depth = 0): T {
+  if (depth > 8 || input === null || typeof input !== 'object') {
+    return input;
+  }
+  if (Array.isArray(input)) {
+    return input.map((item) => stripUnsafeObjectKeys(item, depth + 1)) as unknown as T;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      continue;
+    }
+    clean[k] = stripUnsafeObjectKeys(v, depth + 1);
+  }
+  return clean as T;
+}
+
 export function createApiRouter(): Router {
   const router = Router();
   const serverStartedAt = new Date().toISOString();
+  const requireOperator = requireRole(['OPERATOR', 'ADMIN']);
+  const requireAdmin = requireRole(['ADMIN']);
+  const heavyComputeLimiter = createScopedRateLimiter(25, 'heavy-analysis');
+  const sensitiveControlLimiter = createScopedRateLimiter(15, 'sensitive-control');
+
+  router.use(attachOptionalAuth);
+
+  router.get('/auth/session', (req: Request, res: Response) => {
+    res.json({
+      authenticated: Boolean(req.authUser),
+      user: req.authUser ?? null,
+      execution_enabled: false,
+      signal_approved: false,
+    });
+  });
+
+  router.get('/security/audit', requireAdmin, (req: Request, res: Response) => {
+    const limit = Math.round(parseBoundedNumber(req.query.limit, 100, 1, 250));
+    res.json({
+      events: getSecurityAuditLog(limit),
+      requestedBy: req.authUser?.uid ?? null,
+      execution_enabled: false,
+      signal_approved: false,
+    });
+  });
 
   function buildSystemStatusPayload() {
     const providers = getProviderHealthSnapshot();
@@ -214,8 +297,19 @@ export function createApiRouter(): Router {
         coingeckoKeyConfigured: Boolean(process.env.COINGECKO_API_KEY?.trim()),
         secretsServerSideOnly: true as const,
       },
-      websocketStreaming: 'PLANNED (Currently on-demand REST)',
-      scheduledJobs: 'DISABLED (Manual on-demand scanning active)',
+      websocketStreaming: (() => {
+        const s = marketStreamManager.getStatus();
+        const connected = s.exchanges.filter((e) => e.state === 'CONNECTED').length;
+        return s.active
+          ? `ACTIVE (${connected}/${s.exchanges.length} WS connected, REST fallback enabled)`
+          : 'STANDBY (Real-time /ws hub ready; exchange stream starts with worker or stream control)';
+      })(),
+      scheduledJobs: (() => {
+        const w = scanWorker.getStatus();
+        return w.schedulerActive
+          ? `ACTIVE (${w.status}, interval=${w.intervalSec}s, cycles=${w.totalCyclesRun})`
+          : `PAUSED (Worker ${w.status}, manual trigger enabled)`;
+      })(),
       telegramConfigured: isTelegramConfigured(),
       providers,
       lastScannerRun: lastScan
@@ -237,12 +331,24 @@ export function createApiRouter(): Router {
   });
 
   // 1b. On-demand Live Provider & Database Health Probe
-  router.post('/system/probe', async (_req: Request, res: Response) => {
+  router.post('/system/probe', sensitiveControlLimiter, requireAdmin, async (req: Request, res: Response) => {
     try {
       await Promise.allSettled([
         getAllExchangeContracts(true),
         fetchCoinGeckoDiscovery({ pages: 1, forceRefresh: true }),
       ]);
+      recordSecurityAuditEvent({
+        eventType: 'WORKER_CONTROL',
+        severity: 'INFO',
+        actorUid: req.authUser?.uid ?? null,
+        actorEmail: req.authUser?.email ?? null,
+        actorRole: req.authUser?.role ?? null,
+        ip: req.ip,
+        method: req.method,
+        path: req.originalUrl,
+        outcome: 'ALLOWED',
+        detail: 'Manual provider health probe executed',
+      });
       res.json(buildSystemStatusPayload());
     } catch {
       res.status(502).json({ error: 'Provider health probe failed' });
@@ -325,7 +431,7 @@ export function createApiRouter(): Router {
   });
 
   // 6. Full Analysis Lab (Data Quality + Indicators + Structure + MTF + Liquidity + Funding + Risk + Confluence + Verifier)
-  router.post('/analysis/run', async (req: Request, res: Response) => {
+  router.post('/analysis/run', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const exchange = validateExchange(body.exchange);
     const symbol = validateSymbol(body.exchangeSymbol ?? body.symbol);
@@ -370,7 +476,7 @@ export function createApiRouter(): Router {
   });
 
   // 7. Live Market Scanner (15-step on-demand scanner)
-  router.post('/scanner/run', async (req: Request, res: Response) => {
+  router.post('/scanner/run', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const timeframe = validatePrimaryTimeframe(body.primaryTimeframe ?? '1h') ?? '1h';
     const preferredExchange = validateExchange(body.preferredExchange ?? 'bybit') ?? 'bybit';
@@ -453,7 +559,7 @@ export function createApiRouter(): Router {
     res.json(dataset);
   });
 
-  router.post('/historical/sync', async (req: Request, res: Response) => {
+  router.post('/historical/sync', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const exchange = validateExchange(body.exchange);
     const symbol = validateSymbol(body.exchangeSymbol ?? body.symbol);
@@ -494,7 +600,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.delete('/historical/dataset', (req: Request, res: Response) => {
+  router.delete('/historical/dataset', sensitiveControlLimiter, requireOperator, (req: Request, res: Response) => {
     const exchange = validateExchange(req.query.exchange);
     const symbol = validateSymbol(req.query.symbol);
     const timeframe = validateTimeframe(req.query.timeframe);
@@ -515,7 +621,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/paper-trades', (req: Request, res: Response) => {
+  router.post('/paper-trades', requireOperator, (req: Request, res: Response) => {
     const body = req.body ?? {};
     const exchange = validateExchange(body.exchange);
     const symbol = validateSymbol(body.exchangeSymbol ?? body.symbol);
@@ -553,7 +659,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.patch('/paper-trades/:id/close', (req: Request, res: Response) => {
+  router.patch('/paper-trades/:id/close', requireOperator, (req: Request, res: Response) => {
     const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
     const body = req.body ?? {};
     const validExitReasons = new Set([
@@ -593,7 +699,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.patch('/paper-trades/:id/journal', (req: Request, res: Response) => {
+  router.patch('/paper-trades/:id/journal', requireOperator, (req: Request, res: Response) => {
     const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
     const body = req.body ?? {};
     const validStatuses = new Set(['UNREVIEWED', 'FOLLOWED_PLAN', 'DEVIATED', 'ARCHIVED']);
@@ -620,7 +726,7 @@ export function createApiRouter(): Router {
     res.json({ trade: updated });
   });
 
-  router.post('/paper-trades/mark-to-market', async (_req: Request, res: Response) => {
+  router.post('/paper-trades/mark-to-market', requireOperator, async (_req: Request, res: Response) => {
     const openTrades = listPaperTrades().filter((t) => t.outcome === 'OPEN');
     if (openTrades.length === 0) {
       res.json({ snapshots: [], refreshedAt: new Date().toISOString() });
@@ -663,7 +769,7 @@ export function createApiRouter(): Router {
     res.json({ history: listBacktestHistory() });
   });
 
-  router.post('/backtest/run', async (req: Request, res: Response) => {
+  router.post('/backtest/run', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const exchange = validateExchange(body.exchange);
     const symbol = validateSymbol(body.exchangeSymbol ?? body.symbol);
@@ -781,12 +887,24 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/alerts/verify-telegram', async (_req: Request, res: Response) => {
+  router.post('/alerts/verify-telegram', sensitiveControlLimiter, requireAdmin, async (req: Request, res: Response) => {
     const verification = await verifyTelegramCredentials();
+    recordSecurityAuditEvent({
+      eventType: 'TELEGRAM_ACTION',
+      severity: 'INFO',
+      actorUid: req.authUser?.uid ?? null,
+      actorEmail: req.authUser?.email ?? null,
+      actorRole: req.authUser?.role ?? null,
+      ip: req.ip,
+      method: req.method,
+      path: req.originalUrl,
+      outcome: 'ALLOWED',
+      detail: `Telegram credentials verification (verified=${verification.verified})`,
+    });
     res.json(verification);
   });
 
-  router.post('/alerts/dispatch', async (req: Request, res: Response) => {
+  router.post('/alerts/dispatch', sensitiveControlLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const type = typeof body.type === 'string' && VALID_ALERT_TYPES.has(body.type) ? (body.type as AlertType) : null;
     const exchange = validateExchange(body.exchange);
@@ -816,7 +934,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/alerts/:id/retry', async (req: Request, res: Response) => {
+  router.post('/alerts/:id/retry', sensitiveControlLimiter, requireOperator, async (req: Request, res: Response) => {
     const id = typeof req.params.id === 'string' ? req.params.id.trim() : '';
     if (!id || !/^[A-Z0-9_-]{3,48}$/.test(id)) {
       res.status(400).json({ error: 'Invalid alert ID' });
@@ -844,8 +962,9 @@ export function createApiRouter(): Router {
     res.json(loadAutoSignalConfig());
   });
 
-  router.put('/signals/config', (req: Request, res: Response) => {
-    const result = saveAutoSignalConfig(req.body);
+  router.put('/signals/config', sensitiveControlLimiter, requireAdmin, (req: Request, res: Response) => {
+    const sanitizedBody = stripUnsafeObjectKeys(req.body);
+    const result = saveAutoSignalConfig(sanitizedBody);
     if (!result.ok || !result.stored) {
       res.status(400).json({
         error: result.errors[0] ?? 'Invalid signal engine configuration',
@@ -853,17 +972,41 @@ export function createApiRouter(): Router {
       });
       return;
     }
+    recordSecurityAuditEvent({
+      eventType: 'CONFIG_MODIFIED',
+      severity: 'INFO',
+      actorUid: req.authUser?.uid ?? null,
+      actorEmail: req.authUser?.email ?? null,
+      actorRole: req.authUser?.role ?? null,
+      ip: req.ip,
+      method: req.method,
+      path: req.originalUrl,
+      outcome: 'ALLOWED',
+      detail: `Updated signal engine configuration v${result.stored.configVersion}`,
+    });
     scanWorker.syncWithConfig();
     res.json(result.stored);
   });
 
-  router.post('/signals/config/reset', (_req: Request, res: Response) => {
+  router.post('/signals/config/reset', sensitiveControlLimiter, requireAdmin, (req: Request, res: Response) => {
     const reset = resetAutoSignalConfig();
+    recordSecurityAuditEvent({
+      eventType: 'CONFIG_MODIFIED',
+      severity: 'WARN',
+      actorUid: req.authUser?.uid ?? null,
+      actorEmail: req.authUser?.email ?? null,
+      actorRole: req.authUser?.role ?? null,
+      ip: req.ip,
+      method: req.method,
+      path: req.originalUrl,
+      outcome: 'ALLOWED',
+      detail: `Reset signal engine configuration to defaults (v${reset.configVersion})`,
+    });
     scanWorker.syncWithConfig();
     res.json(reset);
   });
 
-  router.post('/signals/strategy/evaluate', async (req: Request, res: Response) => {
+  router.post('/signals/strategy/evaluate', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const stored = loadAutoSignalConfig();
     const exchange = validateExchange(body.exchange);
@@ -933,7 +1076,7 @@ export function createApiRouter(): Router {
     res.json(scanWorker.getStatus());
   });
 
-  router.post('/worker/start', (req: Request, res: Response) => {
+  router.post('/worker/start', sensitiveControlLimiter, requireAdmin, (req: Request, res: Response) => {
     const body = req.body ?? {};
     const allowedIntervals = new Set<number>([60, 180, 300, 900]);
     let intervalSec: 60 | 180 | 300 | 900 | undefined;
@@ -948,18 +1091,56 @@ export function createApiRouter(): Router {
     const startStreams = Boolean(body.startStreams);
     const runImmediately = body.runImmediately !== false;
     const snapshot = scanWorker.start({ intervalSec, startStreams, runImmediately });
+    recordSecurityAuditEvent({
+      eventType: 'WORKER_CONTROL',
+      severity: 'INFO',
+      actorUid: req.authUser?.uid ?? null,
+      actorEmail: req.authUser?.email ?? null,
+      actorRole: req.authUser?.role ?? null,
+      ip: req.ip,
+      method: req.method,
+      path: req.originalUrl,
+      outcome: 'ALLOWED',
+      detail: `Worker started (interval=${snapshot.intervalSec}s, streams=${startStreams})`,
+    });
     res.json(snapshot);
   });
 
-  router.post('/worker/stop', (req: Request, res: Response) => {
+  router.post('/worker/stop', sensitiveControlLimiter, requireAdmin, (req: Request, res: Response) => {
     const body = req.body ?? {};
     const stopStreams = Boolean(body.stopStreams);
     const snapshot = scanWorker.stop({ stopStreams });
+    recordSecurityAuditEvent({
+      eventType: 'WORKER_CONTROL',
+      severity: 'INFO',
+      actorUid: req.authUser?.uid ?? null,
+      actorEmail: req.authUser?.email ?? null,
+      actorRole: req.authUser?.role ?? null,
+      ip: req.ip,
+      method: req.method,
+      path: req.originalUrl,
+      outcome: 'ALLOWED',
+      detail: `Worker stopped (stopStreams=${stopStreams})`,
+    });
     res.json(snapshot);
   });
 
-  router.post('/worker/trigger', async (_req: Request, res: Response) => {
+  router.post('/worker/trigger', sensitiveControlLimiter, requireAdmin, async (req: Request, res: Response) => {
     const outcome = await scanWorker.runCycle('MANUAL');
+    recordSecurityAuditEvent({
+      eventType: 'WORKER_CONTROL',
+      severity: 'INFO',
+      actorUid: req.authUser?.uid ?? null,
+      actorEmail: req.authUser?.email ?? null,
+      actorRole: req.authUser?.role ?? null,
+      ip: req.ip,
+      method: req.method,
+      path: req.originalUrl,
+      outcome: outcome.skippedLocked ? 'BLOCKED' : 'ALLOWED',
+      detail: outcome.skippedLocked
+        ? 'Manual worker trigger skipped due to active distributed scan lock'
+        : `Manual worker trigger executed cycle ${outcome.cycle.cycleId}`,
+    });
     if (outcome.skippedLocked) {
       res.status(409).json({
         error: 'Another scan cycle is already running; overlapping execution blocked by scan lock.',
@@ -977,7 +1158,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/worker/stream/start', (req: Request, res: Response) => {
+  router.post('/worker/stream/start', sensitiveControlLimiter, requireAdmin, (req: Request, res: Response) => {
     const body = req.body ?? {};
     const stored = loadAutoSignalConfig().config;
     const rawAssets = Array.isArray(body.canonicalAssets) ? body.canonicalAssets : stored.scanning.majorWatchlist;
@@ -1004,11 +1185,11 @@ export function createApiRouter(): Router {
     res.json(status);
   });
 
-  router.post('/worker/stream/stop', (_req: Request, res: Response) => {
+  router.post('/worker/stream/stop', sensitiveControlLimiter, requireAdmin, (_req: Request, res: Response) => {
     res.json(marketStreamManager.stop());
   });
 
-  router.post('/market/best-venue', async (req: Request, res: Response) => {
+  router.post('/market/best-venue', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const rawAsset = typeof body.canonicalAssetId === 'string' ? body.canonicalAssetId.toUpperCase().trim() : '';
     if (!/^[A-Z0-9]{2,15}$/.test(rawAsset)) {
@@ -1059,7 +1240,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/signals/candidates/discover', async (req: Request, res: Response) => {
+  router.post('/signals/candidates/discover', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const validProfiles = new Set(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH']);
     const profile =
@@ -1143,7 +1324,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/signals/pipeline/run', async (req: Request, res: Response) => {
+  router.post('/signals/pipeline/run', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const validProfiles = new Set(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH']);
     const profile =
@@ -1184,7 +1365,7 @@ export function createApiRouter(): Router {
   });
 
   // 17. Phase F Deterministic Multi-Target Entry / SL / T1-T2-T3 Risk Plan Evaluation
-  router.post('/signals/risk-plan/evaluate', async (req: Request, res: Response) => {
+  router.post('/signals/risk-plan/evaluate', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const stored = loadAutoSignalConfig();
     const exchange = validateExchange(body.exchange);
@@ -1251,6 +1432,15 @@ export function createApiRouter(): Router {
       });
 
       const closedCandles = report.marketData.candles.filter((c) => c.isClosed);
+      const marketRegime =
+        report.marketRegime ??
+        evaluateMarketRegime({
+          closedCandles,
+          technical: report.technical,
+          structure: report.structure,
+          timeframe,
+          enforceFreshness: false,
+        });
       const direction =
         report.setup.direction !== 'NONE'
           ? report.setup.direction
@@ -1268,10 +1458,27 @@ export function createApiRouter(): Router {
         direction,
         technical: report.dataQuality.passed ? report.technical : null,
         structure: report.dataQuality.passed ? report.structure : null,
+        liquidityIntelligence: report.liquidityIntelligence ?? null,
         closedCandles,
         currentMarketPrice: report.liquidity.midPrice,
         riskConfig: riskOverrides,
+        activeSignals: listPublishedSignals({ activeOnly: true, limit: 50 }).signals,
       });
+
+      const entryPrecision =
+        report.entryPrecision ??
+        evaluateEntryPrecision({
+          candidateDirection: direction,
+          closedCandles,
+          technical: report.dataQuality.passed ? report.technical : null,
+          structure: report.dataQuality.passed ? report.structure : null,
+          mtf: report.mtf,
+          marketRegime,
+          liquidityIntelligence: report.liquidityIntelligence ?? null,
+          currentMarketPrice: report.liquidity.midPrice,
+          timeframe,
+          config: stored.config,
+        });
 
       res.json({
         exchange,
@@ -1281,6 +1488,9 @@ export function createApiRouter(): Router {
         configVersion: stored.configVersion,
         configHash: stored.configHash,
         dataQualityPassed: report.dataQuality.passed,
+        marketRegime,
+        liquidityIntelligence: report.liquidityIntelligence ?? null,
+        entryPrecision,
         riskPlan,
         analyzedAt: report.analyzedAt,
         signal_approved: false,
@@ -1461,7 +1671,7 @@ export function createApiRouter(): Router {
     );
   });
 
-  router.post('/signals/expire-check', (_req: Request, res: Response) => {
+  router.post('/signals/expire-check', requireOperator, (_req: Request, res: Response) => {
     const result = expireStaleSignals();
     res.json({
       ...result,
@@ -1482,7 +1692,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/signals/lifecycle/run', async (req: Request, res: Response) => {
+  router.post('/signals/lifecycle/run', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     let signalId: string | undefined;
     if (body.signalId !== undefined && body.signalId !== null && body.signalId !== '') {
@@ -1502,7 +1712,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.post('/signals/published/:signalId/close', (req: Request, res: Response) => {
+  router.post('/signals/published/:signalId/close', sensitiveControlLimiter, requireOperator, (req: Request, res: Response) => {
     const signalId = String(req.params.signalId || '').trim().toUpperCase();
     if (!SIGNAL_ID_RE.test(signalId)) {
       res.status(400).json({ error: 'Invalid signalId format' });
@@ -1581,7 +1791,7 @@ export function createApiRouter(): Router {
     );
   });
 
-  router.post('/signals/notifications/test', async (req: Request, res: Response) => {
+  router.post('/signals/notifications/test', sensitiveControlLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const rawEvent = typeof body.eventType === 'string' ? body.eventType.trim().toUpperCase() : '';
     if (!VALID_SIGNAL_ALERT_EVENTS.has(rawEvent)) {
@@ -1604,7 +1814,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/signals/notifications/:notificationId/retry', async (req: Request, res: Response) => {
+  router.post('/signals/notifications/:notificationId/retry', sensitiveControlLimiter, requireOperator, async (req: Request, res: Response) => {
     const notificationId = String(req.params.notificationId || '').trim().toUpperCase();
     if (!NOTIFICATION_ID_RE.test(notificationId)) {
       res.status(400).json({ error: 'Invalid notificationId format' });
@@ -1834,7 +2044,7 @@ export function createApiRouter(): Router {
     res.send(rendered.pngBuffer);
   });
 
-  router.post('/signals/digest/send', async (req: Request, res: Response) => {
+  router.post('/signals/digest/send', sensitiveControlLimiter, requireAdmin, async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const rawPeriod =
       typeof body.period === 'string' ? body.period.trim().toUpperCase() : 'DAILY';
@@ -1875,6 +2085,18 @@ export function createApiRouter(): Router {
       isTest,
       scheduled: false,
     });
+    recordSecurityAuditEvent({
+      eventType: 'TELEGRAM_ACTION',
+      severity: 'INFO',
+      actorUid: req.authUser?.uid ?? null,
+      actorEmail: req.authUser?.email ?? null,
+      actorRole: req.authUser?.role ?? null,
+      ip: req.ip,
+      method: req.method,
+      path: req.originalUrl,
+      outcome: 'ALLOWED',
+      detail: `Dispatched ${rawPeriod} performance digest (deliverTelegram=${Boolean(deliverTelegram)}, isTest=${isTest})`,
+    });
     res.json(result);
   });
 
@@ -1892,20 +2114,40 @@ export function createApiRouter(): Router {
     };
   }
 
-  router.get('/cloud/snapshot', (_req: Request, res: Response) => {
+  router.get('/cloud/snapshot', requireAuth, (_req: Request, res: Response) => {
     res.json(buildCloudSnapshot());
   });
 
-  router.post('/cloud/restore', (req: Request, res: Response) => {
-    const body = req.body ?? {};
-    if (typeof body !== 'object' || body === null) {
+  router.post('/cloud/restore', sensitiveControlLimiter, requireOperator, (req: Request, res: Response) => {
+    const rawBody = req.body;
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
       res.status(400).json({ error: 'Invalid cloud restore payload' });
       return;
     }
 
-    const rawSignals = Array.isArray(body.signals) ? body.signals.slice(0, 250) : [];
-    const rawNotifications = Array.isArray(body.notifications) ? body.notifications.slice(0, 200) : [];
-    const rawTrades = Array.isArray(body.paperTrades) ? body.paperTrades.slice(0, 250) : [];
+    const body = stripUnsafeObjectKeys(rawBody as Record<string, unknown>);
+
+    const rawSignals = Array.isArray(body.signals)
+      ? body.signals.slice(0, 250).map((s) =>
+          s && typeof s === 'object'
+            ? { ...(s as Record<string, unknown>), signal_approved: false, execution_enabled: false }
+            : s
+        )
+      : [];
+    const rawNotifications = Array.isArray(body.notifications)
+      ? body.notifications.slice(0, 200).map((n) =>
+          n && typeof n === 'object'
+            ? { ...(n as Record<string, unknown>), signal_approved: false, execution_enabled: false }
+            : n
+        )
+      : [];
+    const rawTrades = Array.isArray(body.paperTrades)
+      ? body.paperTrades.slice(0, 250).map((t) =>
+          t && typeof t === 'object'
+            ? { ...(t as Record<string, unknown>), execution_enabled: false }
+            : t
+        )
+      : [];
 
     const signalsResult = restoreSignalsFromCloudSnapshot(rawSignals);
     const notificationsResult = restoreSignalNotificationsFromCloudSnapshot(rawNotifications);
@@ -1917,6 +2159,19 @@ export function createApiRouter(): Router {
     if (configResult.restored) {
       scanWorker.syncWithConfig();
     }
+
+    recordSecurityAuditEvent({
+      eventType: 'CLOUD_RESTORE_EXECUTED',
+      severity: 'INFO',
+      actorUid: req.authUser?.uid ?? null,
+      actorEmail: req.authUser?.email ?? null,
+      actorRole: req.authUser?.role ?? null,
+      ip: req.ip,
+      method: req.method,
+      path: req.originalUrl,
+      outcome: 'ALLOWED',
+      detail: `Cloud snapshot restore: signals(+${signalsResult.restoredCount}/${signalsResult.upgradedCount}upd), notifications(+${notificationsResult.restoredCount}), trades(+${tradesResult.restoredCount}), config=${configResult.restored}`,
+    });
 
     res.json({
       restored: {

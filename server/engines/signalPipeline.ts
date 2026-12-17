@@ -26,13 +26,18 @@ import {
   DEFAULT_AUTO_SIGNAL_CONFIG,
   loadAutoSignalConfig,
 } from '../storage/signalConfigStore.ts';
-import { publishPipelineRunSignals } from '../storage/signalPublicationStore.ts';
+import {
+  publishPipelineRunSignals,
+  listPublishedSignals,
+} from '../storage/signalPublicationStore.ts';
 import { runAutomatedCandidateDiscovery, type DiscoveryRunOverrides } from './candidateDiscovery.ts';
 import { evaluateConfluence } from './confluence.ts';
 import { validateMarketDataQuality } from './dataQuality.ts';
+import { evaluateEntryPrecision } from './entryPrecision.ts';
 import { evaluateFundingConfirmation } from './funding.ts';
 import { runTechnicalAnalysis } from './indicators.ts';
-import { evaluateLiquidityAndSlippage } from './liquidity.ts';
+import { analyzeLiquidityIntelligence, evaluateLiquidityAndSlippage } from './liquidity.ts';
+import { evaluateMarketRegime, isDirectionAllowedInRegime } from './marketRegime.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
 import { buildCanonicalInstrumentMapping } from './normalization.ts';
 import { buildMultiTargetRiskPlan } from './riskGeometryEngine.ts';
@@ -122,16 +127,30 @@ export function evaluateCandidatePipelineFromSnapshot(
     requireOrderBook: false,
   });
 
-  // Fail closed: do not run indicators or market structure if primary closed candles fail data quality
+  // Fail closed: do not run indicators, regime, or market structure if primary closed candles fail data quality
   const technical = dataQuality.passed ? runTechnicalAnalysis(validClosedCandles) : null;
   const structure = dataQuality.passed ? analyzeMarketStructure(validClosedCandles) : null;
 
+  // Phase 2: Dedicated Market Regime Detection Engine
+  const marketRegime = evaluateMarketRegime({
+    closedCandles: validClosedCandles,
+    technical,
+    structure,
+    timeframe: input.timeframe,
+    nowMs,
+    enforceFreshness: false,
+  });
+
   // Stage 2: Initial MTF evaluation (direction-neutral bias snapshot so Strategy can inspect higher/primary trend)
   const initialDirectionHint: CandidateDirection =
-    technical && structure
-      ? technical.trend.directionalBias === 'BULLISH' && structure.structureBias === 'BULLISH'
+    technical && structure && marketRegime.directionalSuitable
+      ? technical.trend.directionalBias === 'BULLISH' &&
+        structure.structureBias === 'BULLISH' &&
+        marketRegime.allowedDirections.includes('LONG')
         ? 'LONG'
-        : technical.trend.directionalBias === 'BEARISH' && structure.structureBias === 'BEARISH'
+        : technical.trend.directionalBias === 'BEARISH' &&
+            structure.structureBias === 'BEARISH' &&
+            marketRegime.allowedDirections.includes('SHORT')
           ? 'SHORT'
           : 'NONE'
       : 'NONE';
@@ -150,7 +169,7 @@ export function evaluateCandidatePipelineFromSnapshot(
 
   const initialConfluence = evaluateConfluence(technical, structure, initialDirectionHint);
 
-  // Stage 3: Phase B 10-Condition Explainable Strategy Evaluation
+  // Stage 3: Phase B 10-Condition Explainable Strategy Evaluation (blocked if unsuitable market regime)
   const strategyEvaluation = evaluateSignalStrategy({
     closedCandles: validClosedCandles,
     technical,
@@ -161,8 +180,15 @@ export function evaluateCandidatePipelineFromSnapshot(
     nowMs,
   });
 
+  const regimeDirectionCheck =
+    strategyEvaluation.status === 'PASS'
+      ? isDirectionAllowedInRegime(marketRegime, strategyEvaluation.candidateDirection)
+      : { allowed: false, reason: 'Strategy did not produce directional setup' };
+
   const resolvedDirection: CandidateDirection =
-    strategyEvaluation.status === 'PASS' ? strategyEvaluation.candidateDirection : 'NONE';
+    strategyEvaluation.status === 'PASS' && regimeDirectionCheck.allowed
+      ? strategyEvaluation.candidateDirection
+      : 'NONE';
 
   // Re-evaluate MTF & Confluence locked to the exact resolved strategy direction (or NONE if rejected)
   const mtf =
@@ -215,22 +241,49 @@ export function evaluateCandidatePipelineFromSnapshot(
   selectedFunding = chosenSnap?.funding ?? null;
 
   const liquidity = evaluateLiquidityAndSlippage(selectedOrderBook, resolvedDirection, liquidityConfig, nowMs);
+  const liquidityIntelligence = analyzeLiquidityIntelligence({
+    closedCandles: validClosedCandles,
+    structure,
+    orderBook: selectedOrderBook,
+    candidateDirection: resolvedDirection,
+    nowMs,
+  });
+  liquidity.intelligence = liquidityIntelligence;
+
   const funding = evaluateFundingConfirmation(selectedFunding, resolvedDirection, fundingConfig, nowMs);
 
-  // Stage 5: Upgraded Phase F Multi-Target Risk Geometry & R:R Validation (must align with Strategy direction)
+  // Phase 4: Entry Precision Engine (do not proceed on raw strategy pass unless ENTRY_READY)
+  const entryPrecision = evaluateEntryPrecision({
+    candidateDirection: resolvedDirection,
+    closedCandles: validClosedCandles,
+    technical,
+    structure,
+    mtf,
+    marketRegime,
+    liquidityIntelligence,
+    currentMarketPrice: liquidity.midPrice,
+    timeframe: input.timeframe,
+    config,
+    nowMs,
+  });
+
+  // Stage 5: Upgraded Phase 5 Multi-Target Structural Risk Geometry, Position Sizing & Exposure Caps
   const setup = buildResearchSetup({
     technical,
     structure,
     riskRewardReference: rk.minRiskReward,
   });
 
+  const activeSignals = listPublishedSignals({ activeOnly: true, nowMs }).signals;
   const riskPlan = buildMultiTargetRiskPlan({
     direction: resolvedDirection,
     technical,
     structure,
+    liquidityIntelligence,
     closedCandles: validClosedCandles,
     currentMarketPrice: liquidity.midPrice,
     riskConfig: rk,
+    activeSignals,
     nowMs,
   });
 
@@ -239,13 +292,15 @@ export function evaluateCandidatePipelineFromSnapshot(
   const effectiveSetupStatus: CheckStatus =
     resolvedDirection === 'NONE'
       ? 'UNAVAILABLE'
-      : setup.status === 'PASS' && setupDirectionMatches && riskPlan.status === 'PASS'
-        ? 'PASS'
-        : setup.status === 'BLOCKED' || riskPlan.status === 'BLOCKED'
-          ? 'BLOCKED'
-          : 'FAIL';
+      : !entryPrecision.entryReady
+        ? entryPrecision.status
+        : setup.status === 'PASS' && setupDirectionMatches && riskPlan.status === 'PASS'
+          ? 'PASS'
+          : setup.status === 'BLOCKED' || riskPlan.status === 'BLOCKED'
+            ? 'BLOCKED'
+            : 'FAIL';
 
-  // Stage 6: Independent 13-Check Research Verifier (recomputes from raw closed candles, order book, funding & Phase F risk plan)
+  // Stage 6: Independent Extended Research Verifier (recomputes from raw evidence on preferred venue)
   const verifierExchange = preferredExchange ?? input.analysisExchange;
   const verifierSymbol = preferredSymbol ?? input.analysisSymbol;
   const verification = runIndependentResearchVerification(
@@ -256,6 +311,10 @@ export function evaluateCandidatePipelineFromSnapshot(
       closedCandles: validClosedCandles,
       dataQuality,
       technical,
+      structure,
+      marketRegime,
+      liquidityIntelligence,
+      entryPrecision: resolvedDirection !== 'NONE' ? entryPrecision : undefined,
       mtf,
       liquidity,
       funding,
@@ -264,6 +323,7 @@ export function evaluateCandidatePipelineFromSnapshot(
       minRiskReward: rk.minRiskReward,
       minConfluenceAligned: config.strategy.minConfluenceFactors,
       rawPrimaryCandles: input.primaryCandles,
+      rawContract: chosenSnap?.contract ?? undefined,
       rawMtfCandles: {
         lower: input.lowerCandles,
         primary: input.primaryCandles,
@@ -390,6 +450,15 @@ export function evaluateCandidatePipelineFromSnapshot(
   if (riskPlan.status === 'BLOCKED') blockingReasons.push(...riskPlan.blockingReasons);
   if (riskPlan.status === 'FAIL') rejectionReasons.push(...riskPlan.rejectionReasons);
   if (effectiveSetupStatus === 'FAIL') rejectionReasons.push(...setup.rejectionReasons);
+  if (strategyEvaluation.status === 'PASS' && !regimeDirectionCheck.allowed) {
+    rejectionReasons.push(regimeDirectionCheck.reason);
+  }
+  if (resolvedDirection !== 'NONE' && !entryPrecision.entryReady) {
+    rejectionReasons.push(`Entry Precision [${entryPrecision.state}]: ${entryPrecision.reasons[0] ?? 'Not ENTRY_READY'}`);
+  }
+  if (resolvedDirection !== 'NONE' && liquidityIntelligence.zoneValidation.status === 'FAIL') {
+    rejectionReasons.push(...liquidityIntelligence.zoneValidation.notes);
+  }
   if (verification.overallStatus === 'BLOCKED') blockingReasons.push(...verification.rejectionReasons);
   if (verification.overallStatus === 'FAIL') rejectionReasons.push(...verification.rejectionReasons);
 
@@ -398,13 +467,17 @@ export function evaluateCandidatePipelineFromSnapshot(
 
   const allMandatoryPassed =
     dataQuality.passed &&
+    marketRegime.directionalSuitable &&
     strategyEvaluation.status === 'PASS' &&
+    regimeDirectionCheck.allowed &&
     (resolvedDirection === 'LONG' || resolvedDirection === 'SHORT') &&
+    entryPrecision.entryReady &&
     confluenceCheckStatus === 'PASS' &&
     mtf.checkStatus === 'PASS' &&
     venueSelectionStatus === 'PASS' &&
     preferredExchange !== null &&
     liquidity.status === 'PASS' &&
+    liquidityIntelligence.zoneValidation.status === 'PASS' &&
     funding.status === 'PASS' &&
     effectiveSetupStatus === 'PASS' &&
     riskPlan.status === 'PASS' &&
@@ -421,6 +494,7 @@ export function evaluateCandidatePipelineFromSnapshot(
         venueSelectionStatus === 'BLOCKED' ||
         liquidity.status === 'BLOCKED' ||
         funding.status === 'BLOCKED' ||
+        entryPrecision.status === 'BLOCKED' ||
         riskPlan.status === 'BLOCKED' ||
         verification.overallStatus === 'BLOCKED'))
   ) {
@@ -443,7 +517,7 @@ export function evaluateCandidatePipelineFromSnapshot(
     strategyStatus: strategyEvaluation.status,
     longConditionsPassed: strategyEvaluation.longEvaluation.passedCount,
     shortConditionsPassed: strategyEvaluation.shortEvaluation.passedCount,
-    retestObserved: strategyEvaluation.retestObserved,
+    retestObserved: entryPrecision.retestConfirmed || strategyEvaluation.retestObserved,
     mtfStatus: mtf.status,
     mtfCheckStatus: mtf.checkStatus,
     venueSelectionStatus,
@@ -477,6 +551,9 @@ export function evaluateCandidatePipelineFromSnapshot(
     blockingReasons: uniqueBlocking,
     rejectionReasons: uniqueRejection,
     strategyEvaluation,
+    marketRegime,
+    liquidityIntelligence,
+    entryPrecision,
     bestVenue,
     riskPlan,
     verification,
@@ -583,13 +660,37 @@ export async function runAutomatedSignalPipeline(
   const evaluateSingleCandidate = async (
     cand: AutomatedCandidateDescriptor
   ): Promise<AutomatedPipelineCandidateResult> => {
-    const analysisExchange = choosePrimaryAnalysisExchange(cand);
-    const analysisSymbol = cand.exchangeSymbols[analysisExchange] ?? `${cand.canonicalAssetId}USDT`;
+    const primaryExchange = choosePrimaryAnalysisExchange(cand);
+    const failoverOrder: ExchangeId[] = [
+      primaryExchange,
+      ...(['okx', 'bitget', 'bybit', 'binance'] as ExchangeId[]).filter(
+        (ex) => ex !== primaryExchange && cand.verifiedExchanges.includes(ex) && cand.exchangeSymbols[ex]
+      ),
+    ];
+
+    let analysisExchange = primaryExchange;
+    let analysisSymbol = cand.exchangeSymbols[primaryExchange] ?? `${cand.canonicalAssetId}USDT`;
+    let primaryRes = await fetchCandlesForExchange(analysisExchange, analysisSymbol, timeframe, 240);
+
+    // Provider Failover: if primary analysis exchange fails OHLCV fetch, fail over to secondary verified exchange
+    if (primaryRes.candles.length < 60 && failoverOrder.length > 1) {
+      for (const fallbackEx of failoverOrder.slice(1)) {
+        const fallbackSym = cand.exchangeSymbols[fallbackEx];
+        if (!fallbackSym) continue;
+        const candidateRes = await fetchCandlesForExchange(fallbackEx, fallbackSym, timeframe, 240);
+        if (candidateRes.candles.length >= 60) {
+          analysisExchange = fallbackEx;
+          analysisSymbol = fallbackSym;
+          primaryRes = candidateRes;
+          break;
+        }
+      }
+    }
+
     const mapping = mapByCanonical.get(cand.canonicalAssetId) ?? null;
 
-    // Fetch multi-timeframe OHLCV stack on the analysis exchange
-    const [primaryRes, lowerRes, higherRes] = await Promise.all([
-      fetchCandlesForExchange(analysisExchange, analysisSymbol, timeframe, 240),
+    // Fetch lower & higher MTF OHLCV stacks on the confirmed analysis exchange
+    const [lowerRes, higherRes] = await Promise.all([
       fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.lower, 160),
       fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.higher, 160),
     ]);

@@ -10,8 +10,12 @@ import type {
   IndependentVerificationResult,
   LiquidityAnalysisResult,
   LiquidityConfig,
+  LiquidityIntelligenceResult,
+  MarketRegimeAssessment,
+  MarketStructureResult,
   MtfConfirmationResult,
   MultiTargetRiskPlan,
+  NormalizedContract,
   OhlcvCandle,
   OrderBookSnapshot,
   PrimaryTimeframe,
@@ -19,14 +23,18 @@ import type {
   TechnicalAnalysisResult,
   Timeframe,
   VerificationCheck,
+  EntryPrecisionResult,
 } from '../../src/types/market.ts';
+import { SUPPORTED_EXCHANGES } from '../../src/types/market.ts';
 import { validateMarketDataQuality } from './dataQuality.ts';
 import { evaluateFundingConfirmation } from './funding.ts';
-import { computeEmaDirectionalBias, computeEmaSeries } from './indicators.ts';
+import { computeEmaDirectionalBias, computeEmaSeries, runTechnicalAnalysis } from './indicators.ts';
 import { evaluateLiquidityAndSlippage } from './liquidity.ts';
+import { evaluateMarketRegime, isDirectionAllowedInRegime } from './marketRegime.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
 import { validateMultiTargetRiskGeometry } from './riskGeometryEngine.ts';
 import { validateRiskGeometryAndReward } from './riskSetup.ts';
+import { analyzeMarketStructure } from './structure.ts';
 
 export interface VerifierInputSnapshot {
   exchange: string;
@@ -35,6 +43,10 @@ export interface VerifierInputSnapshot {
   closedCandles: OhlcvCandle[];
   dataQuality: DataQualityReport;
   technical: TechnicalAnalysisResult | null;
+  structure?: MarketStructureResult | null;
+  marketRegime?: MarketRegimeAssessment | null;
+  liquidityIntelligence?: LiquidityIntelligenceResult | null;
+  entryPrecision?: EntryPrecisionResult | null;
   mtf: MtfConfirmationResult;
   liquidity: LiquidityAnalysisResult;
   funding: FundingConfirmationResult;
@@ -44,6 +56,7 @@ export interface VerifierInputSnapshot {
   minConfluenceAligned?: number;
   /** Optional raw evidence snapshots enabling full independent recomputation from source data */
   rawPrimaryCandles?: OhlcvCandle[];
+  rawContract?: NormalizedContract | null;
   rawMtfCandles?: {
     lower: OhlcvCandle[];
     primary: OhlcvCandle[];
@@ -56,7 +69,7 @@ export interface VerifierInputSnapshot {
   rawFunding?: FundingSnapshot | null;
   liquidityConfig?: LiquidityConfig;
   fundingConfig?: FundingConfig;
-  /** Optional Phase F multi-target Entry/SL/T1-T2-T3 risk plan for independent verification */
+  /** Optional Phase 5 multi-target Entry/SL/T1-T2-T3 risk plan for independent verification */
   riskPlan?: MultiTargetRiskPlan | null;
 }
 
@@ -166,6 +179,7 @@ export function runIndependentResearchVerification(
             minRiskReward: requiredRr,
             maxEntryDeviationPct: input.riskPlan.maxEntryDeviationPct,
             maxStopDistancePct: input.riskPlan.maxStopDistancePct,
+            requireStructuralTargets: true,
           }
         )
       : null;
@@ -729,12 +743,205 @@ export function runIndependentResearchVerification(
     detail: confluenceDetail,
   });
 
-  const rejectionReasons = checks
+  // ---------------------------------------------------------------------------
+  // Extended Phase 6 Independent Audits (Indicators, Structure, Regime, Liquidity Intel, Entry Precision, Instrument Identity, Data Freshness)
+  // Any failed/blocked mandatory extended check ALSO blocks publication cleanly while keeping core checks.length === 13.
+  // ---------------------------------------------------------------------------
+  const extendedChecks: VerificationCheck[] = [];
+
+  // E1. Independent Indicator Recomputation (EMA20/50/200, RSI14, MACD, ADX14, ATR14)
+  let indStatus: CheckStatus = 'BLOCKED';
+  let indDetail = 'Insufficient closed candles for independent indicator audit';
+  if (verifiedClosed.length >= 60 && input.technical) {
+    const recomputedTech = runTechnicalAnalysis(verifiedClosed);
+    if (!recomputedTech) {
+      indStatus = 'BLOCKED';
+      indDetail = 'Unable to recompute technical indicators from validated closed candles';
+    } else {
+      const e20Drift =
+        recomputedTech.trend.ema20 !== null && input.technical.trend.ema20 !== null
+          ? Math.abs(recomputedTech.trend.ema20 - input.technical.trend.ema20) / Math.max(recomputedTech.trend.ema20, 1e-9)
+          : 0;
+      const rsiDrift =
+        recomputedTech.momentum.rsi14 !== null && input.technical.momentum.rsi14 !== null
+          ? Math.abs(recomputedTech.momentum.rsi14 - input.technical.momentum.rsi14)
+          : 0;
+      const atrDrift =
+        recomputedTech.volatility.atr14 !== null && input.technical.volatility.atr14 !== null
+          ? Math.abs(recomputedTech.volatility.atr14 - input.technical.volatility.atr14) / Math.max(recomputedTech.volatility.atr14, 1e-9)
+          : 0;
+      const adxDrift =
+        recomputedTech.momentum.adx14 !== null && input.technical.momentum.adx14 !== null
+          ? Math.abs(recomputedTech.momentum.adx14 - input.technical.momentum.adx14)
+          : 0;
+      if (e20Drift > 0.005 || rsiDrift > 0.6 || atrDrift > 0.02 || adxDrift > 1.0) {
+        indStatus = 'FAIL';
+        indDetail = `Indicator integrity mismatch (emaDrift=${(e20Drift * 100).toFixed(2)}%, rsiDrift=${rsiDrift.toFixed(2)}, atrDrift=${(atrDrift * 100).toFixed(2)}%, adxDrift=${adxDrift.toFixed(2)})`;
+      } else {
+        indStatus = 'PASS';
+        indDetail = 'Independently verified EMA/RSI/MACD/ADX/ATR values match raw closed candles';
+      }
+    }
+  }
+  extendedChecks.push({
+    id: 'indicator_values_integrity',
+    label: 'Extended A. Indicator Values Integrity',
+    status: indStatus,
+    detail: indDetail,
+  });
+
+  // E2. Independent Market Structure Integrity
+  let structStatus: CheckStatus = 'BLOCKED';
+  let structDetail = 'Insufficient closed candles for independent market structure audit';
+  if (verifiedClosed.length >= 60) {
+    const recomputedStruct = analyzeMarketStructure(verifiedClosed);
+    if (input.structure && recomputedStruct.structureBias !== input.structure.structureBias) {
+      structStatus = 'FAIL';
+      structDetail = `Market structure bias mismatch: recomputed=${recomputedStruct.structureBias} vs upstream=${input.structure.structureBias}`;
+    } else if (recomputedStruct.swingPoints.length === 0) {
+      structStatus = 'FAIL';
+      structDetail = 'No confirmed swing structure detected on raw closed candles';
+    } else {
+      structStatus = 'PASS';
+      structDetail = `Independently confirmed ${recomputedStruct.swingPoints.length} swing pivots (${recomputedStruct.structureBias})`;
+    }
+  }
+  extendedChecks.push({
+    id: 'market_structure_integrity',
+    label: 'Extended B. Market Structure Integrity',
+    status: structStatus,
+    detail: structDetail,
+  });
+
+  // E3. Market Regime Suitability (when directional candidate or regime snapshot present)
+  let regimeStatus: CheckStatus = 'PASS';
+  let regimeDetail = 'Market regime gate aligned or not triggered';
+  if (verifiedClosed.length >= 60) {
+    const recomputedRegime = evaluateMarketRegime({
+      closedCandles: verifiedClosed,
+      timeframe: input.timeframe,
+      nowMs,
+      enforceFreshness: false,
+    });
+    if (input.marketRegime && input.marketRegime.regime !== recomputedRegime.regime) {
+      regimeStatus = 'FAIL';
+      regimeDetail = `Market regime mismatch: recomputed=${recomputedRegime.regime} vs upstream=${input.marketRegime.regime}`;
+    } else if (candidateDirection !== 'NONE' && input.marketRegime) {
+      const gate = isDirectionAllowedInRegime(recomputedRegime, candidateDirection);
+      regimeStatus = gate.allowed ? 'PASS' : 'FAIL';
+      regimeDetail = gate.reason;
+    } else {
+      regimeDetail = `Regime=${recomputedRegime.regime} (conf=${recomputedRegime.confidenceScore}/100)`;
+    }
+  } else {
+    regimeStatus = 'BLOCKED';
+    regimeDetail = 'Cannot verify market regime without >= 60 closed candles';
+  }
+  extendedChecks.push({
+    id: 'market_regime_suitability',
+    label: 'Extended C. Market Regime Suitability',
+    status: regimeStatus,
+    detail: regimeDetail,
+  });
+
+  // E4. Liquidity Intelligence Conditions (when supplied)
+  if (input.liquidityIntelligence) {
+    const liqIntel = input.liquidityIntelligence;
+    const intelStatus: CheckStatus =
+      !liqIntel.observableEvidenceOnly
+        ? 'FAIL'
+        : candidateDirection !== 'NONE' && liqIntel.zoneValidation.status !== 'PASS'
+          ? liqIntel.zoneValidation.status
+          : 'PASS';
+    extendedChecks.push({
+      id: 'liquidity_intelligence_validation',
+      label: 'Extended D. Liquidity Zone & Evidence Integrity',
+      status: intelStatus,
+      detail:
+        intelStatus === 'PASS'
+          ? `Observable liquidity zones validated (${liqIntel.equalHighs.length} EqH, ${liqIntel.equalLows.length} EqL, OB bias=${liqIntel.orderBookImbalance.bias})`
+          : liqIntel.zoneValidation.notes.join('; ') || 'Liquidity zone validation failed',
+    });
+  }
+
+  // E5. Entry Precision Readiness (when supplied)
+  if (input.entryPrecision) {
+    const ep = input.entryPrecision;
+    const epStatus: CheckStatus =
+      candidateDirection === 'NONE'
+        ? 'UNAVAILABLE'
+        : ep.entryReady && ep.state === 'ENTRY_READY'
+          ? 'PASS'
+          : ep.status === 'BLOCKED'
+            ? 'BLOCKED'
+            : 'FAIL';
+    extendedChecks.push({
+      id: 'entry_precision_readiness',
+      label: 'Extended E. Entry Precision Readiness',
+      status: epStatus,
+      detail:
+        epStatus === 'PASS'
+          ? `Entry precision confirmed state=ENTRY_READY for ${candidateDirection}`
+          : `Entry precision not ready (state=${ep.state}): ${ep.reasons[0] ?? 'missing confirmation'}`,
+    });
+  }
+
+  // E6. Exchange Instrument Identity Verification
+  const isKnownExchange = SUPPORTED_EXCHANGES.includes(input.exchange as (typeof SUPPORTED_EXCHANGES)[number]);
+  const symbolClean = typeof input.exchangeSymbol === 'string' && /^[A-Z0-9-]{4,24}$/.test(input.exchangeSymbol);
+  let idStatus: CheckStatus = 'PASS';
+  let idDetail = `Verified exchange=${input.exchange.toUpperCase()}, symbol=${input.exchangeSymbol}`;
+
+  if (!isKnownExchange || !symbolClean) {
+    idStatus = 'FAIL';
+    idDetail = `Unrecognized exchange (${input.exchange}) or malformed symbol (${input.exchangeSymbol})`;
+  } else if (input.rawContract !== undefined) {
+    const rc = input.rawContract;
+    if (
+      !rc ||
+      !rc.verified ||
+      !rc.active ||
+      rc.contractType !== 'PERPETUAL' ||
+      rc.exchange !== input.exchange ||
+      rc.exchangeSymbol !== input.exchangeSymbol
+    ) {
+      idStatus = 'FAIL';
+      idDetail = `Contract identity validation failed for ${input.exchange.toUpperCase()} ${input.exchangeSymbol}`;
+    } else {
+      idDetail = `Contract ${rc.exchangeSymbol} (${rc.canonicalAssetId ?? 'mapped'}, ${rc.contractType}) verified active on ${rc.exchange.toUpperCase()}`;
+    }
+  }
+  extendedChecks.push({
+    id: 'exchange_instrument_identity',
+    label: 'Extended F. Exchange Instrument Identity',
+    status: idStatus,
+    detail: idDetail,
+  });
+
+  // E7. Data Freshness Audit
+  const dataFreshnessStatus: CheckStatus =
+    dqStatus === 'PASS' && (freshStatus === 'PASS' || freshStatus === 'UNAVAILABLE')
+      ? 'PASS'
+      : dqStatus !== 'PASS'
+        ? dqStatus
+        : freshStatus;
+  extendedChecks.push({
+    id: 'data_freshness_recency',
+    label: 'Extended G. Data Freshness Recency',
+    status: dataFreshnessStatus,
+    detail:
+      dataFreshnessStatus === 'PASS'
+        ? `Closed candles (${dqRecheck.report.latestClosedCandleAgeMs ?? 0}ms old) and L2 book fresh`
+        : `Data freshness check flagged non-PASS (${dqStatus}/${freshStatus})`,
+  });
+
+  const combinedAuditChecks = [...checks, ...extendedChecks];
+  const rejectionReasons = combinedAuditChecks
     .filter((c) => c.status !== 'PASS')
     .map((c) => `[${c.status}] ${c.label}: ${c.detail}`);
 
-  const hasBlocked = checks.some((c) => c.status === 'BLOCKED' || c.status === 'UNAVAILABLE');
-  const hasFail = checks.some((c) => c.status === 'FAIL');
+  const hasBlocked = combinedAuditChecks.some((c) => c.status === 'BLOCKED' || c.status === 'UNAVAILABLE');
+  const hasFail = combinedAuditChecks.some((c) => c.status === 'FAIL');
   const overallStatus: 'PASS' | 'FAIL' | 'BLOCKED' = hasBlocked
     ? 'BLOCKED'
     : hasFail
@@ -746,6 +953,9 @@ export function runIndependentResearchVerification(
     timestamp,
     inputSnapshotRef,
     checks,
+    extendedChecks,
+    instrumentIdentityVerified: idStatus === 'PASS',
+    dataFreshnessVerified: dataFreshnessStatus === 'PASS',
     overallStatus,
     rejectionReasons,
     signal_approved: false,

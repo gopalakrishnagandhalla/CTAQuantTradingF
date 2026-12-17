@@ -55,6 +55,8 @@ import type {
   WorkerStatusSnapshot,
 } from '../types/market.ts';
 
+import { auth } from '../lib/firebase.ts';
+
 function normalizeBaseUrl(rawBase: string): string {
   const trimmed = (rawBase || '/api').trim().replace(/\/+$/, '');
   return trimmed.startsWith('/') || trimmed.startsWith('http://') || trimmed.startsWith('https://')
@@ -62,12 +64,25 @@ function normalizeBaseUrl(rawBase: string): string {
     : '/api';
 }
 
+async function getBearerAuthHeaders(): Promise<Record<string, string>> {
+  try {
+    const user = auth?.currentUser;
+    if (!user) return {};
+    const token = await user.getIdToken();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  } catch {
+    return {};
+  }
+}
+
 async function apiRequest<T>(baseUrl: string, path: string, init?: RequestInit): Promise<T> {
   const url = `${normalizeBaseUrl(baseUrl)}${path}`;
+  const authHeaders = await getBearerAuthHeaders();
   const res = await fetch(url, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...authHeaders,
       ...(init?.headers ?? {}),
     },
   });

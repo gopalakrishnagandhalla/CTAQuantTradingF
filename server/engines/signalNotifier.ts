@@ -18,6 +18,7 @@ import type {
 import { fetchCandlesForExchange } from '../providers/index.ts';
 import { redactSensitiveTokens, safeFetchJson } from '../providers/http.ts';
 import { realtimeEventBus } from '../realtime/eventBus.ts';
+import { atomicWriteJsonFile } from '../storage/fileMutex.ts';
 import {
   ALL_SIGNAL_ALERT_EVENTS,
   DEFAULT_AUTO_SIGNAL_CONFIG,
@@ -103,16 +104,9 @@ function readStore(): PersistedSignalNotificationsStore {
 }
 
 function writeStore(store: PersistedSignalNotificationsStore): void {
-  const filePath = getStorePath();
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
   store.notifications = store.notifications.slice(0, MAX_SIGNAL_NOTIFICATIONS);
   store.updatedAt = new Date().toISOString();
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteJsonFile(getStorePath(), store, true);
 }
 
 function emitNotificationRealtime(
@@ -222,7 +216,7 @@ export function formatProfessionalSignalPost(
     `<b>${escapeTelegramHtml(sig.canonicalAssetId)}/USDT · ${escapeTelegramHtml(sig.direction)} · ${escapeTelegramHtml(sig.timeframe.toUpperCase())}</b>`,
     `━━━━━━━━━━━━━━━━━━━━━━`,
     `🏛 <b>Venue:</b> <code>${escapeTelegramHtml(sig.preferredExchange.toUpperCase())}</code> (${escapeTelegramHtml(sig.preferredSymbol)})`,
-    `✅ <b>Verifier:</b> 13/13 PASS · <code>${escapeTelegramHtml(sig.verificationId)}</code>`,
+    `✅ <b>Verifier:</b> PASS · <code>${escapeTelegramHtml(sig.verificationId)}</code>${sig.researchMeta?.marketRegime ? ` · <i>${escapeTelegramHtml(sig.researchMeta.marketRegime)}</i>` : ''}`,
     ``,
     `📍 <b>Entry Zone:</b> <code>${formatChartPrice(sig.entryZoneLow)} – ${formatChartPrice(sig.entryZoneHigh)}</code>`,
     `📌 <b>Ref Entry:</b> <code>${formatChartPrice(sig.referenceEntry)}</code>`,
@@ -924,6 +918,40 @@ export async function retrySignalNotification(
   writeStore(store);
   emitNotificationRealtime(updated, store.notifications);
   return updated;
+}
+
+export async function retryFailedSignalNotifications(options?: {
+  maxAttempts?: number;
+  maxBatch?: number;
+  minRetryDelayMs?: number;
+  nowMs?: number;
+}): Promise<{ retried: number; delivered: number }> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const maxAttempts = options?.maxAttempts ?? 3;
+  const maxBatch = options?.maxBatch ?? 5;
+  const minDelayMs = options?.minRetryDelayMs ?? 30_000;
+  if (!isTelegramTransportReady()) return { retried: 0, delivered: 0 };
+
+  const store = readStore();
+  const candidates = store.notifications
+    .filter((n) => {
+      if (n.deliveryChannel !== 'TELEGRAM' || n.deliveryStatus !== 'FAILED') return false;
+      if ((n.attempts ?? 0) >= maxAttempts) return false;
+      const lastMs = n.lastAttemptAt ? Date.parse(n.lastAttemptAt) : Date.parse(n.createdAt);
+      return !Number.isFinite(lastMs) || nowMs - lastMs >= minDelayMs;
+    })
+    .slice(0, maxBatch);
+
+  let retried = 0;
+  let delivered = 0;
+  for (const item of candidates) {
+    const res = await retrySignalNotification(item.notificationId, nowMs);
+    if (res) {
+      retried += 1;
+      if (res.deliveryStatus === 'DELIVERED') delivered += 1;
+    }
+  }
+  return { retried, delivered };
 }
 
 function buildSummary(notifications: SignalNotificationRecord[]): SignalNotificationsSummary {

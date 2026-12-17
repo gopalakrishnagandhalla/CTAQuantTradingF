@@ -14,15 +14,14 @@ function buildFactor(params: {
   direction: DirectionalBias | 'UNAVAILABLE';
   candidateDirection: CandidateDirection;
   available: boolean;
-  volumeSupportsBoth?: boolean;
 }): ConfluenceFactor {
-  const { id, label, observedValue, direction, candidateDirection, available, volumeSupportsBoth } = params;
-  const bullishAligned = volumeSupportsBoth ? available && direction === 'BULLISH' : direction === 'BULLISH';
-  const bearishAligned = volumeSupportsBoth ? available && direction === 'BULLISH' : direction === 'BEARISH';
+  const { id, label, observedValue, direction, candidateDirection, available } = params;
+  const bullishAligned = available && direction === 'BULLISH';
+  const bearishAligned = available && direction === 'BEARISH';
 
   let conflict = false;
   if (available && candidateDirection === 'LONG' && direction === 'BEARISH') conflict = true;
-  if (available && candidateDirection === 'SHORT' && direction === 'BULLISH' && !volumeSupportsBoth) conflict = true;
+  if (available && candidateDirection === 'SHORT' && direction === 'BULLISH') conflict = true;
 
   return {
     id,

@@ -210,7 +210,7 @@ service cloud.firestore {
         && data.publishedAt is string && data.publishedAt.size() >= 10 && data.publishedAt.size() <= 40
         && data.signal_approved == false
         && data.execution_enabled == false
-        && data.signalData is map && data.signalData.keys().size() <= 48
+        && data.signalData is map && data.signalData.keys().size() <= 56
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;

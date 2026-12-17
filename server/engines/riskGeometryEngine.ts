@@ -2,15 +2,20 @@ import type {
   AutoSignalRiskConfig,
   CandidateDirection,
   CheckStatus,
+  LiquidityIntelligenceResult,
   MarketStructureResult,
   MultiTargetLevel,
   MultiTargetRiskChecks,
   MultiTargetRiskPlan,
   OhlcvCandle,
+  PortfolioExposureSummary,
+  PositionSizingPlan,
+  PublishedResearchSignal,
   RiskTargetBasis,
   TechnicalAnalysisResult,
 } from '../../src/types/market.ts';
 import { DEFAULT_AUTO_SIGNAL_CONFIG } from '../storage/signalConfigStore.ts';
+import { computeAtrSeries } from './indicators.ts';
 import {
   MAX_RISK_REWARD_REFERENCE,
   MIN_RISK_REWARD_REFERENCE,
@@ -21,10 +26,12 @@ export interface MultiTargetRiskPlanInput {
   direction: CandidateDirection;
   technical: TechnicalAnalysisResult | null;
   structure: MarketStructureResult | null;
+  liquidityIntelligence?: LiquidityIntelligenceResult | null;
   closedCandles?: OhlcvCandle[];
   /** Live mid-price / venue quote to check maxEntryDeviationPct; defaults to latest closed candle */
   currentMarketPrice?: number | null;
   riskConfig?: Partial<AutoSignalRiskConfig>;
+  activeSignals?: PublishedResearchSignal[];
   nowMs?: number;
 }
 
@@ -40,6 +47,7 @@ export interface MultiTargetValidationResult {
 
 interface StructuralPriceCandidate {
   price: number;
+  basis: RiskTargetBasis;
   label: string;
 }
 
@@ -55,14 +63,7 @@ function roundPrice(v: number): number {
   return Number(v.toFixed(priceDecimals(v)));
 }
 
-function roundPriceAwayFromEntry(v: number, direction: 'LONG' | 'SHORT'): number {
-  if (!Number.isFinite(v)) return v;
-  const decimals = priceDecimals(v);
-  const scale = 10 ** decimals;
-  return direction === 'LONG' ? Math.ceil(v * scale) / scale : Math.floor(v * scale) / scale;
-}
-
-function resolveRiskConfig(overrides?: Partial<AutoSignalRiskConfig>): AutoSignalRiskConfig {
+function resolveRiskConfig(overrides?: Partial<AutoSignalRiskConfig>): Required<AutoSignalRiskConfig> {
   const def = DEFAULT_AUTO_SIGNAL_CONFIG.risk;
   return {
     minRiskReward: overrides?.minRiskReward ?? def.minRiskReward,
@@ -70,10 +71,15 @@ function resolveRiskConfig(overrides?: Partial<AutoSignalRiskConfig>): AutoSigna
     maxStopDistancePct: overrides?.maxStopDistancePct ?? def.maxStopDistancePct,
     signalExpiryMinutes: overrides?.signalExpiryMinutes ?? def.signalExpiryMinutes,
     cooldownMinutes: overrides?.cooldownMinutes ?? def.cooldownMinutes,
+    accountCapitalUsdt: overrides?.accountCapitalUsdt ?? def.accountCapitalUsdt ?? 10000,
+    riskPerTradePct: overrides?.riskPerTradePct ?? def.riskPerTradePct ?? 1.0,
+    maxPortfolioExposurePct: overrides?.maxPortfolioExposurePct ?? def.maxPortfolioExposurePct ?? 5.0,
+    maxConcurrentSignals: overrides?.maxConcurrentSignals ?? def.maxConcurrentSignals ?? 5,
+    requireStructuralTargets: overrides?.requireStructuralTargets ?? def.requireStructuralTargets ?? true,
   };
 }
 
-function isValidRiskConfig(cfg: AutoSignalRiskConfig): string[] {
+function isValidRiskConfig(cfg: Required<AutoSignalRiskConfig>): string[] {
   const errors: string[] = [];
   if (
     !Number.isFinite(cfg.minRiskReward) ||
@@ -97,32 +103,253 @@ function isValidRiskConfig(cfg: AutoSignalRiskConfig): string[] {
   ) {
     errors.push(`signalExpiryMinutes (${cfg.signalExpiryMinutes}) must be between 15 and 10080`);
   }
+  if (!Number.isFinite(cfg.accountCapitalUsdt) || cfg.accountCapitalUsdt <= 0) {
+    errors.push('accountCapitalUsdt must be positive');
+  }
+  if (!Number.isFinite(cfg.riskPerTradePct) || cfg.riskPerTradePct <= 0 || cfg.riskPerTradePct > 10) {
+    errors.push('riskPerTradePct must be between 0% and 10%');
+  }
+  if (
+    !Number.isFinite(cfg.maxPortfolioExposurePct) ||
+    cfg.maxPortfolioExposurePct <= 0 ||
+    cfg.maxPortfolioExposurePct > 50
+  ) {
+    errors.push('maxPortfolioExposurePct must be between 0% and 50%');
+  }
   return errors;
+}
+
+export function evaluatePortfolioExposure(params: {
+  activeSignals?: PublishedResearchSignal[];
+  accountCapitalUsdt?: number;
+  riskPerTradePct?: number;
+  maxPortfolioExposurePct?: number;
+  maxConcurrentSignals?: number;
+}): PortfolioExposureSummary {
+  const def = DEFAULT_AUTO_SIGNAL_CONFIG.risk;
+  const accountCapitalUsdt = params.accountCapitalUsdt ?? def.accountCapitalUsdt ?? 10000;
+  const riskPerTradePct = params.riskPerTradePct ?? def.riskPerTradePct ?? 1.0;
+  const maxPortfolioExposurePct = params.maxPortfolioExposurePct ?? def.maxPortfolioExposurePct ?? 5.0;
+  const maxConcurrentSignals = params.maxConcurrentSignals ?? def.maxConcurrentSignals ?? 5;
+  const active = params.activeSignals ?? [];
+
+  const activeCount = active.length;
+  const currentRiskExposurePct = active.reduce((acc, sig) => {
+    const pct = sig.researchMeta?.riskPerTradePct ?? riskPerTradePct;
+    return acc + pct;
+  }, 0);
+
+  const currentNotionalExposurePct = active.reduce((acc, sig) => {
+    const posUsdt =
+      sig.researchMeta?.recommendedPositionUsdt ??
+      (sig.stopDistancePct > 0
+        ? (accountCapitalUsdt * ((sig.researchMeta?.riskPerTradePct ?? riskPerTradePct) / 100)) /
+          (sig.stopDistancePct / 100)
+        : 0);
+    return acc + (accountCapitalUsdt > 0 ? (posUsdt / accountCapitalUsdt) * 100 : 0);
+  }, 0);
+
+  const blockingReasons: string[] = [];
+  if (activeCount >= maxConcurrentSignals) {
+    blockingReasons.push(
+      `Concurrent active signals (${activeCount}) reached maximum portfolio limit (${maxConcurrentSignals})`
+    );
+  }
+  if (currentRiskExposurePct + riskPerTradePct > maxPortfolioExposurePct + 1e-6) {
+    blockingReasons.push(
+      `Adding ${riskPerTradePct.toFixed(2)}% trade risk would exceed max portfolio risk exposure (${maxPortfolioExposurePct.toFixed(2)}%, active=${currentRiskExposurePct.toFixed(2)}%)`
+    );
+  }
+
+  return {
+    accountCapitalUsdt,
+    activeSignalsCount: activeCount,
+    maxConcurrentSignals,
+    currentRiskExposurePct: Number(currentRiskExposurePct.toFixed(3)),
+    maxPortfolioExposurePct,
+    currentNotionalExposurePct: Number(currentNotionalExposurePct.toFixed(2)),
+    remainingRiskBudgetPct: Number(Math.max(0, maxPortfolioExposurePct - currentRiskExposurePct).toFixed(3)),
+    canOpenNewSignal: blockingReasons.length === 0,
+    blockingReasons,
+  };
+}
+
+export function computePositionSizing(params: {
+  entryPrice: number;
+  stopLossPrice: number;
+  accountCapitalUsdt?: number;
+  riskPerTradePct?: number;
+  maxPortfolioExposurePct?: number;
+  maxConcurrentSignals?: number;
+  activeSignals?: PublishedResearchSignal[];
+}): PositionSizingPlan {
+  const def = DEFAULT_AUTO_SIGNAL_CONFIG.risk;
+  const accountCapitalUsdt = params.accountCapitalUsdt ?? def.accountCapitalUsdt ?? 10000;
+  const riskPerTradePct = params.riskPerTradePct ?? def.riskPerTradePct ?? 1.0;
+  const maxPortfolioExposurePct = params.maxPortfolioExposurePct ?? def.maxPortfolioExposurePct ?? 5.0;
+  const maxConcurrentSignals = params.maxConcurrentSignals ?? def.maxConcurrentSignals ?? 5;
+
+  const stopFraction = Math.abs(params.entryPrice - params.stopLossPrice) / Math.max(params.entryPrice, 1e-9);
+  const riskAmountUsdt = accountCapitalUsdt * (riskPerTradePct / 100);
+  const recommendedPositionUsdt = stopFraction > 0 ? riskAmountUsdt / stopFraction : 0;
+  const recommendedBaseQty = params.entryPrice > 0 ? recommendedPositionUsdt / params.entryPrice : 0;
+  const effectiveLeverage = accountCapitalUsdt > 0 ? recommendedPositionUsdt / accountCapitalUsdt : 0;
+
+  const exposure = evaluatePortfolioExposure({
+    activeSignals: params.activeSignals,
+    accountCapitalUsdt,
+    riskPerTradePct,
+    maxPortfolioExposurePct,
+    maxConcurrentSignals,
+  });
+
+  const portfolioExposureAfterPct = Number((exposure.currentRiskExposurePct + riskPerTradePct).toFixed(3));
+  const withinExposureCap =
+    exposure.activeSignalsCount < maxConcurrentSignals &&
+    portfolioExposureAfterPct <= maxPortfolioExposurePct + 1e-6;
+
+  return {
+    accountCapitalUsdt: Number(accountCapitalUsdt.toFixed(2)),
+    riskPerTradePct: Number(riskPerTradePct.toFixed(3)),
+    riskAmountUsdt: Number(riskAmountUsdt.toFixed(2)),
+    recommendedPositionUsdt: Number(recommendedPositionUsdt.toFixed(2)),
+    recommendedBaseQty: Number(recommendedBaseQty.toFixed(6)),
+    effectiveLeverage: Number(effectiveLeverage.toFixed(3)),
+    portfolioExposureAfterPct,
+    maxPortfolioExposurePct,
+    withinExposureCap,
+    activeSignalsCount: exposure.activeSignalsCount,
+    maxConcurrentSignals,
+  };
+}
+
+/**
+ * Measures genuine recent swing-to-swing impulse amplitudes on the chart.
+ * Used exclusively to derive historical Fibonacci impulse extensions — NEVER uses risk * targetRR.
+ */
+function measureHistoricalImpulseAmplitude(
+  direction: 'LONG' | 'SHORT',
+  structure: MarketStructureResult
+): { amplitude: number; label: string } | null {
+  const ordered = [...structure.swingPoints].sort((a, b) => a.index - b.index);
+  const legs: number[] = [];
+
+  for (let i = 1; i < ordered.length; i += 1) {
+    const prev = ordered[i - 1];
+    const curr = ordered[i];
+    if (direction === 'LONG' && prev.type === 'LOW' && curr.type === 'HIGH' && curr.price > prev.price) {
+      legs.push(curr.price - prev.price);
+    } else if (direction === 'SHORT' && prev.type === 'HIGH' && curr.type === 'LOW' && prev.price > curr.price) {
+      legs.push(prev.price - curr.price);
+    }
+  }
+
+  if (legs.length === 0 && structure.recentSwingHigh && structure.recentSwingLow) {
+    const span = Math.abs(structure.recentSwingHigh.price - structure.recentSwingLow.price);
+    if (span > 0) legs.push(span);
+  }
+
+  if (legs.length === 0) return null;
+  const recentLegs = legs.slice(-4).sort((a, b) => a - b);
+  const medianLeg = recentLegs[Math.floor(recentLegs.length / 2)];
+  if (!Number.isFinite(medianLeg) || medianLeg <= 0) return null;
+
+  return {
+    amplitude: medianLeg,
+    label: `Measured ${direction === 'LONG' ? 'bullish' : 'bearish'} swing leg (${roundPrice(medianLeg)})`,
+  };
 }
 
 function collectStructuralTargetCandidates(
   direction: 'LONG' | 'SHORT',
   entry: number,
-  structure: MarketStructureResult
+  structure: MarketStructureResult,
+  liquidityIntelligence?: LiquidityIntelligenceResult | null
 ): StructuralPriceCandidate[] {
   const out: StructuralPriceCandidate[] = [];
 
   for (const sp of structure.swingPoints) {
     if (direction === 'LONG' && sp.type === 'HIGH' && sp.price > entry) {
-      out.push({ price: sp.price, label: `Confirmed swing high (${sp.label}) @ ${roundPrice(sp.price)}` });
+      out.push({
+        price: sp.price,
+        basis: 'STRUCTURAL_CONFLUENCE',
+        label: `Confirmed swing high (${sp.label}) @ ${roundPrice(sp.price)}`,
+      });
     } else if (direction === 'SHORT' && sp.type === 'LOW' && sp.price < entry && sp.price > 0) {
-      out.push({ price: sp.price, label: `Confirmed swing low (${sp.label}) @ ${roundPrice(sp.price)}` });
+      out.push({
+        price: sp.price,
+        basis: 'STRUCTURAL_CONFLUENCE',
+        label: `Confirmed swing low (${sp.label}) @ ${roundPrice(sp.price)}`,
+      });
     }
   }
 
   for (const obs of structure.liquidityObservations) {
     if (direction === 'LONG' && (obs.type === 'EQUAL_HIGHS' || obs.type === 'RESISTANCE_ZONE')) {
       if (obs.priceHigh > entry) {
-        out.push({ price: obs.priceHigh, label: `${obs.type} @ ${roundPrice(obs.priceHigh)}` });
+        out.push({
+          price: obs.priceHigh,
+          basis: 'STRUCTURAL_LIQUIDITY_POOL',
+          label: `${obs.type} @ ${roundPrice(obs.priceHigh)}`,
+        });
       }
     } else if (direction === 'SHORT' && (obs.type === 'EQUAL_LOWS' || obs.type === 'SUPPORT_ZONE')) {
       if (obs.priceLow < entry && obs.priceLow > 0) {
-        out.push({ price: obs.priceLow, label: `${obs.type} @ ${roundPrice(obs.priceLow)}` });
+        out.push({
+          price: obs.priceLow,
+          basis: 'STRUCTURAL_LIQUIDITY_POOL',
+          label: `${obs.type} @ ${roundPrice(obs.priceLow)}`,
+        });
+      }
+    }
+  }
+
+  if (liquidityIntelligence) {
+    const pools =
+      direction === 'LONG'
+        ? liquidityIntelligence.buySideLiquidity
+        : liquidityIntelligence.sellSideLiquidity;
+    for (const pool of pools) {
+      if (!pool.swept && ((direction === 'LONG' && pool.referencePrice > entry) || (direction === 'SHORT' && pool.referencePrice < entry && pool.referencePrice > 0))) {
+        out.push({
+          price: pool.referencePrice,
+          basis: 'STRUCTURAL_LIQUIDITY_POOL',
+          label: `${pool.kind} (${pool.side}) @ ${roundPrice(pool.referencePrice)}`,
+        });
+      }
+    }
+  }
+
+  for (const fvg of structure.fairValueGaps) {
+    if (fvg.status === 'INVALIDATED' || fvg.status === 'MITIGATED') continue;
+    if (direction === 'LONG' && fvg.direction === 'BEARISH' && fvg.low > entry) {
+      out.push({
+        price: fvg.low,
+        basis: 'STRUCTURAL_FVG',
+        label: `Unmitigated Bearish FVG @ ${roundPrice(fvg.low)}`,
+      });
+    } else if (direction === 'SHORT' && fvg.direction === 'BULLISH' && fvg.high < entry && fvg.high > 0) {
+      out.push({
+        price: fvg.high,
+        basis: 'STRUCTURAL_FVG',
+        label: `Unmitigated Bullish FVG @ ${roundPrice(fvg.high)}`,
+      });
+    }
+  }
+
+  // Also include genuine measured impulse swing Fibonacci extensions (derived ONLY from historical impulse waves)
+  const impulse = measureHistoricalImpulseAmplitude(direction, structure);
+  if (impulse) {
+    const sign = direction === 'LONG' ? 1 : -1;
+    const fibMults = [0.382, 0.5, 0.618, 0.786, 1.0, 1.272, 1.618, 2.0, 2.618, 3.618];
+    for (const mult of fibMults) {
+      const targetPrice = entry + sign * impulse.amplitude * mult;
+      if (targetPrice > 0) {
+        out.push({
+          price: targetPrice,
+          basis: 'MEASURED_SWING_EXTENSION',
+          label: `${mult}x ${impulse.label}`,
+        });
       }
     }
   }
@@ -131,69 +358,66 @@ function collectStructuralTargetCandidates(
 }
 
 /**
- * Finds the nearest real structural level within ±15% of the projected R-multiple distance
- * that respects strict monotonic lower/upper bounds. Never fabricates structure.
+ * Selects a genuine structural target inside [minAllowedRr, maxAllowedRr].
+ * Strictly refuses artificial target stretching: if no genuine structural candidate or measured
+ * historical swing extension satisfies the bound, returns null so the caller rejects the trade.
  */
-function findConfluentStructuralTarget(params: {
+function selectGenuineStructuralTarget(params: {
   direction: 'LONG' | 'SHORT';
   entry: number;
   risk: number;
-  projectedPrice: number;
-  projectedRr: number;
   minAllowedRr: number;
   maxAllowedRr: number;
+  preferredMidRr: number;
   candidates: StructuralPriceCandidate[];
-}): { price: number; rrMultiple: number; basis: RiskTargetBasis; structuralRef: string | null } {
-  const { direction, entry, risk, projectedPrice, projectedRr, minAllowedRr, maxAllowedRr, candidates } = params;
-  const maxDriftPrice = Math.abs(projectedPrice - entry) * 0.15;
+}): { price: number; rrMultiple: number; basis: RiskTargetBasis; structuralRef: string } | null {
+  const { direction, entry, risk, minAllowedRr, maxAllowedRr, preferredMidRr, candidates } = params;
 
-  let best: StructuralPriceCandidate | null = null;
-  let bestDiff = Infinity;
+  const matching: Array<StructuralPriceCandidate & { rr: number; priority: number }> = [];
 
   for (const cand of candidates) {
-    const candRr =
-      direction === 'LONG' ? (cand.price - entry) / risk : (entry - cand.price) / risk;
-    if (candRr < minAllowedRr || candRr > maxAllowedRr) continue;
     if (cand.price <= 0) continue;
+    const rr = direction === 'LONG' ? (cand.price - entry) / risk : (entry - cand.price) / risk;
+    if (rr < minAllowedRr - 1e-4 || rr > maxAllowedRr + 1e-4) continue;
 
-    const diff = Math.abs(cand.price - projectedPrice);
-    if (diff <= maxDriftPrice && diff < bestDiff) {
-      best = cand;
-      bestDiff = diff;
-    }
+    // Prioritize direct chart swings/liquidity/FVGs over measured impulse extensions
+    const priority =
+      cand.basis === 'STRUCTURAL_CONFLUENCE'
+        ? 0
+        : cand.basis === 'STRUCTURAL_LIQUIDITY_POOL'
+          ? 1
+          : cand.basis === 'STRUCTURAL_FVG'
+            ? 2
+            : cand.basis === 'STRUCTURAL_SWING'
+              ? 3
+              : 4;
+    matching.push({ ...cand, rr, priority });
   }
 
-  if (best) {
-    const exactPrice = roundPrice(best.price);
-    const exactRr =
-      direction === 'LONG' ? (exactPrice - entry) / risk : (entry - exactPrice) / risk;
-    return {
-      price: exactPrice,
-      rrMultiple: Number(exactRr.toFixed(3)),
-      basis: 'STRUCTURAL_CONFLUENCE',
-      structuralRef: best.label,
-    };
-  }
+  if (matching.length === 0) return null;
 
-  const cleanPrice =
-    projectedRr >= minAllowedRr
-      ? roundPriceAwayFromEntry(projectedPrice, direction)
-      : roundPrice(projectedPrice);
+  matching.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    return Math.abs(a.rr - preferredMidRr) - Math.abs(b.rr - preferredMidRr);
+  });
+
+  const best = matching[0];
+  const exactPrice = roundPrice(best.price);
   const exactRr =
-    direction === 'LONG' ? (cleanPrice - entry) / risk : (entry - cleanPrice) / risk;
+    direction === 'LONG' ? (exactPrice - entry) / risk : (entry - exactPrice) / risk;
+
   return {
-    price: cleanPrice,
+    price: exactPrice,
     rrMultiple: Number(exactRr.toFixed(3)),
-    basis: 'RISK_MULTIPLE_PROJECTION',
-    structuralRef: null,
+    basis: best.basis,
+    structuralRef: best.label,
   };
 }
 
 /**
- * Pure deterministic independent validator for a Phase F MultiTargetRiskPlan.
+ * Pure deterministic independent validator for a Phase 5 MultiTargetRiskPlan.
  * Recomputes ordering, entry zone bounds, live entry deviation, stop distance %,
- * monotonic T1/T2/T3 target ladder, and primary R:R against configured limits.
- * Shared by buildMultiTargetRiskPlan and the Independent Research Verifier.
+ * monotonic T1/T2/T3 target ladder, genuine structural target provenance, and primary R:R.
  */
 export function validateMultiTargetRiskGeometry(
   plan: {
@@ -210,6 +434,7 @@ export function validateMultiTargetRiskGeometry(
     minRiskReward: number;
     maxEntryDeviationPct: number;
     maxStopDistancePct: number;
+    requireStructuralTargets?: boolean;
   }
 ): MultiTargetValidationResult {
   const reasons: string[] = [];
@@ -349,7 +574,7 @@ export function validateMultiTargetRiskGeometry(
     }
   }
 
-  // 4. Target 1-2-3 Ladder Strict Ordering & Monotonicity Check
+  // 4. Target 1-2-3 Ladder Strict Ordering & Structural Integrity Check
   let targetLadder: CheckStatus = 'PASS';
   let riskReward: CheckStatus = 'PASS';
   let recomputedPrimaryRr: number | null = null;
@@ -361,7 +586,7 @@ export function validateMultiTargetRiskGeometry(
   if (targets.length !== 3 || !t1 || !t2 || !t3) {
     targetLadder = 'FAIL';
     riskReward = 'UNAVAILABLE';
-    reasons.push(`Multi-target ladder requires exactly 3 targets (T1, T2, T3); found ${targets.length}`);
+    reasons.push(`Multi-target ladder requires exactly 3 structural targets (T1, T2, T3); found ${targets.length}`);
   } else if (
     !Number.isFinite(t1.price) ||
     !Number.isFinite(t2.price) ||
@@ -375,6 +600,9 @@ export function validateMultiTargetRiskGeometry(
     reasons.push(
       `All target prices must be strictly positive finite numbers (T1=${t1.price}, T2=${t2.price}, T3=${t3.price})`
     );
+  } else if (thresholds.requireStructuralTargets && targets.some((t) => t.basis === 'RISK_MULTIPLE_PROJECTION')) {
+    targetLadder = 'FAIL';
+    reasons.push('Targets rely on artificial R-multiple stretching without genuine structural evidence');
   } else if (entry !== null && stop !== null && stopGeometry === 'PASS') {
     const ordered =
       direction === 'LONG'
@@ -390,7 +618,6 @@ export function validateMultiTargetRiskGeometry(
       );
     }
 
-    // Recompute exact R:R against primary target T3 using shared Phase 4 validator
     const baseValidation = validateRiskGeometryAndReward({
       direction,
       referenceEntry: entry,
@@ -413,7 +640,6 @@ export function validateMultiTargetRiskGeometry(
       );
     }
 
-    // Detect tampered reported R:R on individual targets
     if (
       Math.abs(rr1 - t1.rrMultiple) > 0.05 ||
       Math.abs(rr2 - t2.rrMultiple) > 0.05 ||
@@ -464,7 +690,7 @@ export function validateMultiTargetRiskGeometry(
 function emptyPlan(params: {
   direction: CandidateDirection;
   status: CheckStatus;
-  cfg: AutoSignalRiskConfig;
+  cfg: Required<AutoSignalRiskConfig>;
   evaluatedAt: string;
   currentMarketPrice: number | null;
   checks: MultiTargetRiskChecks;
@@ -495,6 +721,7 @@ function emptyPlan(params: {
     signalExpiryMinutes: params.cfg.signalExpiryMinutes,
     expiresAt: null,
     checks: params.checks,
+    structuralTargetsOnly: true,
     rationale: [],
     invalidationConditions: [],
     rejectionReasons: params.rejectionReasons ?? [],
@@ -506,18 +733,10 @@ function emptyPlan(params: {
 }
 
 /**
- * Phase F: Upgraded Deterministic Entry / Stop-Loss / Target 1-2-3 Engine.
- *
- * Computes:
- *  - Reference entry, bounded Entry Zone [low, high], deterministic entry trigger rule
- *  - Live entry deviation check against maxEntryDeviationPct
- *  - Swing-anchored structural invalidation & 0.25 ATR stop-loss buffer
- *  - Stop distance check against maxStopDistancePct
- *  - Strict 3-level Target Ladder (T1, T2, T3) with optional structural confluence snapping
- *  - Independent verification via validateMultiTargetRiskGeometry
- *
- * Missing data or invalid geometry always fails closed.
- * Never sets signal_approved = true or execution_enabled = true.
+ * Phase 5: Advanced Structural Risk & Portfolio Exposure Engine.
+ * - Confirmed swing-based SL + volatility-adjusted ATR buffer + liquidity-aware placement
+ * - Structural T1 / T2 / T3 targets strictly from chart/liquidity/FVG/measured impulse evidence (never stretched)
+ * - Position sizing & portfolio exposure caps
  */
 export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): MultiTargetRiskPlan {
   const nowMs = input.nowMs ?? Date.now();
@@ -612,7 +831,6 @@ export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): Multi
     });
   }
 
-  // Structural invalidation anchor (strictly confirmed swing low for LONG, swing high for SHORT)
   const anchorSwing = direction === 'LONG' ? structure.recentSwingLow : structure.recentSwingHigh;
   if (!anchorSwing || !Number.isFinite(anchorSwing.price) || anchorSwing.price <= 0) {
     return emptyPlan({
@@ -637,9 +855,42 @@ export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): Multi
     });
   }
 
-  const invalidationPrice = roundPrice(anchorSwing.price);
+  // Volatility-adjusted stop buffer (widens slightly during high ATR percentile regimes)
+  let atrBufferMult = 0.25;
+  if (input.closedCandles && input.closedCandles.length >= 40) {
+    const closed = input.closedCandles.filter((c) => c.isClosed);
+    const atrSeries = computeAtrSeries(closed, 14).filter((v): v is number => v !== null);
+    if (atrSeries.length >= 15) {
+      const rank = atrSeries.filter((a) => a <= atr).length / atrSeries.length;
+      if (rank >= 0.85) atrBufferMult = 0.35;
+    }
+  }
+
+  // Liquidity-aware structural anchor: protect stop beyond nearby equal-low/high or recent sweep extreme when within 0.5 ATR
+  let invalidationBase = anchorSwing.price;
+  let invalidationRef = `Confirmed ${anchorSwing.label} @ ${roundPrice(anchorSwing.price)}`;
+  if (input.liquidityIntelligence) {
+    const matchingSweep = [...input.liquidityIntelligence.sweeps]
+      .reverse()
+      .find((s) => (direction === 'LONG' ? s.side === 'SELL_SIDE' : s.side === 'BUY_SIDE') && s.reclaimed);
+
+    if (matchingSweep) {
+      const sweepDiff = Math.abs(matchingSweep.wickExtreme - anchorSwing.price);
+      if (sweepDiff <= atr * 0.65) {
+        if (direction === 'LONG' && matchingSweep.wickExtreme < invalidationBase && matchingSweep.wickExtreme > 0) {
+          invalidationBase = matchingSweep.wickExtreme;
+          invalidationRef = `Reclaimed SSL sweep extreme @ ${roundPrice(invalidationBase)}`;
+        } else if (direction === 'SHORT' && matchingSweep.wickExtreme > invalidationBase) {
+          invalidationBase = matchingSweep.wickExtreme;
+          invalidationRef = `Reclaimed BSL sweep extreme @ ${roundPrice(invalidationBase)}`;
+        }
+      }
+    }
+  }
+
+  const invalidationPrice = roundPrice(invalidationBase);
   const stopLossReference = roundPrice(
-    direction === 'LONG' ? invalidationPrice - 0.25 * atr : invalidationPrice + 0.25 * atr
+    direction === 'LONG' ? invalidationPrice - atrBufferMult * atr : invalidationPrice + atrBufferMult * atr
   );
   const referenceEntry = roundPrice(entry);
 
@@ -689,52 +940,124 @@ export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): Multi
     });
   }
 
-  // Deterministic Target 1, Target 2, Target 3 R-multiples scaled monotonically to minRiskReward
+  // Compute Portfolio Exposure & Position Sizing
+  const positionSizing = computePositionSizing({
+    entryPrice: referenceEntry,
+    stopLossPrice: stopLossReference,
+    accountCapitalUsdt: cfg.accountCapitalUsdt,
+    riskPerTradePct: cfg.riskPerTradePct,
+    maxPortfolioExposurePct: cfg.maxPortfolioExposurePct,
+    maxConcurrentSignals: cfg.maxConcurrentSignals,
+    activeSignals: input.activeSignals,
+  });
+
+  // Collect ONLY genuine structural targets (swings, liquidity pools, FVGs, and verified historical swing impulse extensions)
+  const structuralCandidates = collectStructuralTargetCandidates(
+    direction,
+    referenceEntry,
+    structure,
+    input.liquidityIntelligence
+  );
+
   const reqRr = cfg.minRiskReward;
-  const t1BaseRr = Number(Math.max(0.5, Math.min(reqRr * 0.5, reqRr - 0.5)).toFixed(3));
-  const t2BaseRr = Number(Math.max(t1BaseRr + 0.25, Math.min(reqRr * 0.75, reqRr - 0.25)).toFixed(3));
-  const t3BaseRr = Number(reqRr.toFixed(3));
+  const t1TargetPref = Number(Math.max(0.6, reqRr * 0.5).toFixed(3));
+  const t2TargetPref = Number(Math.max(t1TargetPref + 0.4, reqRr * 0.75).toFixed(3));
 
-  const structuralCandidates = collectStructuralTargetCandidates(direction, referenceEntry, structure);
-  const sign = direction === 'LONG' ? 1 : -1;
-
-  const t1Raw = findConfluentStructuralTarget({
+  const t1Raw = selectGenuineStructuralTarget({
     direction,
     entry: referenceEntry,
     risk: riskDistance,
-    projectedPrice: referenceEntry + sign * riskDistance * t1BaseRr,
-    projectedRr: t1BaseRr,
-    minAllowedRr: Math.max(0.4, t1BaseRr * 0.85),
-    maxAllowedRr: t2BaseRr - 0.15,
+    minAllowedRr: 0.4,
+    maxAllowedRr: Math.max(0.8, reqRr - 0.8),
+    preferredMidRr: t1TargetPref,
     candidates: structuralCandidates,
   });
 
-  const t2Raw = findConfluentStructuralTarget({
-    direction,
-    entry: referenceEntry,
-    risk: riskDistance,
-    projectedPrice: referenceEntry + sign * riskDistance * t2BaseRr,
-    projectedRr: t2BaseRr,
-    minAllowedRr: Math.max(t1Raw.rrMultiple + 0.15, t2BaseRr * 0.85),
-    maxAllowedRr: t3BaseRr - 0.15,
-    candidates: structuralCandidates,
-  });
+  const t2Min = t1Raw ? Math.max(t1Raw.rrMultiple + 0.2, 0.8) : 0.8;
+  const t2Raw = t1Raw
+    ? selectGenuineStructuralTarget({
+        direction,
+        entry: referenceEntry,
+        risk: riskDistance,
+        minAllowedRr: t2Min,
+        maxAllowedRr: Math.max(t2Min + 0.2, reqRr * 0.96),
+        preferredMidRr: t2TargetPref,
+        candidates: structuralCandidates,
+      })
+    : null;
 
-  const t3Raw = findConfluentStructuralTarget({
-    direction,
-    entry: referenceEntry,
-    risk: riskDistance,
-    projectedPrice: referenceEntry + sign * riskDistance * t3BaseRr,
-    projectedRr: t3BaseRr,
-    minAllowedRr: t3BaseRr, // T3 must NEVER drop below configured minRiskReward
-    maxAllowedRr: t3BaseRr * 1.15,
-    candidates: structuralCandidates,
-  });
+  const t3Min = Math.max(reqRr, t2Raw ? t2Raw.rrMultiple + 0.2 : reqRr);
+  const t3Raw =
+    t1Raw && t2Raw
+      ? selectGenuineStructuralTarget({
+          direction,
+          entry: referenceEntry,
+          risk: riskDistance,
+          minAllowedRr: t3Min,
+          maxAllowedRr: Math.max(t3Min + 1.5, reqRr * 1.6),
+          preferredMidRr: reqRr * 1.05,
+          candidates: structuralCandidates,
+        })
+      : null;
+
+  if (!t1Raw || !t2Raw || !t3Raw) {
+    const stopDistPct = Number(((riskDistance / referenceEntry) * 100).toFixed(4));
+    const entryDevPct =
+      currentMarketPrice !== null
+        ? Number(((Math.abs(currentMarketPrice - referenceEntry) / referenceEntry) * 100).toFixed(4))
+        : 0;
+    const reason =
+      'Insufficient genuine structural evidence or verified swing-impulse room to achieve configured minRiskReward without artificial target projection; rejecting candidate.';
+    return {
+      direction,
+      status: 'FAIL',
+      validGeometry: false,
+      referenceEntry,
+      currentMarketPrice: currentMarketPrice ?? referenceEntry,
+      entryZoneLow,
+      entryZoneHigh,
+      entryDeviationPct: entryDevPct,
+      maxEntryDeviationPct: cfg.maxEntryDeviationPct,
+      entryTrigger,
+      invalidationPrice,
+      stopLossReference,
+      stopDistancePrice: Number(riskDistance.toFixed(8)),
+      stopDistancePct: stopDistPct,
+      stopDistanceAtr: Number((riskDistance / atr).toFixed(3)),
+      maxStopDistancePct: cfg.maxStopDistancePct,
+      targets: [],
+      primaryTargetPrice: null,
+      riskRewardRatio: null,
+      minRiskReward: cfg.minRiskReward,
+      signalExpiryMinutes: cfg.signalExpiryMinutes,
+      expiresAt: null,
+      checks: {
+        entryZone: 'PASS',
+        entryDeviation: entryDevPct <= cfg.maxEntryDeviationPct + 1e-6 ? 'PASS' : 'FAIL',
+        stopGeometry: 'PASS',
+        stopDistance: stopDistPct <= cfg.maxStopDistancePct + 1e-6 ? 'PASS' : 'FAIL',
+        targetLadder: 'FAIL',
+        riskReward: 'FAIL',
+      },
+      stopPlacementBasis: 'SWING_ATR_LIQUIDITY',
+      volatilityAdjustedStopMult: atrBufferMult,
+      structuralInvalidationRef: invalidationRef,
+      positionSizing,
+      structuralTargetsOnly: true,
+      rationale: [],
+      invalidationConditions: [],
+      rejectionReasons: [reason],
+      blockingReasons: [],
+      evaluatedAt,
+      signal_approved: false,
+      execution_enabled: false,
+    };
+  }
 
   const makeTarget = (
     level: 'T1' | 'T2' | 'T3',
     label: string,
-    raw: { price: number; rrMultiple: number; basis: RiskTargetBasis; structuralRef: string | null }
+    raw: { price: number; rrMultiple: number; basis: RiskTargetBasis; structuralRef: string }
   ): MultiTargetLevel => ({
     level,
     label,
@@ -750,12 +1073,11 @@ export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): Multi
   });
 
   const targets: MultiTargetLevel[] = [
-    makeTarget('T1', 'Target 1 (Initial Milestone)', t1Raw),
-    makeTarget('T2', 'Target 2 (Intermediate Objective)', t2Raw),
-    makeTarget('T3', `Target 3 (Full 1:${reqRr} Research Objective)`, t3Raw),
+    makeTarget('T1', 'Target 1 (Structural Milestone)', t1Raw),
+    makeTarget('T2', 'Target 2 (Intermediate Structural Objective)', t2Raw),
+    makeTarget('T3', `Target 3 (Full Structural 1:${reqRr}+ Objective)`, t3Raw),
   ];
 
-  // Independent self-validation of every invariant
   const validation = validateMultiTargetRiskGeometry(
     {
       direction,
@@ -771,20 +1093,31 @@ export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): Multi
       minRiskReward: cfg.minRiskReward,
       maxEntryDeviationPct: cfg.maxEntryDeviationPct,
       maxStopDistancePct: cfg.maxStopDistancePct,
+      requireStructuralTargets: cfg.requireStructuralTargets,
     }
   );
 
-  const valid = validation.valid;
+  const portfolioCapExceeded = !positionSizing.withinExposureCap;
+  const valid = validation.valid && !portfolioCapExceeded;
+  const finalStatus: CheckStatus = portfolioCapExceeded && validation.overallStatus === 'PASS' ? 'FAIL' : validation.overallStatus;
   const stopDistancePrice = Number(riskDistance.toFixed(8));
   const stopDistancePct = validation.recomputedStopDistancePct;
   const stopDistanceAtr = Number((riskDistance / atr).toFixed(3));
   const expiresAt = new Date(nowMs + cfg.signalExpiryMinutes * 60_000).toISOString();
 
+  const rejectionReasons = [...(finalStatus === 'FAIL' ? validation.reasons : [])];
+  if (portfolioCapExceeded) {
+    rejectionReasons.push(
+      `Portfolio risk exposure limit reached (${positionSizing.portfolioExposureAfterPct}% > ${positionSizing.maxPortfolioExposurePct}% or ${positionSizing.activeSignalsCount}/${positionSizing.maxConcurrentSignals} signals).`
+    );
+  }
+
   const rationale: string[] = valid
     ? [
         `${direction} reference entry ${referenceEntry} inside bounded zone [${entryZoneLow} – ${entryZoneHigh}] (deviation ${validation.recomputedEntryDeviationPct?.toFixed(3)}% <= ${cfg.maxEntryDeviationPct}%).`,
-        `Structural invalidation anchored at confirmed ${anchorSwing.label} (${invalidationPrice}) with 0.25 ATR (${roundPrice(0.25 * atr)}) buffer -> SL ${stopLossReference} (${stopDistancePct?.toFixed(2)}% / ${stopDistanceAtr.toFixed(2)} ATR <= ${cfg.maxStopDistancePct}%).`,
-        `Verified 3-target ladder: T1=${targets[0].price} (${targets[0].rrMultiple.toFixed(2)}R), T2=${targets[1].price} (${targets[1].rrMultiple.toFixed(2)}R), T3=${targets[2].price} (${targets[2].rrMultiple.toFixed(2)}R >= 1:${reqRr}).`,
+        `Liquidity-aware invalidation (${invalidationRef}) + ${atrBufferMult} ATR buffer -> SL ${stopLossReference} (${stopDistancePct?.toFixed(2)}% / ${stopDistanceAtr.toFixed(2)} ATR <= ${cfg.maxStopDistancePct}%).`,
+        `Structural 3-target ladder: T1=${targets[0].price} (${targets[0].rrMultiple.toFixed(2)}R), T2=${targets[1].price} (${targets[1].rrMultiple.toFixed(2)}R), T3=${targets[2].price} (${targets[2].rrMultiple.toFixed(2)}R >= 1:${reqRr}).`,
+        `Position sizing: risk ${positionSizing.riskPerTradePct}% ($${positionSizing.riskAmountUsdt}) -> notional $${positionSizing.recommendedPositionUsdt} (${positionSizing.effectiveLeverage.toFixed(2)}x cap).`,
       ]
     : [];
 
@@ -800,7 +1133,7 @@ export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): Multi
 
   return {
     direction,
-    status: validation.overallStatus,
+    status: finalStatus,
     validGeometry: valid,
     referenceEntry,
     currentMarketPrice: currentMarketPrice ?? referenceEntry,
@@ -822,10 +1155,15 @@ export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): Multi
     signalExpiryMinutes: cfg.signalExpiryMinutes,
     expiresAt: valid ? expiresAt : null,
     checks: validation.checks,
+    stopPlacementBasis: 'SWING_ATR_LIQUIDITY',
+    volatilityAdjustedStopMult: atrBufferMult,
+    structuralInvalidationRef: invalidationRef,
+    positionSizing,
+    structuralTargetsOnly: true,
     rationale,
     invalidationConditions,
-    rejectionReasons: validation.overallStatus === 'FAIL' ? validation.reasons : [],
-    blockingReasons: validation.overallStatus === 'BLOCKED' ? validation.reasons : [],
+    rejectionReasons: finalStatus === 'FAIL' ? rejectionReasons : [],
+    blockingReasons: finalStatus === 'BLOCKED' ? validation.reasons : [],
     evaluatedAt,
     signal_approved: false,
     execution_enabled: false,

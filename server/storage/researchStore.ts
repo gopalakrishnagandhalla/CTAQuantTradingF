@@ -8,6 +8,7 @@ import type {
   PrimaryTimeframe,
 } from '../../src/types/market.ts';
 import { realtimeEventBus } from '../realtime/eventBus.ts';
+import { atomicWriteJsonFile } from './fileMutex.ts';
 
 let customResearchDir: string | null = null;
 
@@ -35,10 +36,7 @@ function ensureDirExists(dirPath: string): void {
 }
 
 function atomicWriteJson(filePath: string, payload: unknown): void {
-  ensureDirExists(path.dirname(filePath));
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteJsonFile(filePath, payload, true);
 }
 
 function readJsonArray<T>(filePath: string): T[] {
