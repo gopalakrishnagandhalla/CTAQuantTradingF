@@ -740,20 +740,14 @@ export function runHistoricalBacktest(
     config.mode === 'WALK_FORWARD' && walkForwardWindows.length > 0
       ? wfAllOosTrades
       : config.mode === 'OUT_OF_SAMPLE'
-        ? [...inSampleSim.trades, ...outOfSampleSim.trades]
+        ? outOfSampleSim.trades
         : taggedFullTrades;
 
   const primaryEquityCurve =
     config.mode === 'WALK_FORWARD' && walkForwardWindows.length > 0
       ? wfEquityCurve
       : config.mode === 'OUT_OF_SAMPLE'
-        ? [
-            ...inSampleSim.equityCurve,
-            ...outOfSampleSim.equityCurve.slice(1).map((pt) => {
-              const offsetEquity = pt.equity + (inSampleSim.endingEquity - config.initialCapitalUsdt);
-              return { ...pt, equity: offsetEquity };
-            }),
-          ]
+        ? outOfSampleSim.equityCurve
         : fullSim.equityCurve;
 
   const overall = computeBacktestMetrics(primaryTrades, config.initialCapitalUsdt);

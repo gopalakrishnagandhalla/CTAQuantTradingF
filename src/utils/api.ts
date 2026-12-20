@@ -394,10 +394,10 @@ export const api = {
     }>(baseUrl, '/alerts/verify-telegram', { method: 'POST' }),
 
   getSignalChartUrl: (baseUrl: string, signalId: string) =>
-    `${baseUrl.replace(/\/$/, '')}/api/signals/published/${encodeURIComponent(signalId)}/chart.png`,
+    `${normalizeBaseUrl(baseUrl)}/signals/published/${encodeURIComponent(signalId)}/chart.png`,
 
   getTestChartUrl: (baseUrl: string, direction: 'LONG' | 'SHORT') =>
-    `${baseUrl.replace(/\/$/, '')}/api/signals/notifications/test-chart.png?direction=${direction}`,
+    `${normalizeBaseUrl(baseUrl)}/signals/notifications/test-chart.png?direction=${direction}`,
 
   dispatchAlert: (
     baseUrl: string,
@@ -846,7 +846,7 @@ export const api = {
       cacheBust?: number;
     }
   ) => {
-    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const cleanBase = normalizeBaseUrl(baseUrl);
     const q = new URLSearchParams();
     q.set('period', params?.period ?? 'DAILY');
     if (params?.scope) q.set('scope', params.scope);
@@ -855,7 +855,7 @@ export const api = {
     }
     if (params?.isTest) q.set('isTest', 'true');
     if (params?.cacheBust !== undefined) q.set('_t', String(params.cacheBust));
-    return `${cleanBase}/api/signals/digest/card.png?${q.toString()}`;
+    return `${cleanBase}/signals/digest/card.png?${q.toString()}`;
   },
 
   sendPerformanceDigest: (

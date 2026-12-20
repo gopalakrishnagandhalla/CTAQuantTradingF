@@ -193,13 +193,13 @@ export function parseExchangeWsMessage(
   return null;
 }
 
-function buildSubscribePayload(exchange: ExchangeId, symbols: string[]): string | null {
+function buildSubscribePayload(exchange: ExchangeId, symbols: string[], requestId = 1): string | null {
   if (symbols.length === 0) return null;
   if (exchange === 'binance') {
     return JSON.stringify({
       method: 'SUBSCRIBE',
       params: symbols.map((s) => `${s.toLowerCase()}@bookTicker`),
-      id: 1,
+      id: requestId,
     });
   }
   if (exchange === 'bybit') {
@@ -255,6 +255,7 @@ export class MarketStreamManager {
   private freshnessTimer: ReturnType<typeof setInterval> | null = null;
   private fallbackPollInFlight = false;
   private enableFallbackPoll = false;
+  private subscribeSeq = 1;
 
   constructor(wsFactory?: WebSocketFactory) {
     this.wsFactory =
@@ -480,11 +481,46 @@ export class MarketStreamManager {
     // Prioritize newly requested assets first so they sit within the REST fallback slice too
     const mergedAssets = Array.from(new Set([...cleanNewAssets, ...this.activeSymbols])).slice(0, 15);
     const mergedExchanges = Array.from(new Set([...this.activeExchanges, ...requestedExchanges]));
-    return this.start({
-      exchanges: mergedExchanges,
-      canonicalAssets: mergedAssets,
-      enableFallbackPoll: options?.enableFallbackPoll ?? this.enableFallbackPoll,
-    });
+    this.activeSymbols = mergedAssets;
+    this.activeExchanges = mergedExchanges;
+    if (options?.enableFallbackPoll && !this.enableFallbackPoll) {
+      this.enableFallbackPoll = true;
+      this.startFallbackPollingLoop();
+    }
+
+    for (const ex of mergedExchanges) {
+      const existingWs = this.sockets.get(ex);
+      const entry = this.health.get(ex)!;
+      const exchangeSymbols = mergedAssets.map((a) => toExchangeSymbolForStream(ex, a));
+
+      if (existingWs && entry.state === 'CONNECTED' && existingWs.readyState === 1) {
+        const prevSet = new Set(entry.subscribedSymbols);
+        const addedSymbols = exchangeSymbols.filter((s) => !prevSet.has(s));
+        entry.subscribedSymbols = exchangeSymbols;
+        if (addedSymbols.length > 0) {
+          this.subscribeSeq += 1;
+          const sub = buildSubscribePayload(ex, addedSymbols, this.subscribeSeq);
+          if (sub) {
+            try {
+              existingWs.send(sub);
+            } catch (sendErr) {
+              entry.lastError = redactSensitiveTokens(
+                sendErr instanceof Error ? sendErr.message : 'Incremental subscribe payload failed'
+              );
+            }
+          }
+        }
+      } else if (existingWs && entry.state === 'CONNECTING' && existingWs.readyState === 0) {
+        entry.subscribedSymbols = exchangeSymbols;
+      } else if (!this.reconnectTimers.has(ex)) {
+        this.connectExchange(ex, mergedAssets);
+      } else {
+        entry.subscribedSymbols = exchangeSymbols;
+      }
+    }
+
+    this.emitStatus();
+    return this.getStatus();
   }
 
   private connectExchange(exchange: ExchangeId, canonicalAssets: string[]): void {
@@ -524,7 +560,13 @@ export class MarketStreamManager {
       entry.reconnectAttempts = 0;
       entry.lastError = null;
 
-      const sub = buildSubscribePayload(exchange, exchangeSymbols);
+      const currentExchangeSymbols =
+        this.activeSymbols.length > 0
+          ? this.activeSymbols.map((a) => toExchangeSymbolForStream(exchange, a))
+          : exchangeSymbols;
+      entry.subscribedSymbols = currentExchangeSymbols;
+      this.subscribeSeq += 1;
+      const sub = buildSubscribePayload(exchange, currentExchangeSymbols, this.subscribeSeq);
       if (sub) {
         try {
           ws.send(sub);

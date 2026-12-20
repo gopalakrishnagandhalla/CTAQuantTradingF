@@ -335,9 +335,34 @@ export class BackgroundScanWorker {
   }
 
   private isLockStale(lock: PersistedLockFile, nowMs: number): boolean {
+    if (
+      lock.ownerPid === process.pid &&
+      this.status === 'RUNNING' &&
+      this.inMemoryLock?.lockId === lock.lockId
+    ) {
+      return false;
+    }
     if (lock.expiresAtMs <= nowMs) return true;
     if (lock.ownerPid !== process.pid && !isProcessAlive(lock.ownerPid)) return true;
     return false;
+  }
+
+  public renewLock(lockId: string, nowMs = Date.now()): boolean {
+    if (!this.inMemoryLock || this.inMemoryLock.lockId !== lockId) {
+      return false;
+    }
+    const renewed: PersistedLockFile = {
+      ...this.inMemoryLock,
+      expiresAt: new Date(nowMs + LOCK_TTL_MS).toISOString(),
+      expiresAtMs: nowMs + LOCK_TTL_MS,
+    };
+    try {
+      atomicWriteJsonFile(resolveWorkerFile('worker-scan.lock'), renewed, true);
+      this.inMemoryLock = renewed;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   public acquireLock(nowMs = Date.now()): { acquired: boolean; lock: PersistedLockFile | null; recoveredStale: boolean } {
@@ -596,6 +621,13 @@ export class BackgroundScanWorker {
 
     const activeLockId = lockAttempt.lock.lockId;
     this.status = 'RUNNING';
+    const leaseTimer = setInterval(() => {
+      this.renewLock(activeLockId);
+      this.lastHeartbeatAt = new Date().toISOString();
+    }, 45_000);
+    if (typeof leaseTimer.unref === 'function') {
+      leaseTimer.unref();
+    }
     try {
       const execResult = await this.cycleExecutor({
         cycleId,
@@ -702,6 +734,7 @@ export class BackgroundScanWorker {
       this.recordCycle(failedSummary);
       return { executed: true, skippedLocked: false, cycle: failedSummary };
     } finally {
+      clearInterval(leaseTimer);
       this.releaseLock(activeLockId);
       this.status = this.schedulerTimer ? 'IDLE' : this.desiredRunning ? 'IDLE' : 'PAUSED';
       if (this.schedulerTimer) {

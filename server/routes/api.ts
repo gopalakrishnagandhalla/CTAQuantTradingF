@@ -68,6 +68,7 @@ import {
   restoreSignalNotificationsFromCloudSnapshot,
   retrySignalNotification,
   sendTestSignalNotification,
+  withSignalNotificationsLock,
 } from '../engines/signalNotifier.ts';
 import {
   computeStoredPerformanceDigestReport,
@@ -114,6 +115,7 @@ import {
   getSignalStoreSummary,
   listPublishedSignals,
   restoreSignalsFromCloudSnapshot,
+  withSignalPublicationLock,
 } from '../storage/signalPublicationStore.ts';
 import { scanWorker } from '../worker/scanWorker.ts';
 import {
@@ -1739,8 +1741,8 @@ export function createApiRouter(): Router {
     );
   });
 
-  router.post('/signals/expire-check', requireOperator, (_req: Request, res: Response) => {
-    const result = expireStaleSignals();
+  router.post('/signals/expire-check', requireOperator, async (_req: Request, res: Response) => {
+    const result = await withSignalPublicationLock(() => expireStaleSignals());
     res.json({
       ...result,
       checkedAt: new Date().toISOString(),
@@ -1780,7 +1782,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.post('/signals/published/:signalId/close', sensitiveControlLimiter, requireOperator, (req: Request, res: Response) => {
+  router.post('/signals/published/:signalId/close', sensitiveControlLimiter, requireOperator, async (req: Request, res: Response) => {
     const signalId = String(req.params.signalId || '').trim().toUpperCase();
     if (!SIGNAL_ID_RE.test(signalId)) {
       res.status(400).json({ error: 'Invalid signalId format' });
@@ -1792,7 +1794,7 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const result = closePublishedSignalManually(signalId, rawReason);
+    const result = await withSignalPublicationLock(() => closePublishedSignalManually(signalId, rawReason));
     if (!result.ok) {
       const status = result.error?.includes('not found') ? 404 : 400;
       res.status(status).json({ error: result.error });
@@ -2313,7 +2315,7 @@ export function createApiRouter(): Router {
     res.json(buildCloudSnapshot());
   });
 
-  router.post('/cloud/restore', sensitiveControlLimiter, requireOperator, (req: Request, res: Response) => {
+  router.post('/cloud/restore', sensitiveControlLimiter, requireOperator, async (req: Request, res: Response) => {
     const rawBody = req.body;
     if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
       res.status(400).json({ error: 'Invalid cloud restore payload' });
@@ -2344,8 +2346,10 @@ export function createApiRouter(): Router {
         )
       : [];
 
-    const signalsResult = restoreSignalsFromCloudSnapshot(rawSignals);
-    const notificationsResult = restoreSignalNotificationsFromCloudSnapshot(rawNotifications);
+    const signalsResult = await withSignalPublicationLock(() => restoreSignalsFromCloudSnapshot(rawSignals));
+    const notificationsResult = await withSignalNotificationsLock(() =>
+      restoreSignalNotificationsFromCloudSnapshot(rawNotifications)
+    );
     const tradesResult = restorePaperTradesFromCloudSnapshot(rawTrades);
     const configResult = body.autoSignalConfig
       ? restoreAutoSignalConfigFromCloud(body.autoSignalConfig)

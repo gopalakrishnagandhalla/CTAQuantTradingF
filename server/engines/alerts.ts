@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import type { ActiveCooldownInfo, AlertRecord, AlertType, ExchangeId } from '../../src/types/market.ts';
 import { redactSensitiveTokens, safeFetchJson } from '../providers/http.ts';
-import { atomicWriteJsonFile } from '../storage/fileMutex.ts';
+import { atomicWriteJsonFile, withFileLock } from '../storage/fileMutex.ts';
 
 interface PersistedAlertsState {
   history: AlertRecord[];
@@ -337,29 +337,107 @@ export async function dispatchResearchAlert(params: {
   const assetUpper = params.canonicalAssetId.toUpperCase().trim();
   const dedupeKey = `${params.type}:${params.exchange}:${symbolUpper}`;
 
-  const state = readAlertsState();
-  // Prune expired cooldown entries opportunistically
-  for (const [key, entry] of Object.entries(state.cooldowns)) {
-    if (!entry || entry.lastSentMs + entry.cooldownSec * 1000 <= now) {
-      delete state.cooldowns[key];
-    }
-  }
-
-  const existingCooldown = state.cooldowns[dedupeKey];
-  const researchMessage = buildResearchOnlyAlertMessage({
-    type: params.type,
-    canonicalAssetId: assetUpper,
-    exchange: params.exchange,
-    exchangeSymbol: symbolUpper,
-    summary: params.summary,
-  });
-
   const makeId = () =>
     `ALT-${now.toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
 
-  if (existingCooldown && now - existingCooldown.lastSentMs < cooldownMs) {
-    const remaining = Math.ceil((existingCooldown.lastSentMs + cooldownMs - now) / 1000);
-    const suppressed: AlertRecord = {
+  return withFileLock(getAlertsFilePath(), async () => {
+    const state = readAlertsState();
+    // Prune expired cooldown entries opportunistically
+    for (const [key, entry] of Object.entries(state.cooldowns)) {
+      if (!entry || entry.lastSentMs + entry.cooldownSec * 1000 <= now) {
+        delete state.cooldowns[key];
+      }
+    }
+
+    const existingCooldown = state.cooldowns[dedupeKey];
+    const researchMessage = buildResearchOnlyAlertMessage({
+      type: params.type,
+      canonicalAssetId: assetUpper,
+      exchange: params.exchange,
+      exchangeSymbol: symbolUpper,
+      summary: params.summary,
+    });
+
+    if (existingCooldown && now - existingCooldown.lastSentMs < cooldownMs) {
+      const remaining = Math.ceil((existingCooldown.lastSentMs + cooldownMs - now) / 1000);
+      const suppressed: AlertRecord = {
+        id: makeId(),
+        dedupeKey,
+        type: params.type,
+        canonicalAssetId: assetUpper,
+        exchange: params.exchange,
+        exchangeSymbol: symbolUpper,
+        message: researchMessage,
+        createdAt: new Date(now).toISOString(),
+        lastAttemptAt: null,
+        cooldownSec,
+        deliveryChannel: params.deliverTelegram ? 'TELEGRAM' : 'INTERNAL_LOG',
+        deliveryStatus: 'SUPPRESSED_COOLDOWN',
+        attempts: 0,
+        lastError: `Duplicate alert suppressed (${remaining}s remaining in ${cooldownSec}s cooldown)`,
+        researchOnly: true,
+        executionEnabled: false,
+      };
+      state.history.unshift(suppressed);
+      if (state.history.length > MAX_ALERT_HISTORY) state.history.length = MAX_ALERT_HISTORY;
+      writeAlertsState(state);
+      return suppressed;
+    }
+
+    state.cooldowns[dedupeKey] = { lastSentMs: now, cooldownSec };
+
+    if (!params.deliverTelegram) {
+      const logged: AlertRecord = {
+        id: makeId(),
+        dedupeKey,
+        type: params.type,
+        canonicalAssetId: assetUpper,
+        exchange: params.exchange,
+        exchangeSymbol: symbolUpper,
+        message: researchMessage,
+        createdAt: new Date(now).toISOString(),
+        lastAttemptAt: new Date(now).toISOString(),
+        cooldownSec,
+        deliveryChannel: 'INTERNAL_LOG',
+        deliveryStatus: 'LOGGED',
+        attempts: 1,
+        lastError: null,
+        researchOnly: true,
+        executionEnabled: false,
+      };
+      state.history.unshift(logged);
+      if (state.history.length > MAX_ALERT_HISTORY) state.history.length = MAX_ALERT_HISTORY;
+      writeAlertsState(state);
+      return logged;
+    }
+
+    if (!isTelegramConfigured()) {
+      const disabled: AlertRecord = {
+        id: makeId(),
+        dedupeKey,
+        type: params.type,
+        canonicalAssetId: assetUpper,
+        exchange: params.exchange,
+        exchangeSymbol: symbolUpper,
+        message: researchMessage,
+        createdAt: new Date(now).toISOString(),
+        lastAttemptAt: new Date(now).toISOString(),
+        cooldownSec,
+        deliveryChannel: 'TELEGRAM',
+        deliveryStatus: 'DISABLED_NO_CREDENTIALS',
+        attempts: 0,
+        lastError: 'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are configured on the server',
+        researchOnly: true,
+        executionEnabled: false,
+      };
+      state.history.unshift(disabled);
+      if (state.history.length > MAX_ALERT_HISTORY) state.history.length = MAX_ALERT_HISTORY;
+      writeAlertsState(state);
+      return disabled;
+    }
+
+    const sendResult = await sendTelegramPayload(researchMessage);
+    const record: AlertRecord = {
       id: makeId(),
       dedupeKey,
       type: params.type,
@@ -368,133 +446,59 @@ export async function dispatchResearchAlert(params: {
       exchangeSymbol: symbolUpper,
       message: researchMessage,
       createdAt: new Date(now).toISOString(),
-      lastAttemptAt: null,
-      cooldownSec,
-      deliveryChannel: params.deliverTelegram ? 'TELEGRAM' : 'INTERNAL_LOG',
-      deliveryStatus: 'SUPPRESSED_COOLDOWN',
-      attempts: 0,
-      lastError: `Duplicate alert suppressed (${remaining}s remaining in ${cooldownSec}s cooldown)`,
-      researchOnly: true,
-      executionEnabled: false,
-    };
-    state.history.unshift(suppressed);
-    if (state.history.length > MAX_ALERT_HISTORY) state.history.length = MAX_ALERT_HISTORY;
-    writeAlertsState(state);
-    return suppressed;
-  }
-
-  state.cooldowns[dedupeKey] = { lastSentMs: now, cooldownSec };
-
-  if (!params.deliverTelegram) {
-    const logged: AlertRecord = {
-      id: makeId(),
-      dedupeKey,
-      type: params.type,
-      canonicalAssetId: assetUpper,
-      exchange: params.exchange,
-      exchangeSymbol: symbolUpper,
-      message: researchMessage,
-      createdAt: new Date(now).toISOString(),
-      lastAttemptAt: new Date(now).toISOString(),
-      cooldownSec,
-      deliveryChannel: 'INTERNAL_LOG',
-      deliveryStatus: 'LOGGED',
-      attempts: 1,
-      lastError: null,
-      researchOnly: true,
-      executionEnabled: false,
-    };
-    state.history.unshift(logged);
-    if (state.history.length > MAX_ALERT_HISTORY) state.history.length = MAX_ALERT_HISTORY;
-    writeAlertsState(state);
-    return logged;
-  }
-
-  if (!isTelegramConfigured()) {
-    const disabled: AlertRecord = {
-      id: makeId(),
-      dedupeKey,
-      type: params.type,
-      canonicalAssetId: assetUpper,
-      exchange: params.exchange,
-      exchangeSymbol: symbolUpper,
-      message: researchMessage,
-      createdAt: new Date(now).toISOString(),
-      lastAttemptAt: new Date(now).toISOString(),
+      lastAttemptAt: new Date().toISOString(),
       cooldownSec,
       deliveryChannel: 'TELEGRAM',
-      deliveryStatus: 'DISABLED_NO_CREDENTIALS',
-      attempts: 0,
-      lastError: 'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are configured on the server',
+      deliveryStatus: sendResult.ok ? 'DELIVERED' : 'FAILED',
+      attempts: 1,
+      lastError: sendResult.error,
       researchOnly: true,
       executionEnabled: false,
     };
-    state.history.unshift(disabled);
+
+    state.history.unshift(record);
     if (state.history.length > MAX_ALERT_HISTORY) state.history.length = MAX_ALERT_HISTORY;
     writeAlertsState(state);
-    return disabled;
-  }
-
-  const sendResult = await sendTelegramPayload(researchMessage);
-  const record: AlertRecord = {
-    id: makeId(),
-    dedupeKey,
-    type: params.type,
-    canonicalAssetId: assetUpper,
-    exchange: params.exchange,
-    exchangeSymbol: symbolUpper,
-    message: researchMessage,
-    createdAt: new Date(now).toISOString(),
-    lastAttemptAt: new Date().toISOString(),
-    cooldownSec,
-    deliveryChannel: 'TELEGRAM',
-    deliveryStatus: sendResult.ok ? 'DELIVERED' : 'FAILED',
-    attempts: 1,
-    lastError: sendResult.error,
-    researchOnly: true,
-    executionEnabled: false,
-  };
-
-  state.history.unshift(record);
-  if (state.history.length > MAX_ALERT_HISTORY) state.history.length = MAX_ALERT_HISTORY;
-  writeAlertsState(state);
-  return record;
+    return record;
+  });
 }
 
 export async function retryAlertDelivery(id: string): Promise<AlertRecord | null> {
-  const state = readAlertsState();
-  const idx = state.history.findIndex((a) => a.id === id);
-  if (idx === -1) return null;
+  return withFileLock(getAlertsFilePath(), async () => {
+    const state = readAlertsState();
+    const idx = state.history.findIndex((a) => a.id === id);
+    if (idx === -1) return null;
 
-  const target = state.history[idx];
-  if (target.deliveryChannel !== 'TELEGRAM') {
-    throw new Error('Only Telegram alerts can be retried.');
-  }
-  if (target.deliveryStatus === 'DELIVERED') {
-    return target;
-  }
+    const target = state.history[idx];
+    if (target.deliveryChannel !== 'TELEGRAM') {
+      throw new Error('Only Telegram alerts can be retried.');
+    }
+    if (target.deliveryStatus === 'DELIVERED') {
+      return target;
+    }
 
-  if (!isTelegramConfigured()) {
+    if (!isTelegramConfigured()) {
+      const updated: AlertRecord = {
+        ...target,
+        deliveryStatus: 'DISABLED_NO_CREDENTIALS',
+        lastAttemptAt: new Date().toISOString(),
+        lastError: 'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are configured on the server',
+      };
+      state.history[idx] = updated;
+      writeAlertsState(state);
+      return updated;
+    }
+
+    const sendResult = await sendTelegramPayload(target.message);
     const updated: AlertRecord = {
       ...target,
-      deliveryStatus: 'DISABLED_NO_CREDENTIALS',
+      attempts: target.attempts + 1,
       lastAttemptAt: new Date().toISOString(),
-      lastError: 'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are configured on the server',
+      deliveryStatus: sendResult.ok ? 'DELIVERED' : 'FAILED',
+      lastError: sendResult.error,
     };
     state.history[idx] = updated;
     writeAlertsState(state);
     return updated;
-  }
-
-  const sendResult = await sendTelegramPayload(target.message);
-  const updated: AlertRecord = {
-    ...target,
-    attempts: target.attempts + 1,
-    lastAttemptAt: new Date().toISOString(),
-    deliveryStatus: sendResult.ok ? 'DELIVERED' : 'FAILED',
-    lastError: sendResult.error,
-  };
-  state.history[idx] = updated;
-  writeAlertsState(state);
-  return updated;
+  });
 }

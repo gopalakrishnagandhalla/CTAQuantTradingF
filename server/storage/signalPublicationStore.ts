@@ -18,14 +18,14 @@ import type {
 } from '../../src/types/market.ts';
 import { evaluatePortfolioExposure } from '../engines/riskGeometryEngine.ts';
 import { realtimeEventBus } from '../realtime/eventBus.ts';
-import { atomicWriteJsonFile } from './fileMutex.ts';
+import { atomicWriteJsonFile, withFileLock } from './fileMutex.ts';
 import { DEFAULT_AUTO_SIGNAL_CONFIG, loadAutoSignalConfig } from './signalConfigStore.ts';
 
 const SIGNAL_DISCLAIMER =
   'Automated quantitative research signal only. Does not guarantee trading outcomes, does not constitute financial advice, and never executes live orders (signal_approved=false, execution_enabled=false).';
 
-const MAX_STORED_SIGNALS = 250;
-const MAX_AUDIT_RECORDS = 300;
+const MAX_STORED_SIGNALS = 1000;
+const MAX_AUDIT_RECORDS = 500;
 
 export const ACTIVE_SIGNAL_STATES = new Set<SignalLifecycleState>([
   'PUBLISHED',
@@ -92,8 +92,23 @@ function readStore(): PersistedSignalStore {
   };
 }
 
+export async function withSignalPublicationLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  return withFileLock(getStoreFilePath(), fn);
+}
+
+function trimSignalsPreservingActive(signals: PublishedResearchSignal[], maxCount: number): PublishedResearchSignal[] {
+  if (signals.length <= maxCount) return signals;
+  const active = signals.filter((s) => ACTIVE_SIGNAL_STATES.has(s.state));
+  const terminal = signals.filter((s) => !ACTIVE_SIGNAL_STATES.has(s.state));
+  const remainingSlots = Math.max(0, maxCount - active.length);
+  const kept = [...active, ...terminal.slice(0, remainingSlots)];
+  return kept
+    .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
+    .slice(0, maxCount);
+}
+
 function writeStore(store: PersistedSignalStore): void {
-  store.signals = store.signals.slice(0, MAX_STORED_SIGNALS);
+  store.signals = trimSignalsPreservingActive(store.signals, MAX_STORED_SIGNALS);
   store.auditLog = store.auditLog.slice(0, MAX_AUDIT_RECORDS);
   store.updatedAt = new Date().toISOString();
   atomicWriteJsonFile(getStoreFilePath(), store, true);
@@ -709,10 +724,6 @@ export function listPublishedSignals(options?: {
 } {
   const nowMs = options?.nowMs ?? Date.now();
   const store = readStore();
-  const expired = applyExpirySweepInMemory(store, nowMs);
-  if (expired > 0) {
-    writeStore(store);
-  }
 
   let filtered = store.signals;
   if (options?.activeOnly) {
@@ -729,7 +740,7 @@ export function listPublishedSignals(options?: {
     filtered = filtered.filter((s) => s.state === options.state);
   }
 
-  const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+  const limit = Math.max(1, Math.min(2000, options?.limit ?? 50));
 
   return {
     signals: filtered.slice(0, limit),
@@ -742,13 +753,9 @@ export function listPublishedSignals(options?: {
 
 export function getPublishedSignalById(
   signalId: string,
-  nowMs = Date.now()
+  _nowMs = Date.now()
 ): PublishedResearchSignal | null {
   const store = readStore();
-  const expired = applyExpirySweepInMemory(store, nowMs);
-  if (expired > 0) {
-    writeStore(store);
-  }
   return store.signals.find((s) => s.signalId === signalId) ?? null;
 }
 
@@ -764,16 +771,12 @@ export function getSignalPublicationAudit(options?: {
 } {
   const nowMs = options?.nowMs ?? Date.now();
   const store = readStore();
-  const expired = applyExpirySweepInMemory(store, nowMs);
-  if (expired > 0) {
-    writeStore(store);
-  }
 
   let records = store.auditLog;
   if (options?.outcome) {
     records = records.filter((r) => r.outcome === options.outcome);
   }
-  const limit = Math.max(1, Math.min(200, options?.limit ?? 60));
+  const limit = Math.max(1, Math.min(500, options?.limit ?? 60));
 
   return {
     records: records.slice(0, limit),
@@ -940,10 +943,6 @@ export function getActiveSignalCooldowns(nowMs = Date.now()): ActiveSignalCooldo
 
 export function getSignalStoreSummary(nowMs = Date.now()): SignalStoreSummary {
   const store = readStore();
-  const expired = applyExpirySweepInMemory(store, nowMs);
-  if (expired > 0) {
-    writeStore(store);
-  }
   return buildSummaryFromStore(store, nowMs);
 }
 

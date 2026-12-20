@@ -12,7 +12,7 @@ import type {
   SignalNotificationRecord,
   TelegramScorecardScope,
 } from '../../src/types/market.ts';
-import { atomicWriteJsonFile } from '../storage/fileMutex.ts';
+import { atomicWriteJsonFile, withFileLock } from '../storage/fileMutex.ts';
 import { loadAutoSignalConfig } from '../storage/signalConfigStore.ts';
 import { listPublishedSignals } from '../storage/signalPublicationStore.ts';
 import { isTelegramConfigured, resolveTelegramTarget } from './alerts.ts';
@@ -82,6 +82,16 @@ export function loadDigestScheduleState(): DigestScheduleState {
 
 function saveDigestScheduleState(state: DigestScheduleState): void {
   atomicWriteJsonFile(getDigestStateFilePath(), state, true);
+}
+
+async function updateDigestScheduleState(
+  updater: (current: DigestScheduleState) => DigestScheduleState
+): Promise<DigestScheduleState> {
+  return withFileLock(getDigestStateFilePath(), () => {
+    const next = updater(loadDigestScheduleState());
+    saveDigestScheduleState(next);
+    return next;
+  });
 }
 
 export function getUtcDateKey(ms: number): string {
@@ -317,8 +327,8 @@ export function computeStoredPerformanceDigestReport(
   options?: BuildDigestOptions
 ): PerformanceDigestReport {
   const nowMs = options?.nowMs ?? Date.now();
-  const listed = listPublishedSignals({ limit: 500, nowMs });
-  const notifRes = listSignalNotifications({ limit: 500 });
+  const listed = listPublishedSignals({ limit: 1000, nowMs });
+  const notifRes = listSignalNotifications({ limit: 1000 });
   return buildPerformanceDigestReport(listed.signals, notifRes.notifications, {
     ...options,
     nowMs,
@@ -667,22 +677,21 @@ export async function dispatchPerformanceDigest(params: {
     record.deliveryStatus !== 'FAILED'
   ) {
     const nowIso = new Date(nowMs).toISOString();
-    if (digest.period === 'DAILY') {
-      scheduleState = {
-        ...scheduleState,
-        lastDailySentDateUtc: getUtcDateKey(nowMs),
-        lastDailySentAt: nowIso,
-        lastDailyNotificationId: record.notificationId,
-      };
-    } else {
-      scheduleState = {
-        ...scheduleState,
-        lastWeeklySentWeekUtc: getUtcIsoWeekKey(nowMs),
-        lastWeeklySentAt: nowIso,
-        lastWeeklyNotificationId: record.notificationId,
-      };
-    }
-    saveDigestScheduleState(scheduleState);
+    scheduleState = await updateDigestScheduleState((current) =>
+      digest.period === 'DAILY'
+        ? {
+            ...current,
+            lastDailySentDateUtc: getUtcDateKey(nowMs),
+            lastDailySentAt: nowIso,
+            lastDailyNotificationId: record.notificationId,
+          }
+        : {
+            ...current,
+            lastWeeklySentWeekUtc: getUtcIsoWeekKey(nowMs),
+            lastWeeklySentAt: nowIso,
+            lastWeeklyNotificationId: record.notificationId,
+          }
+    );
   }
 
   return {
@@ -749,11 +758,11 @@ export async function checkAndDispatchScheduledDigests(
         !digestCfg.includeZeroActivity &&
         preview.periodScorecard.counts.closedDecisiveTotal === 0
       ) {
-        saveDigestScheduleState({
-          ...loadDigestScheduleState(),
+        await updateDigestScheduleState((current) => ({
+          ...current,
           lastDailySentDateUtc: utcDateKey,
           lastDailySentAt: new Date(nowMs).toISOString(),
-        });
+        }));
       } else {
         const res = await dispatchPerformanceDigest({
           period: 'DAILY',
@@ -791,11 +800,11 @@ export async function checkAndDispatchScheduledDigests(
         !digestCfg.includeZeroActivity &&
         preview.periodScorecard.counts.closedDecisiveTotal === 0
       ) {
-        saveDigestScheduleState({
-          ...loadDigestScheduleState(),
+        await updateDigestScheduleState((current) => ({
+          ...current,
           lastWeeklySentWeekUtc: utcWeekKey,
           lastWeeklySentAt: new Date(nowMs).toISOString(),
-        });
+        }));
       } else {
         const res = await dispatchPerformanceDigest({
           period: 'WEEKLY',

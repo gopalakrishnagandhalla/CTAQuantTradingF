@@ -21,7 +21,7 @@ import type {
 import { fetchCandlesForExchange } from '../providers/index.ts';
 import { redactSensitiveTokens, safeFetchJson } from '../providers/http.ts';
 import { realtimeEventBus } from '../realtime/eventBus.ts';
-import { atomicWriteJsonFile } from '../storage/fileMutex.ts';
+import { atomicWriteJsonFile, withFileLock } from '../storage/fileMutex.ts';
 import {
   ALL_SIGNAL_ALERT_EVENTS,
   DEFAULT_AUTO_SIGNAL_CONFIG,
@@ -71,7 +71,7 @@ export interface TelegramHttpSenders {
   }) => Promise<{ ok: boolean; error: string | null }>;
 }
 
-const MAX_SIGNAL_NOTIFICATIONS = 250;
+const MAX_SIGNAL_NOTIFICATIONS = 1000;
 const SYSTEM_ALERT_COOLDOWN_MS = 15 * 60_000; // 15m dedupe window for SCANNER_FAILURE & DATA_QUALITY_FAILURE
 const SIGNAL_EVENT_DEDUPE_MS = 24 * 3600_000; // 24h dedupe window for immutable signal/lifecycle events
 const TELEGRAM_CAPTION_LIMIT = 1020;
@@ -102,6 +102,10 @@ function getStorePath(): string {
     throw new Error('Invalid signal notifications storage path');
   }
   return resolved;
+}
+
+export async function withSignalNotificationsLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  return withFileLock(getStorePath(), fn);
 }
 
 function readStore(): PersistedSignalNotificationsStore {
@@ -622,132 +626,134 @@ export async function dispatchAutomatedSignalNotification(
   const targetMeta = resolveTelegramTarget();
   const hasChartPhoto = Boolean(input.photoPng && input.photoPng.length > 0);
 
-  const store = readStore();
-  for (const [key, entry] of Object.entries(store.dedupeLedger)) {
-    if (!entry || entry.sentAtMs + entry.cooldownMs <= nowMs) {
-      delete store.dedupeLedger[key];
+  return withSignalNotificationsLock(async () => {
+    const store = readStore();
+    for (const [key, entry] of Object.entries(store.dedupeLedger)) {
+      if (!entry || entry.sentAtMs + entry.cooldownMs <= nowMs) {
+        delete store.dedupeLedger[key];
+      }
     }
-  }
 
-  const makeBaseRecord = (
-    deliveryChannel: 'TELEGRAM' | 'INTERNAL_LOG',
-    deliveryStatus: SignalNotificationDeliveryStatus,
-    attempts: number,
-    lastAttemptAt: string | null,
-    lastError: string | null,
-    photoFallbackUsed = Boolean(input.renderFallbackUsed)
-  ): SignalNotificationRecord => ({
-    notificationId: makeNotificationId(nowMs),
-    eventType: input.eventType,
-    visualEventKind,
-    dedupeKey: input.dedupeKey,
-    signalId: input.signalId ?? null,
-    canonicalAssetId: input.canonicalAssetId ?? null,
-    exchange: input.exchange ?? null,
-    exchangeSymbol: input.exchangeSymbol ?? null,
-    timeframe: input.timeframe ?? null,
-    direction: input.direction ?? null,
-    fromState: input.fromState ?? null,
-    toState: input.toState ?? null,
-    observedPrice: input.observedPrice ?? null,
-    realizedR: input.realizedR ?? null,
-    message,
-    hasChartPhoto,
-    photoFallbackUsed,
-    targetKind: targetMeta.kind,
-    deliveryChannel,
-    deliveryStatus,
-    attempts,
-    createdAt: nowIso,
-    lastAttemptAt,
-    lastError,
-    isTest,
-    researchOnly: true,
-    signal_approved: false,
-    execution_enabled: false,
-  });
+    const makeBaseRecord = (
+      deliveryChannel: 'TELEGRAM' | 'INTERNAL_LOG',
+      deliveryStatus: SignalNotificationDeliveryStatus,
+      attempts: number,
+      lastAttemptAt: string | null,
+      lastError: string | null,
+      photoFallbackUsed = Boolean(input.renderFallbackUsed)
+    ): SignalNotificationRecord => ({
+      notificationId: makeNotificationId(nowMs),
+      eventType: input.eventType,
+      visualEventKind,
+      dedupeKey: input.dedupeKey,
+      signalId: input.signalId ?? null,
+      canonicalAssetId: input.canonicalAssetId ?? null,
+      exchange: input.exchange ?? null,
+      exchangeSymbol: input.exchangeSymbol ?? null,
+      timeframe: input.timeframe ?? null,
+      direction: input.direction ?? null,
+      fromState: input.fromState ?? null,
+      toState: input.toState ?? null,
+      observedPrice: input.observedPrice ?? null,
+      realizedR: input.realizedR ?? null,
+      message,
+      hasChartPhoto,
+      photoFallbackUsed,
+      targetKind: targetMeta.kind,
+      deliveryChannel,
+      deliveryStatus,
+      attempts,
+      createdAt: nowIso,
+      lastAttemptAt,
+      lastError,
+      isTest,
+      researchOnly: true,
+      signal_approved: false,
+      execution_enabled: false,
+    });
 
-  // 1. Respect per-event toggle unless explicit operator test
-  if (!isTest && !cfg.notifications.alertEvents[input.eventType]) {
-    const rec = makeBaseRecord(
-      'INTERNAL_LOG',
-      'SKIPPED_EVENT_DISABLED',
-      0,
-      null,
-      `Notification event ${input.eventType} is disabled in Automated Signal configuration.`
-    );
-    store.notifications.unshift(rec);
-    writeStore(store);
-    emitNotificationRealtime(rec, store.notifications);
-    return rec;
-  }
-
-  // 2. Duplicate suppression check (unless operator test)
-  const dedupeWindowMs = input.dedupeWindowMs ?? SIGNAL_EVENT_DEDUPE_MS;
-  if (!isTest && cfg.notifications.duplicateSuppression) {
-    const existing = store.dedupeLedger[input.dedupeKey];
-    if (existing && nowMs - existing.sentAtMs < existing.cooldownMs) {
-      const remSec = Math.max(1, Math.ceil((existing.sentAtMs + existing.cooldownMs - nowMs) / 1000));
+    // 1. Respect per-event toggle unless explicit operator test
+    if (!isTest && !cfg.notifications.alertEvents[input.eventType]) {
       const rec = makeBaseRecord(
-        cfg.notifications.telegramEnabled ? 'TELEGRAM' : 'INTERNAL_LOG',
-        'SUPPRESSED_DUPLICATE',
+        'INTERNAL_LOG',
+        'SKIPPED_EVENT_DISABLED',
         0,
         null,
-        `Duplicate signal notification suppressed for key ${input.dedupeKey} (${remSec}s remaining).`
+        `Notification event ${input.eventType} is disabled in Automated Signal configuration.`
       );
       store.notifications.unshift(rec);
       writeStore(store);
       emitNotificationRealtime(rec, store.notifications);
       return rec;
     }
-    store.dedupeLedger[input.dedupeKey] = { sentAtMs: nowMs, cooldownMs: dedupeWindowMs };
-  }
 
-  const wantsTelegram = input.forceDeliverTelegram ?? cfg.notifications.telegramEnabled;
+    // 2. Duplicate suppression check (unless operator test)
+    const dedupeWindowMs = input.dedupeWindowMs ?? SIGNAL_EVENT_DEDUPE_MS;
+    if (!isTest && cfg.notifications.duplicateSuppression) {
+      const existing = store.dedupeLedger[input.dedupeKey];
+      if (existing && nowMs - existing.sentAtMs < existing.cooldownMs) {
+        const remSec = Math.max(1, Math.ceil((existing.sentAtMs + existing.cooldownMs - nowMs) / 1000));
+        const rec = makeBaseRecord(
+          cfg.notifications.telegramEnabled ? 'TELEGRAM' : 'INTERNAL_LOG',
+          'SUPPRESSED_DUPLICATE',
+          0,
+          null,
+          `Duplicate signal notification suppressed for key ${input.dedupeKey} (${remSec}s remaining).`
+        );
+        store.notifications.unshift(rec);
+        writeStore(store);
+        emitNotificationRealtime(rec, store.notifications);
+        return rec;
+      }
+      store.dedupeLedger[input.dedupeKey] = { sentAtMs: nowMs, cooldownMs: dedupeWindowMs };
+    }
 
-  // 3. Telegram disabled in config -> clean internal log
-  if (!wantsTelegram) {
-    const rec = makeBaseRecord('INTERNAL_LOG', 'LOGGED_TELEGRAM_OFF', 1, nowIso, null);
-    store.notifications.unshift(rec);
-    writeStore(store);
-    emitNotificationRealtime(rec, store.notifications);
-    return rec;
-  }
+    const wantsTelegram = input.forceDeliverTelegram ?? cfg.notifications.telegramEnabled;
 
-  // 4. Server credentials missing -> fail gracefully with retryable record
-  if (!isTelegramTransportReady()) {
+    // 3. Telegram disabled in config -> clean internal log
+    if (!wantsTelegram) {
+      const rec = makeBaseRecord('INTERNAL_LOG', 'LOGGED_TELEGRAM_OFF', 1, nowIso, null);
+      store.notifications.unshift(rec);
+      writeStore(store);
+      emitNotificationRealtime(rec, store.notifications);
+      return rec;
+    }
+
+    // 4. Server credentials missing -> fail gracefully with retryable record
+    if (!isTelegramTransportReady()) {
+      const rec = makeBaseRecord(
+        'TELEGRAM',
+        'DISABLED_NO_CREDENTIALS',
+        0,
+        nowIso,
+        'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID (or TELEGRAM_CHAT_ID) are configured on the server'
+      );
+      store.notifications.unshift(rec);
+      writeStore(store);
+      emitNotificationRealtime(rec, store.notifications);
+      return rec;
+    }
+
+    // 5. Deliver via server-side Telegram transport (sendPhoto with automatic text fallback)
+    const sendRes = await getEffectiveTransport()(message, {
+      parseMode: 'HTML',
+      photoPng: input.photoPng ?? null,
+      photoFilename: input.photoFilename,
+    });
+
     const rec = makeBaseRecord(
       'TELEGRAM',
-      'DISABLED_NO_CREDENTIALS',
-      0,
+      sendRes.ok ? 'DELIVERED' : 'FAILED',
+      1,
       nowIso,
-      'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID (or TELEGRAM_CHAT_ID) are configured on the server'
+      sendRes.error ? redactSensitiveTokens(sendRes.error) : null,
+      Boolean(input.renderFallbackUsed || sendRes.photoFallbackUsed)
     );
     store.notifications.unshift(rec);
     writeStore(store);
     emitNotificationRealtime(rec, store.notifications);
     return rec;
-  }
-
-  // 5. Deliver via server-side Telegram transport (sendPhoto with automatic text fallback)
-  const sendRes = await getEffectiveTransport()(message, {
-    parseMode: 'HTML',
-    photoPng: input.photoPng ?? null,
-    photoFilename: input.photoFilename,
   });
-
-  const rec = makeBaseRecord(
-    'TELEGRAM',
-    sendRes.ok ? 'DELIVERED' : 'FAILED',
-    1,
-    nowIso,
-    sendRes.error ? redactSensitiveTokens(sendRes.error) : null,
-    Boolean(input.renderFallbackUsed || sendRes.photoFallbackUsed)
-  );
-  store.notifications.unshift(rec);
-  writeStore(store);
-  emitNotificationRealtime(rec, store.notifications);
-  return rec;
 }
 
 export interface SignalVisualPayload {
@@ -1317,49 +1323,51 @@ export async function retrySignalNotification(
   nowMs = Date.now(),
   options?: { photoPng?: Buffer | null; photoFilename?: string }
 ): Promise<SignalNotificationRecord | null> {
-  const store = readStore();
-  const idx = store.notifications.findIndex((n) => n.notificationId === notificationId);
-  if (idx === -1) return null;
+  return withSignalNotificationsLock(async () => {
+    const store = readStore();
+    const idx = store.notifications.findIndex((n) => n.notificationId === notificationId);
+    if (idx === -1) return null;
 
-  const target = store.notifications[idx];
-  if (target.deliveryChannel !== 'TELEGRAM') {
-    throw new Error('Only Telegram signal notifications can be retried.');
-  }
-  if (target.deliveryStatus === 'DELIVERED') {
-    return target;
-  }
+    const target = store.notifications[idx];
+    if (target.deliveryChannel !== 'TELEGRAM') {
+      throw new Error('Only Telegram signal notifications can be retried.');
+    }
+    if (target.deliveryStatus === 'DELIVERED') {
+      return target;
+    }
 
-  const nowIso = new Date(nowMs).toISOString();
-  if (!isTelegramTransportReady()) {
+    const nowIso = new Date(nowMs).toISOString();
+    if (!isTelegramTransportReady()) {
+      const updated: SignalNotificationRecord = {
+        ...target,
+        deliveryStatus: 'DISABLED_NO_CREDENTIALS',
+        lastAttemptAt: nowIso,
+        lastError:
+          'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID (or TELEGRAM_CHAT_ID) are configured on the server',
+      };
+      store.notifications[idx] = updated;
+      writeStore(store);
+      return updated;
+    }
+
+    const sendRes = await getEffectiveTransport()(target.message, {
+      parseMode: 'HTML',
+      photoPng: options?.photoPng ?? null,
+      photoFilename: options?.photoFilename,
+    });
     const updated: SignalNotificationRecord = {
       ...target,
-      deliveryStatus: 'DISABLED_NO_CREDENTIALS',
+      attempts: target.attempts + 1,
       lastAttemptAt: nowIso,
-      lastError:
-        'Telegram delivery disabled until TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNEL_ID (or TELEGRAM_CHAT_ID) are configured on the server',
+      deliveryStatus: sendRes.ok ? 'DELIVERED' : 'FAILED',
+      photoFallbackUsed: Boolean(target.photoFallbackUsed || sendRes.photoFallbackUsed),
+      lastError: sendRes.error ? redactSensitiveTokens(sendRes.error) : null,
     };
     store.notifications[idx] = updated;
     writeStore(store);
+    emitNotificationRealtime(updated, store.notifications);
     return updated;
-  }
-
-  const sendRes = await getEffectiveTransport()(target.message, {
-    parseMode: 'HTML',
-    photoPng: options?.photoPng ?? null,
-    photoFilename: options?.photoFilename,
   });
-  const updated: SignalNotificationRecord = {
-    ...target,
-    attempts: target.attempts + 1,
-    lastAttemptAt: nowIso,
-    deliveryStatus: sendRes.ok ? 'DELIVERED' : 'FAILED',
-    photoFallbackUsed: Boolean(target.photoFallbackUsed || sendRes.photoFallbackUsed),
-    lastError: sendRes.error ? redactSensitiveTokens(sendRes.error) : null,
-  };
-  store.notifications[idx] = updated;
-  writeStore(store);
-  emitNotificationRealtime(updated, store.notifications);
-  return updated;
 }
 
 export async function retryFailedSignalNotifications(options?: {
@@ -1455,7 +1463,7 @@ export function listSignalNotifications(options?: {
     filtered = filtered.filter((n) => n.signalId === options.signalId);
   }
 
-  const limit = Math.max(1, Math.min(200, options?.limit ?? 60));
+  const limit = Math.max(1, Math.min(1000, options?.limit ?? 60));
 
   return {
     notifications: filtered.slice(0, limit),
@@ -1593,6 +1601,10 @@ function getEarlySetupStorePath(): string {
     throw new Error('Invalid early setup alerts storage path');
   }
   return resolved;
+}
+
+export async function withEarlySetupAlertsLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  return withFileLock(getEarlySetupStorePath(), fn);
 }
 
 function readEarlySetupStore(): PersistedEarlySetupAlertsStore {

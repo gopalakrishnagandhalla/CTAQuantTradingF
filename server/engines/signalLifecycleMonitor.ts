@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import type {
+  ExchangeId,
   LifecycleMonitorRunResult,
   LifecycleTransitionEvent,
   OhlcvCandle,
@@ -9,6 +10,7 @@ import type {
   SignalLifecycleState,
   SignalResolvedOutcome,
   SignalStateTransition,
+  Timeframe,
 } from '../../src/types/market.ts';
 import { fetchCandlesForExchange } from '../providers/index.ts';
 import {
@@ -19,6 +21,7 @@ import {
   isActiveSignalState,
   listPublishedSignals,
   PRE_ENTRY_SIGNAL_STATES,
+  withSignalPublicationLock,
 } from '../storage/signalPublicationStore.ts';
 import { dispatchLifecycleTransitionAlerts } from './signalNotifier.ts';
 
@@ -426,16 +429,21 @@ export function evaluateSignalLifecycleFromCandles(
 export async function runSignalLifecycleMonitorCycle(options?: {
   signalId?: string;
   nowMs?: number;
+  candleFetcher?: (
+    exchange: ExchangeId,
+    symbol: string,
+    timeframe: Timeframe,
+    limit: number
+  ) => Promise<{ candles: OhlcvCandle[]; error: string | null }>;
 }): Promise<LifecycleMonitorRunResult> {
   const startedMs = options?.nowMs ?? Date.now();
   const startedAt = new Date(startedMs).toISOString();
   const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
   const monitorRunId = `MON-${startedMs.toString(36).toUpperCase()}-${rand}`;
+  const fetchCandles = options?.candleFetcher ?? fetchCandlesForExchange;
 
-  // First sweep any already-expired pre-entry signals cleanly
-  const preSweep = expireStaleSignals(startedMs);
-  let expiredCount = preSweep.expiredCount;
-
+  // Load active targets BEFORE running stale-expiry sweep so valid closed candles inside the
+  // pre-expiry entry window are evaluated before marking any remaining pre-entry signals expired.
   let targets: PublishedResearchSignal[] = [];
   if (options?.signalId) {
     const single = getPublishedSignalById(options.signalId, startedMs);
@@ -443,7 +451,7 @@ export async function runSignalLifecycleMonitorCycle(options?: {
       targets = [single];
     }
   } else {
-    targets = listPublishedSignals({ activeOnly: true, limit: 200, nowMs: startedMs }).signals;
+    targets = listPublishedSignals({ activeOnly: true, limit: 500, nowMs: startedMs }).signals;
   }
 
   const results: SignalLifecycleCheckItem[] = [];
@@ -453,36 +461,13 @@ export async function runSignalLifecycleMonitorCycle(options?: {
   const providerErrors: string[] = [];
   let transitionsCount = 0;
   let ambiguousCount = 0;
-
-  // Include pre-sweep expired pre-entry signals so Telegram visual expiry updates are dispatched reliably
-  for (const expiredSig of preSweep.expiredSignals ?? []) {
-    if (options?.signalId && expiredSig.signalId !== options.signalId) continue;
-    const lastHist = expiredSig.stateHistory[expiredSig.stateHistory.length - 1];
-    updatedSignalsById[expiredSig.signalId] = expiredSig;
-    allEvents.push({
-      signalId: expiredSig.signalId,
-      canonicalAssetId: expiredSig.canonicalAssetId,
-      preferredExchange: expiredSig.preferredExchange,
-      preferredSymbol: expiredSig.preferredSymbol,
-      timeframe: expiredSig.timeframe,
-      direction: expiredSig.direction,
-      eventType: 'SIGNAL_EXPIRED',
-      fromState: lastHist?.fromState ?? 'PUBLISHED',
-      toState: 'EXPIRED',
-      at: lastHist?.at ?? startedAt,
-      observedPrice: lastHist?.observedPrice ?? null,
-      candleTime: lastHist?.candleTime ?? null,
-      reason:
-        lastHist?.reason ??
-        `Signal expired automatically after reaching expiry timestamp ${expiredSig.expiresAt} without entry trigger`,
-    });
-  }
+  let expiredCount = 0;
 
   for (const sig of targets) {
     const checkNowMs = options?.nowMs ?? Date.now();
     const checkedAt = new Date(checkNowMs).toISOString();
 
-    const candleRes = await fetchCandlesForExchange(
+    const candleRes = await fetchCandles(
       sig.preferredExchange,
       sig.preferredSymbol,
       sig.timeframe,
@@ -522,19 +507,21 @@ export async function runSignalLifecycleMonitorCycle(options?: {
       evalOut.candlesProcessed > 0 ||
       evalOut.newState !== evalOut.previousState
     ) {
-      const updatedSig = applySignalLifecycleUpdate({
-        signalId: sig.signalId,
-        newState: evalOut.newState,
-        transitions: evalOut.transitions,
-        entryObservedAt: evalOut.entryObservedAt,
-        entryObservedPrice: evalOut.entryObservedPrice,
-        lastMonitoredAt: checkedAt,
-        lastEvaluatedCandleTime: evalOut.lastEvaluatedCandleTime,
-        highestObservedPrice: evalOut.highestObservedPrice,
-        lowestObservedPrice: evalOut.lowestObservedPrice,
-        targetsObserved: evalOut.targetsObserved,
-        resolvedOutcome: evalOut.resolvedOutcome,
-      });
+      const updatedSig = await withSignalPublicationLock(() =>
+        applySignalLifecycleUpdate({
+          signalId: sig.signalId,
+          newState: evalOut.newState,
+          transitions: evalOut.transitions,
+          entryObservedAt: evalOut.entryObservedAt,
+          entryObservedPrice: evalOut.entryObservedPrice,
+          lastMonitoredAt: checkedAt,
+          lastEvaluatedCandleTime: evalOut.lastEvaluatedCandleTime,
+          highestObservedPrice: evalOut.highestObservedPrice,
+          lowestObservedPrice: evalOut.lowestObservedPrice,
+          targetsObserved: evalOut.targetsObserved,
+          resolvedOutcome: evalOut.resolvedOutcome,
+        })
+      );
       if (updatedSig) {
         updatedSignalsById[sig.signalId] = updatedSig;
       }
@@ -564,6 +551,34 @@ export async function runSignalLifecycleMonitorCycle(options?: {
       events: evalOut.events,
       providerError: candleRes.error,
       checkedAt,
+    });
+  }
+
+  // Sweep any remaining pre-entry signals that have passed expiresAt without valid entry candles
+  const postSweepNowMs = options?.nowMs ?? Date.now();
+  const postSweep = await withSignalPublicationLock(() => expireStaleSignals(postSweepNowMs));
+  for (const expiredSig of postSweep.expiredSignals ?? []) {
+    if (options?.signalId && expiredSig.signalId !== options.signalId) continue;
+    if (updatedSignalsById[expiredSig.signalId]) continue;
+    expiredCount += 1;
+    const lastHist = expiredSig.stateHistory[expiredSig.stateHistory.length - 1];
+    updatedSignalsById[expiredSig.signalId] = expiredSig;
+    allEvents.push({
+      signalId: expiredSig.signalId,
+      canonicalAssetId: expiredSig.canonicalAssetId,
+      preferredExchange: expiredSig.preferredExchange,
+      preferredSymbol: expiredSig.preferredSymbol,
+      timeframe: expiredSig.timeframe,
+      direction: expiredSig.direction,
+      eventType: 'SIGNAL_EXPIRED',
+      fromState: lastHist?.fromState ?? 'PUBLISHED',
+      toState: 'EXPIRED',
+      at: lastHist?.at ?? new Date(postSweepNowMs).toISOString(),
+      observedPrice: lastHist?.observedPrice ?? null,
+      candleTime: lastHist?.candleTime ?? null,
+      reason:
+        lastHist?.reason ??
+        `Signal expired automatically after reaching expiry timestamp ${expiredSig.expiresAt} without entry trigger`,
     });
   }
 

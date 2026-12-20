@@ -30,6 +30,7 @@ import {
 import {
   publishPipelineRunSignals,
   listPublishedSignals,
+  withSignalPublicationLock,
 } from '../storage/signalPublicationStore.ts';
 import { runAutomatedCandidateDiscovery, type DiscoveryRunOverrides } from './candidateDiscovery.ts';
 import { evaluateConfluence } from './confluence.ts';
@@ -57,6 +58,7 @@ import {
   dispatchPublishedSignalAlerts,
   dispatchSystemFailureAlert,
   recordEarlySetupAlerts,
+  withEarlySetupAlertsLock,
 } from './signalNotifier.ts';
 import { analyzeMarketStructure, smcConfigToStructureOptions } from './structure.ts';
 import { rankBestExecutionVenue, type VenueSnapshotInput } from './venueSelector.ts';
@@ -981,10 +983,12 @@ export async function runAutomatedSignalPipeline(
   };
 
   if (overrides?.publishSignals !== false) {
-    result.publication = publishPipelineRunSignals(result, {
-      config: effectiveConfig,
-      nowMs: completedMs,
-    });
+    result.publication = await withSignalPublicationLock(() =>
+      publishPipelineRunSignals(result, {
+        config: effectiveConfig,
+        nowMs: completedMs,
+      })
+    );
 
     if (result.publication.publishedSignals.length > 0) {
       await dispatchPublishedSignalAlerts(result.publication.publishedSignals, {
@@ -994,7 +998,7 @@ export async function runAutomatedSignalPipeline(
     }
 
     // Record developing Early Setups separately from confirmed signals (never published into signal-store or Telegram signal stream)
-    recordEarlySetupAlerts(evaluatedCandidates, completedMs);
+    await withEarlySetupAlertsLock(() => recordEarlySetupAlerts(evaluatedCandidates, completedMs));
 
     const dqBlocked = evaluatedCandidates.filter((c) => c.dataQualityStatus !== 'PASS');
     if (dqBlocked.length > 0) {

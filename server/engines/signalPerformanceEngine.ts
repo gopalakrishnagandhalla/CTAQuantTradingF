@@ -478,7 +478,7 @@ export function computeStoredSignalPerformance(
   filters?: SignalPerformanceFilters,
   nowMs = Date.now()
 ): AutomatedSignalPerformanceReport {
-  const listed = listPublishedSignals({ limit: 200, nowMs });
+  const listed = listPublishedSignals({ limit: 2000, nowMs });
   return computeAutomatedSignalPerformance(listed.signals, filters, nowMs);
 }
 
@@ -762,8 +762,8 @@ export function computeStoredTelegramSignalScorecard(
   options?: TelegramScorecardOptions
 ): TelegramSignalScorecardReport {
   const nowMs = options?.nowMs ?? Date.now();
-  const listed = listPublishedSignals({ limit: 200, nowMs });
-  const notifRes = listSignalNotifications({ limit: 250 });
+  const listed = listPublishedSignals({ limit: 2000, nowMs });
+  const notifRes = listSignalNotifications({ limit: 1000 });
   return computeTelegramSignalScorecard(listed.signals, notifRes.notifications, options);
 }
 
