@@ -293,11 +293,19 @@ export const MarketDataPage: React.FC<MarketDataPageProps> = ({
             </div>
           </div>
 
-          {/* OHLCV Chart */}
+          {/* OHLCV Chart with Live Candle Check */}
           <CandlestickChart
             candles={bundle.candles.filter((c) => c.isClosed)}
+            formingCandle={bundle.candles.find((c) => !c.isClosed) ?? null}
+            liveTick={liveTick}
+            timeframe={timeframe}
+            wsConnectionState={wsConnectionState}
+            titleLabel={`${bundle.exchangeSymbol} · ${bundle.exchange.toUpperCase()} · ${timeframe}`}
+            onCandleClosed={() => {
+              if (!loading) void fetchBundle(bundle.exchange, bundle.exchangeSymbol, timeframe);
+            }}
             timezone={settings.timezone}
-            height={360}
+            height={380}
           />
 
           {/* Order Book + Contract Metadata */}

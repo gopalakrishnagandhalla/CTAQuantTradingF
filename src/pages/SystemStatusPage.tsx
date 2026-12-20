@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Activity, AlertTriangle, Database, Radio, RefreshCw, ShieldCheck } from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge.tsx';
 import { WorkerOperationsPanel } from '../components/WorkerOperationsPanel.tsx';
@@ -9,7 +9,7 @@ import {
   SkeletonRows,
   TerminalCard,
 } from '../components/ui.tsx';
-import type { UserSettings } from '../types/market.ts';
+import type { MarketStreamStatus, UserSettings } from '../types/market.ts';
 import { api, type SystemStatusResponse } from '../utils/api.ts';
 import { formatTimestamp, formatUtcIso } from '../utils/format.ts';
 
@@ -46,8 +46,32 @@ export const SystemStatusPage: React.FC<SystemStatusPageProps> = ({
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [probedStatus, setProbedStatus] = useState<SystemStatusResponse | null>(null);
+  const [feedHealth, setFeedHealth] = useState<
+    | (MarketStreamStatus & {
+        corruptStorageWarnings?: Array<{
+          filePath: string;
+          backupPath: string | null;
+          error: string;
+          detectedAt: string;
+        }>;
+      })
+    | null
+  >(null);
 
   const activeStatus = probedStatus ?? status;
+
+  const fetchFeedHealth = useCallback(async () => {
+    try {
+      const data = await api.getFeedHealth(settings.apiBaseUrl);
+      setFeedHealth(data);
+    } catch {
+      // Optional telemetry panel; ignore transient errors silently
+    }
+  }, [settings.apiBaseUrl]);
+
+  useEffect(() => {
+    void fetchFeedHealth();
+  }, [fetchFeedHealth]);
 
   const handleRunProbe = async () => {
     setProbing(true);
@@ -56,6 +80,7 @@ export const SystemStatusPage: React.FC<SystemStatusPageProps> = ({
       const fresh = await api.probeSystemHealth(settings.apiBaseUrl);
       setProbedStatus(fresh);
       onRefresh();
+      void fetchFeedHealth();
     } catch (e: unknown) {
       setProbeError(e instanceof Error ? e.message : 'Live provider probe failed');
     } finally {
@@ -416,6 +441,68 @@ export const SystemStatusPage: React.FC<SystemStatusPageProps> = ({
                   </div>
                 </div>
               </div>
+            </TerminalCard>
+          )}
+
+          {feedHealth && (
+            <TerminalCard
+              title="Live Feed Quality (Per-Asset)"
+              subtitle={`Rotating REST fallback queue coverage: ${feedHealth.fallbackQueueCoveragePct ?? 0}% · Corrupt storage warnings: ${feedHealth.corruptStorageWarnings?.length ?? 0}`}
+              action={<Radio className="w-4 h-4 text-teal-400" />}
+              noPadding
+            >
+              {feedHealth.corruptStorageWarnings && feedHealth.corruptStorageWarnings.length > 0 && (
+                <div className="p-3 bg-amber-950/30 border-b border-amber-500/30 text-xs text-amber-200 space-y-1">
+                  <div className="font-semibold">Quarantined Corrupt Storage Files</div>
+                  {feedHealth.corruptStorageWarnings.map((w) => (
+                    <div key={`${w.filePath}-${w.detectedAt}`} className="font-mono text-[11px] text-amber-100/90">
+                      {w.filePath} {w.backupPath ? `→ ${w.backupPath}` : ''} ({w.error})
+                    </div>
+                  ))}
+                </div>
+              )}
+              {!feedHealth.assetHealth || feedHealth.assetHealth.length === 0 ? (
+                <div className="p-5 text-center text-xs text-slate-400">
+                  No per-asset feed telemetry recorded yet. Subscribe to live streams to populate freshness and exchange lag metrics.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="border-b border-[#1A2844] text-slate-400 text-left bg-[#0A1120]">
+                        <th className="py-2 px-4 font-medium">Asset</th>
+                        <th className="py-2 px-3 font-medium">Exchange</th>
+                        <th className="py-2 px-3 font-medium">Transport</th>
+                        <th className="py-2 px-3 font-medium">Freshness</th>
+                        <th className="py-2 px-3 font-medium text-right">Age</th>
+                        <th className="py-2 px-3 font-medium text-right">Exch Lag</th>
+                        <th className="py-2 px-4 font-medium text-right">Spread</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#15223D]">
+                      {feedHealth.assetHealth.map((row) => (
+                        <tr key={`${row.exchange}-${row.exchangeSymbol}`} className="hover:bg-[#111C33]">
+                          <td className="py-2 px-4 font-semibold text-slate-100">{row.canonicalAssetId}</td>
+                          <td className="py-2 px-3 uppercase text-slate-300">{row.exchange}</td>
+                          <td className="py-2 px-3 font-mono text-[11px] text-slate-300">{row.transport}</td>
+                          <td className="py-2 px-3">
+                            <StatusBadge label={row.stale ? 'STALE' : 'FRESH'} tone={row.stale ? 'warn' : 'pass'} />
+                          </td>
+                          <td className="py-2 px-3 tabular text-right text-slate-200">
+                            {row.ageMs !== null ? `${(row.ageMs / 1000).toFixed(1)}s` : '—'}
+                          </td>
+                          <td className="py-2 px-3 tabular text-right text-slate-300">
+                            {row.exchangeLagMs !== null ? `${row.exchangeLagMs} ms` : '—'}
+                          </td>
+                          <td className="py-2 px-4 tabular text-right text-slate-300">
+                            {row.spreadBps !== null ? `${row.spreadBps.toFixed(2)} bps` : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </TerminalCard>
           )}
 

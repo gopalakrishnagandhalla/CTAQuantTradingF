@@ -677,10 +677,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     realtimeClientRef.current?.subscribe(canonicalAssetId, exchange);
   }, []);
 
-  // Connect & maintain live WebSocket feed to /ws on port 3000
+  // Connect & maintain authenticated live WebSocket feed to /ws on port 3000
   useEffect(() => {
+    if (!authReady || !user) {
+      setWsConnectionState('disconnected');
+      return;
+    }
     const wsUrl = resolveRealtimeWsUrl(settings.apiBaseUrl);
     const client = new RealtimeWsClient(wsUrl, {
+      getWsTicket: async () => {
+        try {
+          const res = await api.createWsTicket(settings.apiBaseUrl);
+          return res.ticket;
+        } catch {
+          return null;
+        }
+      },
       onStateChange: (nextState) => {
         setWsConnectionState(nextState);
       },
@@ -788,7 +800,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         realtimeClientRef.current = null;
       }
     };
-  }, [settings.apiBaseUrl, scheduleCloudSyncAfterPush]);
+  }, [authReady, user?.uid, settings.apiBaseUrl, scheduleCloudSyncAfterPush]);
 
   useEffect(() => {
     if (!authReady) return;

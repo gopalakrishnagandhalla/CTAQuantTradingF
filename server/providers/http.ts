@@ -300,7 +300,44 @@ export async function safeFetchJson<T>(options: FetchJsonOptions): Promise<Fetch
         };
       }
 
+      const MAX_PROVIDER_RESPONSE_BYTES = 5 * 1024 * 1024;
+      const contentLengthHeader = response.headers.get('content-length');
+      if (contentLengthHeader) {
+        const declared = Number(contentLengthHeader);
+        if (Number.isFinite(declared) && declared > MAX_PROVIDER_RESPONSE_BYTES) {
+          metric.failedRequests += 1;
+          lastError = `Provider ${provider} response exceeded ${MAX_PROVIDER_RESPONSE_BYTES} byte safety cap (declared=${declared})`;
+          metric.lastError = lastError;
+          metric.status = 'DEGRADED';
+          recordFailure(provider, response.status, latencyMs, lastError);
+          return {
+            ok: false,
+            data: null,
+            status: response.status,
+            latencyMs,
+            fetchedAt: new Date().toISOString(),
+            error: lastError,
+          };
+        }
+      }
+
       const rawText = await response.text();
+      if (Buffer.byteLength(rawText, 'utf-8') > MAX_PROVIDER_RESPONSE_BYTES) {
+        metric.failedRequests += 1;
+        lastError = `Provider ${provider} response body exceeded ${MAX_PROVIDER_RESPONSE_BYTES} byte safety cap`;
+        metric.lastError = lastError;
+        metric.status = 'DEGRADED';
+        recordFailure(provider, response.status, latencyMs, lastError);
+        return {
+          ok: false,
+          data: null,
+          status: response.status,
+          latencyMs,
+          fetchedAt: new Date().toISOString(),
+          error: lastError,
+        };
+      }
+
       let json: T;
       try {
         json = JSON.parse(rawText) as T;

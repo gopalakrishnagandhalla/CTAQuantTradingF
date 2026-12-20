@@ -50,6 +50,7 @@ import type {
   SignalQualityAuditReport,
   SignalReplayReport,
   SignalStoreSummary,
+  SlFailureAnalysisReport,
   StoredAutoSignalConfig,
   StrategyEvaluationResult,
   TelegramScorecardScope,
@@ -918,5 +919,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  createWsTicket: (baseUrl: string) =>
+    apiRequest<{ ticket: string; expiresAt: string }>(baseUrl, '/ws/ticket', {
+      method: 'POST',
+    }),
+
+  getFeedHealth: (baseUrl: string) =>
+    apiRequest<MarketStreamStatus & { corruptStorageWarnings?: Array<{ filePath: string; backupPath: string | null; error: string; detectedAt: string }> }>(
+      baseUrl,
+      '/system/feed-health'
+    ),
+
+  getSlFailureAnalysis: (baseUrl: string) =>
+    apiRequest<SlFailureAnalysisReport>(baseUrl, '/signals/sl-failure-analysis'),
 };
 

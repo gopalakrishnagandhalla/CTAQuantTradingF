@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { SignalReplayDrawer } from '../components/SignalReplayDrawer.tsx';
 import { useAppState } from '../context/AppContext.tsx';
+import { useFirebaseAuth } from '../context/FirebaseAuthContext.tsx';
 import type {
   ExchangeId,
   PrimaryTimeframe,
@@ -17,6 +18,7 @@ import type {
   SignalLossCauseLabel,
   SignalPerformanceGroupRow,
   SignalQualityAuditReport,
+  SlFailureAnalysisReport,
   UserSettings,
 } from '../types/market.ts';
 import { api } from '../utils/api.ts';
@@ -174,8 +176,10 @@ export const SignalAuditPage: React.FC<SignalAuditPageProps> = ({
   onInspectSignalCenter,
 }) => {
   const { signalPushVersion } = useAppState();
+  const { user, authReady } = useFirebaseAuth();
 
   const [report, setReport] = useState<SignalQualityAuditReport | null>(null);
+  const [slReport, setSlReport] = useState<SlFailureAnalysisReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -220,6 +224,25 @@ export const SignalAuditPage: React.FC<SignalAuditPageProps> = ({
   useEffect(() => {
     void fetchAudit();
   }, [fetchAudit, signalPushVersion]);
+
+  useEffect(() => {
+    if (!authReady || !user) {
+      setSlReport(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getSlFailureAnalysis(settings.apiBaseUrl)
+      .then((res) => {
+        if (!cancelled) setSlReport(res);
+      })
+      .catch(() => {
+        if (!cancelled) setSlReport(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user, settings.apiBaseUrl, signalPushVersion]);
 
   const bucketTabs = useMemo(
     () => [
@@ -592,6 +615,79 @@ export const SignalAuditPage: React.FC<SignalAuditPageProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Dedicated Stop-Loss Failure Attribution (Authenticated) */}
+      {slReport && (
+        <div className="bg-[#0C1425] border border-[#1E2E4A] rounded p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#1A2844]">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">
+                Stop-Loss Failure Attribution (8 Categories)
+              </h2>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Auto-widen stops disabled · Any stop adjustment requires positive out-of-sample expectancy with identical monetary risk caps
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums">
+              <span className="text-slate-300">
+                Stop-Out Rate:{' '}
+                <strong className="text-rose-300">
+                  {slReport.stopOutFrequencyPct !== null ? `${slReport.stopOutFrequencyPct.toFixed(1)}%` : '—'}
+                </strong>
+              </span>
+              <span className="text-slate-300">
+                Avg Stop:{' '}
+                <strong className="text-teal-300">
+                  {slReport.avgStopDistanceAtr !== null ? `${slReport.avgStopDistanceAtr.toFixed(2)} ATR` : '—'}
+                </strong>
+              </span>
+              <span className="text-slate-300">
+                Net Exp:{' '}
+                <strong
+                  className={
+                    slReport.netExpectancyR === null
+                      ? 'text-slate-400'
+                      : slReport.netExpectancyR >= 0
+                        ? 'text-emerald-300'
+                        : 'text-rose-300'
+                  }
+                >
+                  {fmtR(slReport.netExpectancyR, true)}
+                </strong>
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+            {slReport.categories.map((cat) => (
+              <div key={cat.category} className="bg-[#080E1A] border border-[#1A2844] rounded p-2.5 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] text-slate-200 truncate" title={cat.category}>
+                    {cat.category}
+                  </span>
+                  <span className={`font-mono font-semibold tabular-nums ${cat.count > 0 ? 'text-rose-300' : 'text-slate-500'}`}>
+                    {cat.count}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400">
+                  <span>{cat.shareOfLossesPct !== null ? `${cat.shareOfLossesPct.toFixed(1)}% share` : '—'}</span>
+                  <span>
+                    {cat.avgStopDistanceAtr !== null ? `${cat.avgStopDistanceAtr.toFixed(2)} ATR` : 'ATR —'}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {slReport.recommendations.length > 0 && (
+            <div className="pt-2 border-t border-[#152238] space-y-1 text-[11px] text-slate-300">
+              {slReport.recommendations.map((rec) => (
+                <div key={rec} className="leading-relaxed">• {rec}</div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Validation Performance Segmentation */}
       <div className="space-y-3">

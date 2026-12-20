@@ -8,7 +8,7 @@ import type {
   PrimaryTimeframe,
 } from '../../src/types/market.ts';
 import { realtimeEventBus } from '../realtime/eventBus.ts';
-import { atomicWriteJsonFile } from './fileMutex.ts';
+import { atomicWriteJsonFile, readJsonFileSafe } from './fileMutex.ts';
 
 let customResearchDir: string | null = null;
 
@@ -40,14 +40,11 @@ function atomicWriteJson(filePath: string, payload: unknown): void {
 }
 
 function readJsonArray<T>(filePath: string): T[] {
-  try {
-    if (!fs.existsSync(filePath)) return [];
-    const raw = fs.readFileSync(filePath, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
-  } catch {
-    return [];
-  }
+  return readJsonFileSafe<T[]>(
+    filePath,
+    (parsed): parsed is T[] => Array.isArray(parsed),
+    []
+  );
 }
 
 /* ============================================================

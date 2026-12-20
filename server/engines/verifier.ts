@@ -92,6 +92,8 @@ export interface VerifierInputSnapshot {
   fundingConfig?: FundingConfig;
   /** Optional Phase 5 multi-target Entry/SL/T1-T2-T3 risk plan for independent verification */
   riskPlan?: MultiTargetRiskPlan | null;
+  /** When true, missing mandatory raw snapshots (contract, primary candles, order book, funding) fail closed as BLOCKED */
+  requireRawSnapshots?: boolean;
 }
 
 function isPrimaryTimeframe(tf: string): tf is PrimaryTimeframe {
@@ -997,29 +999,53 @@ export function runIndependentResearchVerification(
     });
   }
 
-  // E6. Exchange Instrument Identity Verification
+  // E6. Exchange Instrument Identity Verification (fail-closed on missing or invalid contract metadata)
   const isKnownExchange = SUPPORTED_EXCHANGES.includes(input.exchange as (typeof SUPPORTED_EXCHANGES)[number]);
   const symbolClean = typeof input.exchangeSymbol === 'string' && /^[A-Z0-9-]{4,24}$/.test(input.exchangeSymbol);
-  let idStatus: CheckStatus = 'PASS';
-  let idDetail = `Verified exchange=${input.exchange.toUpperCase()}, symbol=${input.exchangeSymbol}`;
+  let idStatus: CheckStatus = 'BLOCKED';
+  let idDetail = `Verified exchange contract metadata is required for ${input.exchange.toUpperCase()} ${input.exchangeSymbol}`;
 
   if (!isKnownExchange || !symbolClean) {
     idStatus = 'FAIL';
     idDetail = `Unrecognized exchange (${input.exchange}) or malformed symbol (${input.exchangeSymbol})`;
-  } else if (input.rawContract !== undefined) {
+  } else if (!input.rawContract) {
+    idStatus = 'BLOCKED';
+    idDetail = `Missing verified exchange contract metadata (rawContract) for ${input.exchange.toUpperCase()} ${input.exchangeSymbol}`;
+  } else {
     const rc = input.rawContract;
-    if (
-      !rc ||
-      !rc.verified ||
-      !rc.active ||
-      rc.contractType !== 'PERPETUAL' ||
-      rc.exchange !== input.exchange ||
-      rc.exchangeSymbol !== input.exchangeSymbol
-    ) {
+    const contractErrors: string[] = [];
+    if (!rc.verified) contractErrors.push('contract.verified=false');
+    if (!rc.active) contractErrors.push('contract.active=false');
+    if (rc.contractType !== 'PERPETUAL') contractErrors.push(`contractType=${rc.contractType} (expected PERPETUAL)`);
+    if (rc.exchange !== input.exchange) contractErrors.push(`exchange mismatch (${rc.exchange} vs ${input.exchange})`);
+    if (rc.exchangeSymbol !== input.exchangeSymbol) contractErrors.push(`symbol mismatch (${rc.exchangeSymbol} vs ${input.exchangeSymbol})`);
+    if ((rc.quoteCurrency ?? '').toUpperCase() !== 'USDT') {
+      contractErrors.push(`quoteCurrency=${rc.quoteCurrency || 'MISSING'} (expected USDT)`);
+    }
+    if ((rc.settlementCurrency ?? '').toUpperCase() !== 'USDT') {
+      contractErrors.push(`settlementCurrency=${rc.settlementCurrency || 'MISSING'} (expected USDT)`);
+    }
+    if (typeof rc.tickSize !== 'number' || !Number.isFinite(rc.tickSize) || rc.tickSize <= 0) {
+      contractErrors.push(`invalid tickSize (${String(rc.tickSize)})`);
+    }
+    if (typeof rc.quantityStep !== 'number' || !Number.isFinite(rc.quantityStep) || rc.quantityStep <= 0) {
+      contractErrors.push(`invalid lotSize/quantityStep (${String(rc.quantityStep)})`);
+    }
+    if (typeof rc.minOrderQty !== 'number' || !Number.isFinite(rc.minOrderQty) || rc.minOrderQty <= 0) {
+      contractErrors.push(`invalid minOrderQty (${String(rc.minOrderQty)})`);
+    }
+    if (rc.minNotional !== null && rc.minNotional !== undefined) {
+      if (typeof rc.minNotional !== 'number' || !Number.isFinite(rc.minNotional) || rc.minNotional <= 0) {
+        contractErrors.push(`invalid minNotional (${String(rc.minNotional)})`);
+      }
+    }
+
+    if (contractErrors.length > 0) {
       idStatus = 'FAIL';
-      idDetail = `Contract identity validation failed for ${input.exchange.toUpperCase()} ${input.exchangeSymbol}`;
+      idDetail = `Contract identity validation failed for ${input.exchange.toUpperCase()} ${input.exchangeSymbol}: ${contractErrors.join('; ')}`;
     } else {
-      idDetail = `Contract ${rc.exchangeSymbol} (${rc.canonicalAssetId ?? 'mapped'}, ${rc.contractType}) verified active on ${rc.exchange.toUpperCase()}`;
+      idStatus = 'PASS';
+      idDetail = `Contract ${rc.exchangeSymbol} (${rc.canonicalAssetId ?? 'mapped'}, ${rc.contractType}, quote=${rc.quoteCurrency}, tick=${rc.tickSize}, lot=${rc.quantityStep}, minQty=${rc.minOrderQty}${rc.minNotional ? `, minNotional=${rc.minNotional}` : ''}) verified active on ${rc.exchange.toUpperCase()}`;
     }
   }
   extendedChecks.push({
@@ -1029,13 +1055,15 @@ export function runIndependentResearchVerification(
     detail: idDetail,
   });
 
-  // E7. Data Freshness Audit
+  // E7. Data Freshness Audit (unavailable order-book freshness must NOT be reported as verified PASS)
   const dataFreshnessStatus: CheckStatus =
-    dqStatus === 'PASS' && (freshStatus === 'PASS' || freshStatus === 'UNAVAILABLE')
+    dqStatus === 'PASS' && freshStatus === 'PASS'
       ? 'PASS'
-      : dqStatus !== 'PASS'
-        ? dqStatus
-        : freshStatus;
+      : dqStatus === 'BLOCKED' || freshStatus === 'BLOCKED' || freshStatus === 'UNAVAILABLE'
+        ? 'BLOCKED'
+        : dqStatus !== 'PASS'
+          ? dqStatus
+          : freshStatus;
   extendedChecks.push({
     id: 'data_freshness_recency',
     label: 'Extended G. Data Freshness Recency',
@@ -1043,8 +1071,27 @@ export function runIndependentResearchVerification(
     detail:
       dataFreshnessStatus === 'PASS'
         ? `Closed candles (${dqRecheck.report.latestClosedCandleAgeMs ?? 0}ms old) and L2 book fresh`
-        : `Data freshness check flagged non-PASS (${dqStatus}/${freshStatus})`,
+        : `Data freshness check flagged non-PASS (candles=${dqStatus}, orderBook=${freshStatus})`,
   });
+
+  // E8. Mandatory Raw Source Snapshot Completeness (enforced when requireRawSnapshots=true)
+  if (input.requireRawSnapshots) {
+    const missingRaw: string[] = [];
+    if (!input.rawContract) missingRaw.push('rawContract');
+    if (!Array.isArray(input.rawPrimaryCandles) || input.rawPrimaryCandles.length === 0) missingRaw.push('rawPrimaryCandles');
+    if (!input.rawOrderBook) missingRaw.push('rawOrderBook');
+    if (!input.rawFunding) missingRaw.push('rawFunding');
+    if (!input.rawMtfCandles) missingRaw.push('rawMtfCandles');
+    extendedChecks.push({
+      id: 'raw_snapshot_completeness',
+      label: 'Extended I. Mandatory Raw Snapshot Evidence',
+      status: missingRaw.length === 0 ? 'PASS' : 'BLOCKED',
+      detail:
+        missingRaw.length === 0
+          ? 'All mandatory raw source snapshots supplied for independent recomputation'
+          : `Missing mandatory raw source snapshot(s): ${missingRaw.join(', ')}`,
+    });
+  }
 
   const combinedAuditChecks = [...checks, ...extendedChecks];
   const rejectionReasons = combinedAuditChecks

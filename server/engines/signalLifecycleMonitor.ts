@@ -463,11 +463,36 @@ export async function runSignalLifecycleMonitorCycle(options?: {
   let ambiguousCount = 0;
   let expiredCount = 0;
 
-  for (const sig of targets) {
+  const concurrency = Math.max(1, Math.min(4, targets.length || 1));
+  const candlePromiseCache = new Map<string, Promise<{ candles: OhlcvCandle[]; error: string | null }>>();
+
+  const fetchCandlesDeduped = (
+    exchange: ExchangeId,
+    symbol: string,
+    timeframe: Timeframe,
+    limit: number
+  ): Promise<{ candles: OhlcvCandle[]; error: string | null }> => {
+    const key = `${exchange}:${symbol}:${timeframe}:${limit}`;
+    const existing = candlePromiseCache.get(key);
+    if (existing) return existing;
+    const p = (async () => {
+      const first = await fetchCandles(exchange, symbol, timeframe, limit);
+      if (first.error && first.candles.length === 0) {
+        await new Promise((r) => setTimeout(r, 150));
+        return fetchCandles(exchange, symbol, timeframe, limit);
+      }
+      return first;
+    })();
+    candlePromiseCache.set(key, p);
+    return p;
+  };
+
+  let cursor = 0;
+  const processTarget = async (sig: PublishedResearchSignal): Promise<void> => {
     const checkNowMs = options?.nowMs ?? Date.now();
     const checkedAt = new Date(checkNowMs).toISOString();
 
-    const candleRes = await fetchCandles(
+    const candleRes = await fetchCandlesDeduped(
       sig.preferredExchange,
       sig.preferredSymbol,
       sig.timeframe,
@@ -493,7 +518,7 @@ export async function runSignalLifecycleMonitorCycle(options?: {
         providerError: candleRes.error,
         checkedAt,
       });
-      continue;
+      return;
     }
 
     if (candleRes.candles.length > 0) {
@@ -552,7 +577,17 @@ export async function runSignalLifecycleMonitorCycle(options?: {
       providerError: candleRes.error,
       checkedAt,
     });
-  }
+  };
+
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (cursor < targets.length) {
+        const idx = cursor;
+        cursor += 1;
+        await processTarget(targets[idx]);
+      }
+    })
+  );
 
   // Sweep any remaining pre-entry signals that have passed expiresAt without valid entry candles
   const postSweepNowMs = options?.nowMs ?? Date.now();

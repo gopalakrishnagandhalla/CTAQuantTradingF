@@ -2,6 +2,7 @@ import {
   SUPPORTED_EXCHANGES,
   type ExchangeId,
   type ExchangeStreamHealth,
+  type FeedAssetHealth,
   type MarketStreamStatus,
   type StreamTickerTick,
 } from '../../src/types/market.ts';
@@ -256,6 +257,9 @@ export class MarketStreamManager {
   private fallbackPollInFlight = false;
   private enableFallbackPoll = false;
   private subscribeSeq = 1;
+  private fallbackCursor = 0;
+  private fallbackBatchSize = 4;
+  private fallbackCoveredAssets = new Set<string>();
 
   constructor(wsFactory?: WebSocketFactory) {
     this.wsFactory =
@@ -370,7 +374,19 @@ export class MarketStreamManager {
       if (!hasDegraded) return;
       this.fallbackPollInFlight = true;
       try {
-        await this.refreshRestFallbackTicks(this.activeExchanges, this.activeSymbols.slice(0, 6));
+        // Rate-limited rotating queue: advances cursor each cycle so EVERY subscribed asset gets refreshed
+        const total = this.activeSymbols.length;
+        const batch: string[] = [];
+        if (total > 0) {
+          const count = Math.min(this.fallbackBatchSize, total);
+          for (let k = 0; k < count; k += 1) {
+            const sym = this.activeSymbols[(this.fallbackCursor + k) % total];
+            batch.push(sym);
+            this.fallbackCoveredAssets.add(sym);
+          }
+          this.fallbackCursor = (this.fallbackCursor + count) % total;
+        }
+        await this.refreshRestFallbackTicks(this.activeExchanges, batch);
       } catch {
         // Ignore transient network errors inside background poller
       } finally {
@@ -678,7 +694,7 @@ export class MarketStreamManager {
     canonicalAssets?: string[]
   ): Promise<{ updated: number; errors: string[] }> {
     const targetExchanges = exchanges && exchanges.length > 0 ? exchanges : this.activeExchanges;
-    const targetAssets = (canonicalAssets && canonicalAssets.length > 0 ? canonicalAssets : this.activeSymbols).slice(0, 6);
+    const targetAssets = canonicalAssets && canonicalAssets.length > 0 ? canonicalAssets : this.activeSymbols;
     const errors: string[] = [];
     let updated = 0;
 
@@ -702,6 +718,7 @@ export class MarketStreamManager {
             transport: 'REST_FALLBACK',
           };
           this.ticks.set(`${ex}:${asset}`, tick);
+          this.fallbackCoveredAssets.add(asset);
           entry.state = 'DEGRADED_REST_FALLBACK';
           entry.transport = 'REST_FALLBACK';
           entry.lastMessageAt = res.fetchedAt;
@@ -756,14 +773,66 @@ export class MarketStreamManager {
     return this.ticks.get(`${exchange}:${canonicalAssetId.toUpperCase().trim()}`) ?? null;
   }
 
-  public getStatus(): MarketStreamStatus {
+  public isAssetFeedFresh(
+    exchange: ExchangeId,
+    canonicalAssetId: string,
+    maxAgeMs = STALE_TICK_THRESHOLD_MS,
+    nowMs = Date.now()
+  ): boolean {
+    const tick = this.getLatestTick(exchange, canonicalAssetId);
+    if (!tick) return false;
+    const receivedMs = Date.parse(tick.receivedAt);
+    if (!Number.isFinite(receivedMs) || nowMs - receivedMs > maxAgeMs) return false;
+    if (tick.exchangeTimestamp !== null && Number.isFinite(tick.exchangeTimestamp)) {
+      return nowMs - tick.exchangeTimestamp <= maxAgeMs * 2;
+    }
+    return true;
+  }
+
+  public getStatus(nowMs = Date.now()): MarketStreamStatus {
+    const assetHealth: FeedAssetHealth[] = [];
+    for (const ex of this.activeExchanges) {
+      for (const asset of this.activeSymbols) {
+        const tick = this.ticks.get(`${ex}:${asset}`) ?? null;
+        const receivedMs = tick ? Date.parse(tick.receivedAt) : NaN;
+        const ageMs = Number.isFinite(receivedMs) ? Math.max(0, nowMs - receivedMs) : null;
+        const exchangeLagMs =
+          tick?.exchangeTimestamp !== null && tick?.exchangeTimestamp !== undefined && Number.isFinite(receivedMs)
+            ? Math.max(0, receivedMs - tick.exchangeTimestamp)
+            : null;
+        assetHealth.push({
+          exchange: ex,
+          canonicalAssetId: asset,
+          exchangeSymbol: toExchangeSymbolForStream(ex, asset),
+          transport: tick ? tick.transport : 'NONE',
+          lastReceivedAt: tick?.receivedAt ?? null,
+          exchangeTimestamp: tick?.exchangeTimestamp ?? null,
+          ageMs,
+          exchangeLagMs,
+          stale: ageMs === null || ageMs > STALE_TICK_THRESHOLD_MS,
+          spreadBps: tick?.spreadBps ?? null,
+        });
+      }
+    }
+
+    const totalAssets = this.activeSymbols.length;
+    const coveredCount = this.activeSymbols.filter(
+      (a) =>
+        this.fallbackCoveredAssets.has(a) ||
+        this.activeExchanges.some((ex) => this.ticks.has(`${ex}:${a}`))
+    ).length;
+    const fallbackQueueCoveragePct =
+      totalAssets > 0 ? Number(((coveredCount / totalAssets) * 100).toFixed(1)) : 100;
+
     return {
       active: this.active,
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
       exchanges: SUPPORTED_EXCHANGES.map((ex) => ({ ...this.health.get(ex)! })),
       liveTicks: Array.from(this.ticks.values()).sort((a, b) =>
         `${a.canonicalAssetId}:${a.exchange}`.localeCompare(`${b.canonicalAssetId}:${b.exchange}`)
       ),
+      assetHealth,
+      fallbackQueueCoveragePct,
     };
   }
 }

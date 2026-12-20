@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import type http from 'http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { SUPPORTED_EXCHANGES, type ExchangeId } from '../../src/types/market.ts';
@@ -10,6 +11,40 @@ import { loadAutoSignalConfig } from '../storage/signalConfigStore.ts';
 import { listPublishedSignals } from '../storage/signalPublicationStore.ts';
 import { scanWorker } from '../worker/scanWorker.ts';
 import { realtimeEventBus, type ServerRealtimeEvent } from './eventBus.ts';
+
+const WS_TICKET_TTL_MS = 30_000;
+const MAX_WS_TICKETS = 500;
+const wsTickets = new Map<string, { uid: string; expiresAtMs: number }>();
+
+function pruneExpiredWsTickets(nowMs = Date.now()): void {
+  for (const [k, v] of wsTickets.entries()) {
+    if (v.expiresAtMs <= nowMs) {
+      wsTickets.delete(k);
+    }
+  }
+}
+
+export function issueWsTicket(uid: string, ttlMs = WS_TICKET_TTL_MS): { ticket: string; expiresAt: string } {
+  const nowMs = Date.now();
+  pruneExpiredWsTickets(nowMs);
+  if (wsTickets.size >= MAX_WS_TICKETS) {
+    const oldest = wsTickets.keys().next().value;
+    if (oldest) wsTickets.delete(oldest);
+  }
+  const ticket = crypto.randomBytes(24).toString('base64url');
+  const expiresAtMs = nowMs + Math.max(5_000, Math.min(120_000, ttlMs));
+  wsTickets.set(ticket, { uid, expiresAtMs });
+  return { ticket, expiresAt: new Date(expiresAtMs).toISOString() };
+}
+
+export function consumeWsTicket(ticket: string): boolean {
+  const nowMs = Date.now();
+  pruneExpiredWsTickets(nowMs);
+  const entry = wsTickets.get(ticket);
+  if (!entry) return false;
+  wsTickets.delete(ticket); // single-use
+  return entry.expiresAtMs > nowMs;
+}
 
 function isAllowedWsOrigin(originHeader: string | undefined, hostHeader: string | undefined): boolean {
   if (!originHeader) return true; // Non-browser clients (CLI, integration tests) do not send Origin
@@ -196,20 +231,34 @@ export function attachRealtimeWsHub(
       return;
     }
 
+    const queryTicket = parsedUrl.searchParams.get('ticket');
     const queryToken = parsedUrl.searchParams.get('token');
-    if (queryToken) {
+    let authenticated = false;
+
+    if (queryTicket) {
+      authenticated = consumeWsTicket(queryTicket);
+    } else if (queryToken) {
       try {
         const verified = await verifyBearerTokenHeader(`Bearer ${queryToken}`);
-        if (!verified) {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-          socket.destroy();
-          return;
-        }
+        authenticated = Boolean(verified);
       } catch {
-        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-        socket.destroy();
-        return;
+        authenticated = false;
       }
+    }
+
+    if (!authenticated) {
+      recordSecurityAuditEvent({
+        eventType: 'AUTH_REJECTED',
+        severity: 'WARN',
+        ip: request.socket.remoteAddress ?? null,
+        method: 'UPGRADE',
+        path: wsPath,
+        outcome: 'BLOCKED',
+        detail: 'Rejected unauthenticated WebSocket upgrade (missing or invalid ticket/token)',
+      });
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
     }
 
     if (wss.clients.size >= MAX_WS_CLIENTS) {

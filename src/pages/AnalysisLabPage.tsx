@@ -3,6 +3,7 @@ import { BookPlus, Play, Star, Wallet } from 'lucide-react';
 import { CandlestickChart } from '../components/CandlestickChart.tsx';
 import { HierarchicalRegimeMatrix } from '../components/HierarchicalRegimeMatrix.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
+import { useAppState } from '../context/AppContext.tsx';
 import {
   SUPPORTED_EXCHANGES,
   type ExchangeId,
@@ -50,6 +51,7 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
   onAddToWatchlist,
   onCreatePaperTradeFromReport,
 }) => {
+  const { liveTicks, wsConnectionState, subscribeMarketFeed } = useAppState();
   const [exchange, setExchange] = useState<ExchangeId>(initialExchange);
   const [symbol, setSymbol] = useState<string>(initialSymbol);
   const [timeframe, setTimeframe] = useState<PrimaryTimeframe>(settings.defaultTimeframe);
@@ -100,7 +102,23 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialExchange, initialSymbol]);
 
+  // Subscribe active analyzed instrument to live WebSocket ticks for real-time candle & setup check
+  useEffect(() => {
+    const targetExchange = report?.exchange ?? exchange;
+    const rawSym = report?.exchangeSymbol ?? symbol;
+    const canonical =
+      report?.canonicalAssetId ?? rawSym.toUpperCase().trim().replace(/-?USDT(-SWAP)?$/, '');
+    if (canonical) {
+      subscribeMarketFeed(canonical, targetExchange);
+    }
+  }, [report?.exchange, report?.exchangeSymbol, report?.canonicalAssetId, exchange, symbol, subscribeMarketFeed]);
+
   const closedCandles = report ? report.marketData.candles.filter((c) => c.isClosed) : [];
+  const formingCandle = report ? report.marketData.candles.find((c) => !c.isClosed) ?? null : null;
+  const activeCanonical = report
+    ? report.canonicalAssetId ?? report.exchangeSymbol.toUpperCase().trim().replace(/-?USDT(-SWAP)?$/, '')
+    : '';
+  const liveTick = report ? liveTicks[`${report.exchange}:${activeCanonical}`] ?? null : null;
 
   return (
     <div className="space-y-5">
@@ -460,16 +478,24 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
             </section>
           )}
 
-          {/* Chart */}
-          {closedCandles.length > 0 && (
+          {/* Chart with Live Candle & Setup Proximity Check */}
+          {closedCandles.length > 0 && report && (
             <CandlestickChart
               candles={closedCandles}
+              formingCandle={formingCandle}
+              liveTick={liveTick}
+              timeframe={report.timeframe}
+              wsConnectionState={wsConnectionState}
+              titleLabel={`${report.exchangeSymbol} · ${report.exchange.toUpperCase()} · ${report.timeframe}`}
+              onCandleClosed={() => {
+                if (!loading) void runAnalysis(report.exchange, report.exchangeSymbol, report.timeframe, regimePolicy);
+              }}
               series={report.technical?.series ?? []}
               swings={report.structure?.swingPoints ?? []}
               fvgs={report.structure?.fairValueGaps ?? []}
               setup={report.setup}
               timezone={settings.timezone}
-              height={400}
+              height={420}
             />
           )}
 

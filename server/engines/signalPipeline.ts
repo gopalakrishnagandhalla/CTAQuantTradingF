@@ -469,6 +469,7 @@ export function evaluateCandidatePipelineFromSnapshot(
       liquidityConfig,
       fundingConfig,
       riskPlan: resolvedDirection !== 'NONE' ? riskPlan : null,
+      requireRawSnapshots: true,
     },
     nowMs
   );

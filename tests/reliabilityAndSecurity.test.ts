@@ -154,6 +154,8 @@ test('Phase 10 Security: enforces Firebase Bearer auth, RBAC, prototype-pollutio
   const httpServer = http.createServer(app);
   const wsHub = attachRealtimeWsHub(httpServer, { autoStartMarketStreams: false, path: '/ws' });
 
+  const prevAdminEmails = process.env.ADMIN_EMAILS;
+
   try {
     await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
     const addr = httpServer.address();
@@ -186,7 +188,20 @@ test('Phase 10 Security: enforces Firebase Bearer auth, RBAC, prototype-pollutio
     });
     assert.equal(unverifiedAudit.status, 403);
 
-    // 4. First verified Google user is bootstrap ADMIN; second verified user is OPERATOR
+    // 4. First verified Google user MUST NOT be implicitly promoted to ADMIN when ADMIN_EMAILS is unset
+    delete process.env.ADMIN_EMAILS;
+    const implicitAdminDenied = await fetch(`${baseUrl}/signals/config`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer admin-valid-token-123456',
+      },
+      body: JSON.stringify({ scanning: { intervalSec: 180 } }),
+    });
+    assert.equal(implicitAdminDenied.status, 403);
+
+    // Explicit ADMIN_EMAILS grants ADMIN role
+    process.env.ADMIN_EMAILS = 'admin@ctaquant.test';
     const adminPut = await fetch(`${baseUrl}/signals/config`, {
       method: 'PUT',
       headers: {
@@ -286,6 +301,11 @@ test('Phase 10 Security: enforces Firebase Bearer auth, RBAC, prototype-pollutio
     assert.ok(auditJson.events.some((e) => e.eventType === 'WS_ORIGIN_BLOCKED'));
     assert.ok(auditJson.events.every((e) => e.actorEmail === null || e.actorEmail.includes('***@')));
   } finally {
+    if (prevAdminEmails === undefined) {
+      delete process.env.ADMIN_EMAILS;
+    } else {
+      process.env.ADMIN_EMAILS = prevAdminEmails;
+    }
     wsHub.close();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     resetAuthStateForTests();

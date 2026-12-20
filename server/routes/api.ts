@@ -83,6 +83,9 @@ import {
   ALL_SIGNAL_LOSS_CAUSES,
   getStoredSignalQualityAudit,
 } from '../engines/signalAuditEngine.ts';
+import { simulateExchangeOrderExecution } from '../engines/executionSimulator.ts';
+import { buildSlFailureAnalysisReport } from '../engines/slFailureAnalysisEngine.ts';
+import { selectMetaStrategy } from '../engines/strategies/metaStrategySelector.ts';
 import { fetchSignalReplayReport } from '../engines/signalReplay.ts';
 import { evaluateSignalStrategy } from '../engines/signalStrategy.ts';
 import { selectBestVenueLive } from '../engines/venueSelector.ts';
@@ -98,6 +101,8 @@ import {
   getAllExchangeContracts,
 } from '../providers/index.ts';
 import { marketStreamManager } from '../providers/streamManager.ts';
+import { issueWsTicket } from '../realtime/wsHub.ts';
+import { getCorruptStorageWarnings } from '../storage/fileMutex.ts';
 import {
   ALL_SIGNAL_ALERT_EVENTS,
   hasCustomSavedAutoSignalConfig,
@@ -2383,6 +2388,78 @@ export function createApiRouter(): Router {
       signal_approved: false,
       execution_enabled: false,
     });
+  });
+
+  // ============================================================
+  // Phase 3 / 4 / 5 / 6 — Quant Upgrade Routes
+  // ============================================================
+
+  router.post('/ws/ticket', requireAuth, (req: Request, res: Response) => {
+    const uid = req.authUser?.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    const issued = issueWsTicket(uid);
+    res.json({
+      ticket: issued.ticket,
+      expiresAt: issued.expiresAt,
+      signal_approved: false,
+      execution_enabled: false,
+    });
+  });
+
+  router.get('/system/feed-health', (_req: Request, res: Response) => {
+    res.json({
+      ...marketStreamManager.getStatus(),
+      corruptStorageWarnings: getCorruptStorageWarnings(),
+      signal_approved: false,
+      execution_enabled: false,
+    });
+  });
+
+  router.get('/signals/sl-failure-analysis', requireAuth, (_req: Request, res: Response) => {
+    const allSignals = listPublishedSignals({ limit: 2000 }).signals;
+    const report = buildSlFailureAnalysisReport(allSignals);
+    res.json(report);
+  });
+
+  router.post('/execution/simulate', heavyComputeLimiter, requireOperator, (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown>;
+    const exchangeRaw = typeof body?.exchange === 'string' ? body.exchange.toLowerCase() : '';
+    const isValidExchange = SUPPORTED_EXCHANGES.includes(exchangeRaw as ExchangeId);
+    if (!body || !body.contract || !body.orderBook || !isValidExchange) {
+      res.status(400).json({ error: 'Invalid simulation payload: exchange, contract, and orderBook required' });
+      return;
+    }
+    const side = body.side === 'SHORT' ? 'SHORT' : 'LONG';
+    const orderType = body.orderType === 'LIMIT' ? 'LIMIT' : 'MARKET';
+    const requestedPrice = Number(body.requestedPrice);
+    const requestedBaseQty = Number(body.requestedBaseQty);
+    const result = simulateExchangeOrderExecution({
+      exchange: exchangeRaw as ExchangeId,
+      exchangeSymbol: typeof body.exchangeSymbol === 'string' ? body.exchangeSymbol.toUpperCase().trim() : '',
+      side,
+      orderType,
+      requestedPrice,
+      requestedBaseQty,
+      orderBook: body.orderBook as Parameters<typeof simulateExchangeOrderExecution>[0]['orderBook'],
+      contract: body.contract as Parameters<typeof simulateExchangeOrderExecution>[0]['contract'],
+      leverage: typeof body.leverage === 'number' ? body.leverage : undefined,
+      maxLeverage: typeof body.maxLeverage === 'number' ? body.maxLeverage : undefined,
+      feeBps: typeof body.feeBps === 'number' ? body.feeBps : undefined,
+      slippageBps: typeof body.slippageBps === 'number' ? body.slippageBps : undefined,
+    });
+    res.json(result);
+  });
+
+  router.post('/strategies/meta-select', requireOperator, (req: Request, res: Response) => {
+    const body = req.body as Parameters<typeof selectMetaStrategy>[0];
+    if (!body || !body.regime || !Array.isArray(body.evaluations) || !Array.isArray(body.oosRecords)) {
+      res.status(400).json({ error: 'regime, evaluations[], and oosRecords[] are required' });
+      return;
+    }
+    res.json(selectMetaStrategy(body));
   });
 
   return router;

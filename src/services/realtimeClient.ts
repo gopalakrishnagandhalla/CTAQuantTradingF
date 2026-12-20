@@ -20,6 +20,8 @@ export function resolveRealtimeWsUrl(apiBaseUrl: string): string {
 export interface RealtimeClientCallbacks {
   onStateChange: (state: WsConnectionState) => void;
   onMessage: (message: RealtimeServerMessage) => void;
+  /** Optional async provider returning a short-lived single-use WS ticket */
+  getWsTicket?: () => Promise<string | null>;
 }
 
 export class RealtimeWsClient {
@@ -27,6 +29,7 @@ export class RealtimeWsClient {
   private callbacks: RealtimeClientCallbacks;
   private ws: WebSocket | null = null;
   private destroyed = false;
+  private connecting = false;
   private reconnectAttempt = 0;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
@@ -38,16 +41,42 @@ export class RealtimeWsClient {
   }
 
   public connect(): void {
-    if (this.destroyed) return;
+    if (this.destroyed || this.connecting) return;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
 
     this.callbacks.onStateChange(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
 
+    if (this.callbacks.getWsTicket) {
+      this.connecting = true;
+      void this.callbacks
+        .getWsTicket()
+        .then((ticket) => {
+          this.connecting = false;
+          if (this.destroyed) return;
+          if (!ticket) {
+            this.scheduleReconnect();
+            return;
+          }
+          const sep = this.url.includes('?') ? '&' : '?';
+          this.openSocket(`${this.url}${sep}ticket=${encodeURIComponent(ticket)}`);
+        })
+        .catch(() => {
+          this.connecting = false;
+          if (!this.destroyed) this.scheduleReconnect();
+        });
+      return;
+    }
+
+    this.openSocket(this.url);
+  }
+
+  private openSocket(targetUrl: string): void {
+    if (this.destroyed) return;
     let socket: WebSocket;
     try {
-      socket = new WebSocket(this.url);
+      socket = new WebSocket(targetUrl);
     } catch {
       this.scheduleReconnect();
       return;

@@ -116,6 +116,11 @@ export function computeBacktestMetrics(
   const recoveryFactor = maxDdUsdt > 0 ? round4(totalNetPnlUsdt / maxDdUsdt) : null;
   const intrabarAmbiguityCount = trades.filter((t) => t.intrabarAmbiguous === true).length;
   const partialTargetExitCount = trades.reduce((s, t) => s + (t.partialExits?.length ?? 0), 0);
+  const expectancyUsdt = tradeCount > 0 ? totalNetPnlUsdt / tradeCount : null;
+  const totalExecutionCostsUsdt = totalFeesUsdt + totalFundingUsdt + totalSlippageUsdt + totalSpreadUsdt;
+  const grossAbsTurnover = trades.reduce((acc, t) => acc + Math.abs(t.grossPnlUsdt), 0);
+  const executionCostRatioPct =
+    grossAbsTurnover > 0 ? round4((totalExecutionCostsUsdt / grossAbsTurnover) * 100) : null;
 
   return {
     tradeCount,
@@ -132,7 +137,7 @@ export function computeBacktestMetrics(
     avgWinUsdt: winners.length > 0 ? grossProfitUsdt / winners.length : null,
     avgLossUsdt: losers.length > 0 ? -(grossLossUsdt / losers.length) : null,
     profitFactor: grossLossUsdt > 0 ? grossProfitUsdt / grossLossUsdt : null,
-    expectancyUsdt: tradeCount > 0 ? totalNetPnlUsdt / tradeCount : null,
+    expectancyUsdt,
     expectancyR: averageR,
     averageR,
     maxDrawdownPct: maxDdPct,
@@ -156,6 +161,10 @@ export function computeBacktestMetrics(
     recoveryFactor,
     intrabarAmbiguityCount,
     partialTargetExitCount,
+    totalExecutionCostsUsdt: round4(totalExecutionCostsUsdt),
+    executionCostRatioPct,
+    costAdjustedExpectancyUsdt: expectancyUsdt,
+    costAdjustedExpectancyR: averageR,
   };
 }
 
@@ -163,6 +172,45 @@ interface CausalSimResult {
   trades: BacktestTradeRecord[];
   equityCurve: Array<{ time: number; equity: number; drawdownPct: number }>;
   endingEquity: number;
+  gapThroughStopCount: number;
+  rejectedConstraintTrades: number;
+}
+
+function lookupFundingBpsPer8h(
+  timestamp: number,
+  config: BacktestConfig,
+  sortedFunding: Array<{ timestamp: number; rateBpsPer8h: number }>
+): number {
+  if (sortedFunding.length === 0) return config.fundingBpsPer8h;
+  let chosen = sortedFunding[0].rateBpsPer8h;
+  for (let idx = 0; idx < sortedFunding.length; idx += 1) {
+    if (sortedFunding[idx].timestamp <= timestamp) {
+      chosen = sortedFunding[idx].rateBpsPer8h;
+    } else {
+      break;
+    }
+  }
+  return chosen;
+}
+
+function computeEffectiveHalfSpreadRatio(
+  baseHalfSpreadRatio: number,
+  bar: OhlcvCandle,
+  volatilitySpreadScale: boolean
+): number {
+  if (!volatilitySpreadScale || bar.open <= 0) return baseHalfSpreadRatio;
+  const barRangeRatio = (bar.high - bar.low) / bar.open;
+  // Widen spread proportionally when single-bar range exceeds 1%
+  const scale = barRangeRatio > 0.01 ? Math.min(3.0, 1 + (barRangeRatio - 0.01) * 40) : 1.0;
+  return baseHalfSpreadRatio * scale;
+}
+
+function floorToLotSize(qty: number, lotSize?: number): number {
+  if (!Number.isFinite(qty) || qty <= 0) return 0;
+  if (!lotSize || !Number.isFinite(lotSize) || lotSize <= 0) return qty;
+  const units = Math.floor((qty + 1e-12) / lotSize);
+  const decimals = Math.min(10, Math.max(0, Math.ceil(-Math.log10(lotSize))));
+  return Number((units * lotSize).toFixed(decimals));
 }
 
 /**
@@ -196,12 +244,24 @@ function simulateCausalRange(params: {
   } = params;
 
   const tfMs = TIMEFRAME_MS[config.timeframe];
-  const halfSpreadRatio = config.spreadBps / 2 / 10000;
-  const slippageRatio = config.slippageBps / 10000;
+  const baseHalfSpreadRatio = config.spreadBps / 2 / 10000;
+  const baseSlippageRatio = config.slippageBps / 10000;
+  const marketImpactBpsPer100k = Math.max(0, config.marketImpactBpsPer100k ?? 0);
+  const volatilitySpreadScale = Boolean(config.volatilitySpreadScale);
+  const sortedFunding = config.historicalFundingRates
+    ? [...config.historicalFundingRates]
+        .filter((f) => Number.isFinite(f.timestamp) && Number.isFinite(f.rateBpsPer8h))
+        .sort((a, b) => a.timestamp - b.timestamp)
+    : [];
+  const constraints = config.contractConstraints;
+  const contractMultiplier =
+    constraints?.contractMultiplier && constraints.contractMultiplier > 0 ? constraints.contractMultiplier : 1;
 
   const trades: BacktestTradeRecord[] = [];
   let equity = startingCapital;
   let peak = startingCapital;
+  let gapThroughStopCount = 0;
+  let rejectedConstraintTrades = 0;
 
   const safeStart = Math.max(60, evalStartIdx);
   const safeEnd = Math.min(candles.length - 1, evalEndIdx);
@@ -238,11 +298,18 @@ function simulateCausalRange(params: {
     const entryBar = candles[i + 1];
     const rawEntry = entryBar.open;
 
-    // Entry fill on bar i+1 open adjusted for adverse half-spread + slippage
+    // Entry fill on bar i+1 open adjusted for adverse half-spread + slippage + market impact
+    const entryBarHalfSpread = computeEffectiveHalfSpreadRatio(baseHalfSpreadRatio, entryBar, volatilitySpreadScale);
+    const provisionalRiskPerUnit = Math.abs(rawEntry - setup.stopLossReference);
+    const provisionalRiskCap = Math.max(0, equity) * (config.riskPerTradePct / 100);
+    const provisionalNotional = provisionalRiskPerUnit > 0 ? (provisionalRiskCap / provisionalRiskPerUnit) * rawEntry : 0;
+    const impactRatio = (marketImpactBpsPer100k * (provisionalNotional / 100_000)) / 10_000;
+    const entrySlippageRatio = baseSlippageRatio + impactRatio;
+
     const fillEntry =
       direction === 'LONG'
-        ? rawEntry * (1 + halfSpreadRatio + slippageRatio)
-        : rawEntry * (1 - halfSpreadRatio - slippageRatio);
+        ? rawEntry * (1 + entryBarHalfSpread + entrySlippageRatio)
+        : rawEntry * (1 - entryBarHalfSpread - entrySlippageRatio);
 
     const stopPrice = setup.stopLossReference;
     const targetPrice = setup.targetReference;
@@ -258,10 +325,26 @@ function simulateCausalRange(params: {
 
     const riskPerUnit = Math.abs(fillEntry - stopPrice);
     const riskCapital = Math.max(0, equity) * (config.riskPerTradePct / 100);
-    const baseQuantity = riskPerUnit > 0 ? riskCapital / riskPerUnit : 0;
-    const notionalEntryUsdt = baseQuantity * fillEntry;
+    let baseQuantity = riskPerUnit > 0 ? riskCapital / (riskPerUnit * contractMultiplier) : 0;
+    if (constraints?.maxLeverage && constraints.maxLeverage > 0) {
+      const maxLevNotional = Math.max(0, equity) * constraints.maxLeverage;
+      const maxLevQty = fillEntry > 0 ? maxLevNotional / (fillEntry * contractMultiplier) : 0;
+      if (baseQuantity > maxLevQty) {
+        baseQuantity = maxLevQty;
+      }
+    }
+    if (constraints?.lotSize && constraints.lotSize > 0) {
+      baseQuantity = floorToLotSize(baseQuantity, constraints.lotSize);
+    }
+    const notionalEntryUsdt = baseQuantity * fillEntry * contractMultiplier;
 
-    if (baseQuantity <= 0 || notionalEntryUsdt <= 0) {
+    if (
+      baseQuantity <= 0 ||
+      notionalEntryUsdt <= 0 ||
+      (constraints?.minQty !== undefined && baseQuantity < constraints.minQty) ||
+      (constraints?.minNotional !== undefined && notionalEntryUsdt < constraints.minNotional)
+    ) {
+      rejectedConstraintTrades += 1;
       i += 1;
       continue;
     }
@@ -282,8 +365,8 @@ function simulateCausalRange(params: {
     let remainingShare = 1.0;
     let weightedExitPrice = 0;
     let weightedRawExitRef = 0;
-    let totalSlippageUsdt = rawEntry * slippageRatio * baseQuantity;
-    let totalSpreadUsdt = rawEntry * halfSpreadRatio * baseQuantity;
+    let totalSlippageUsdt = rawEntry * entrySlippageRatio * baseQuantity * contractMultiplier;
+    let totalSpreadUsdt = rawEntry * entryBarHalfSpread * baseQuantity * contractMultiplier;
     let totalFeesUsdt = (notionalEntryUsdt * config.feeBpsPerSide) / 10000;
     let totalFundingUsdt = 0;
     let lastFundingIntervals = 0;
@@ -308,10 +391,17 @@ function simulateCausalRange(params: {
       const intervalsNow = Math.floor(elapsedMs / (8 * 60 * 60 * 1000));
       if (intervalsNow > lastFundingIntervals) {
         const deltaIntervals = intervalsNow - lastFundingIntervals;
-        totalFundingUsdt +=
-          (notionalEntryUsdt * remainingShare * config.fundingBpsPer8h * deltaIntervals) / 10000;
+        const rateBps = lookupFundingBpsPer8h(bar.closeTime, config, sortedFunding);
+        // Longs pay positive funding, shorts receive positive funding (adverse sign applied)
+        const signedRateBps = direction === 'LONG' ? rateBps : -rateBps;
+        const fundingCharge =
+          (notionalEntryUsdt * remainingShare * Math.max(0, signedRateBps) * deltaIntervals) / 10000;
+        totalFundingUsdt += fundingCharge;
         lastFundingIntervals = intervalsNow;
       }
+
+      const barHalfSpread = computeEffectiveHalfSpreadRatio(baseHalfSpreadRatio, bar, volatilitySpreadScale);
+      const exitSlippageRatio = baseSlippageRatio + impactRatio;
 
       const hitStop = direction === 'LONG' ? bar.low <= stopPrice : bar.high >= stopPrice;
       const pendingTargetHit = ladder.some(
@@ -322,18 +412,25 @@ function simulateCausalRange(params: {
         intrabarAmbiguous = true;
       }
 
-      // Conservative assumption: if stop triggers on bar j, close all remaining size at stop first
+      // Conservative assumption: if stop triggers on bar j, close all remaining size at stop first (with gap-through simulation)
       if (hitStop) {
-        const portionQty = baseQuantity * remainingShare;
+        const portionQty = baseQuantity * remainingShare * contractMultiplier;
+        const isGapThrough =
+          direction === 'LONG' ? bar.open < stopPrice : bar.open > stopPrice;
+        if (isGapThrough) {
+          gapThroughStopCount += 1;
+        }
+        const stopTriggerPrice =
+          direction === 'LONG' ? Math.min(stopPrice, bar.open) : Math.max(stopPrice, bar.open);
         const stopFill =
           direction === 'LONG'
-            ? stopPrice * (1 - halfSpreadRatio - slippageRatio)
-            : stopPrice * (1 + halfSpreadRatio + slippageRatio);
+            ? stopTriggerPrice * (1 - barHalfSpread - exitSlippageRatio)
+            : stopTriggerPrice * (1 + barHalfSpread + exitSlippageRatio);
 
         weightedExitPrice += stopFill * remainingShare;
-        weightedRawExitRef += stopPrice * remainingShare;
-        totalSpreadUsdt += stopPrice * halfSpreadRatio * portionQty;
-        totalSlippageUsdt += stopPrice * slippageRatio * portionQty;
+        weightedRawExitRef += stopTriggerPrice * remainingShare;
+        totalSpreadUsdt += stopTriggerPrice * barHalfSpread * portionQty;
+        totalSlippageUsdt += stopTriggerPrice * exitSlippageRatio * portionQty;
         totalFeesUsdt += (portionQty * stopFill * config.feeBpsPerSide) / 10000;
 
         remainingShare = 0;
@@ -349,15 +446,17 @@ function simulateCausalRange(params: {
 
         tier.reached = true;
         const sliceShare = tier.level === 'T3' ? remainingShare : Math.min(remainingShare, tier.share);
-        const sliceQty = baseQuantity * sliceShare;
+        const sliceQty = baseQuantity * sliceShare * contractMultiplier;
+        // Apply adverse slippage + half-spread + market impact on target exits as well
         const tierFill =
           direction === 'LONG'
-            ? tier.price * (1 - halfSpreadRatio)
-            : tier.price * (1 + halfSpreadRatio);
+            ? tier.price * (1 - barHalfSpread - exitSlippageRatio)
+            : tier.price * (1 + barHalfSpread + exitSlippageRatio);
 
         weightedExitPrice += tierFill * sliceShare;
         weightedRawExitRef += tier.price * sliceShare;
-        totalSpreadUsdt += tier.price * halfSpreadRatio * sliceQty;
+        totalSpreadUsdt += tier.price * barHalfSpread * sliceQty;
+        totalSlippageUsdt += tier.price * exitSlippageRatio * sliceQty;
         totalFeesUsdt += (sliceQty * tierFill * config.feeBpsPerSide) / 10000;
         remainingShare = Math.max(0, remainingShare - sliceShare);
 
@@ -382,14 +481,21 @@ function simulateCausalRange(params: {
     }
 
     if (remainingShare > 1e-6) {
-      const eofRaw = candles[safeEnd].close;
+      const eofBar = candles[safeEnd];
+      const eofRaw = eofBar.close;
+      const eofHalfSpread = computeEffectiveHalfSpreadRatio(baseHalfSpreadRatio, eofBar, volatilitySpreadScale);
+      const eofSlippageRatio = baseSlippageRatio + impactRatio;
+      // Apply adverse slippage + half-spread + market impact on forced EOF exits
       const eofFill =
-        direction === 'LONG' ? eofRaw * (1 - halfSpreadRatio) : eofRaw * (1 + halfSpreadRatio);
-      const eofQty = baseQuantity * remainingShare;
+        direction === 'LONG'
+          ? eofRaw * (1 - eofHalfSpread - eofSlippageRatio)
+          : eofRaw * (1 + eofHalfSpread + eofSlippageRatio);
+      const eofQty = baseQuantity * remainingShare * contractMultiplier;
 
       weightedExitPrice += eofFill * remainingShare;
       weightedRawExitRef += eofRaw * remainingShare;
-      totalSpreadUsdt += eofRaw * halfSpreadRatio * eofQty;
+      totalSpreadUsdt += eofRaw * eofHalfSpread * eofQty;
+      totalSlippageUsdt += eofRaw * eofSlippageRatio * eofQty;
       totalFeesUsdt += (eofQty * eofFill * config.feeBpsPerSide) / 10000;
       remainingShare = 0;
       exitIdx = safeEnd;
@@ -402,13 +508,13 @@ function simulateCausalRange(params: {
 
     const rawGrossPnlUsdt =
       direction === 'LONG'
-        ? (weightedRawExitRef - rawEntry) * baseQuantity
-        : (rawEntry - weightedRawExitRef) * baseQuantity;
+        ? (weightedRawExitRef - rawEntry) * baseQuantity * contractMultiplier
+        : (rawEntry - weightedRawExitRef) * baseQuantity * contractMultiplier;
 
     const filledPnlUsdt =
       direction === 'LONG'
-        ? (weightedExitPrice - fillEntry) * baseQuantity
-        : (fillEntry - weightedExitPrice) * baseQuantity;
+        ? (weightedExitPrice - fillEntry) * baseQuantity * contractMultiplier
+        : (fillEntry - weightedExitPrice) * baseQuantity * contractMultiplier;
 
     const netPnlUsdt = filledPnlUsdt - totalFeesUsdt - totalFundingUsdt;
     const rMultiple = riskCapital > 0 ? netPnlUsdt / riskCapital : null;
@@ -459,7 +565,13 @@ function simulateCausalRange(params: {
     i = exitIdx + 1;
   }
 
-  return { trades, equityCurve, endingEquity: equity };
+  return {
+    trades,
+    equityCurve,
+    endingEquity: equity,
+    gapThroughStopCount,
+    rejectedConstraintTrades,
+  };
 }
 
 function selectBestTrainRr(
@@ -472,6 +584,7 @@ function selectBestTrainRr(
     new Set([...WALK_FORWARD_RR_GRID, config.riskRewardRatio])
   ).sort((a, b) => a - b);
 
+  const minTrainTrades = Math.max(1, Math.round(config.minTrainTrades ?? 3));
   let bestRr = config.riskRewardRatio;
   let bestMetrics = computeBacktestMetrics([], config.initialCapitalUsdt);
   let bestScore = -Infinity;
@@ -487,11 +600,13 @@ function selectBestTrainRr(
       segment: 'IN_SAMPLE',
     });
     const m = computeBacktestMetrics(sim.trades, config.initialCapitalUsdt);
-    // Score only if trades occurred; prioritize expectancy then total return
+    // Require minimum training trade count to reduce single-trade overfitting / parameter leakage
     const score =
-      m.tradeCount === 0
-        ? -1e9
-        : (m.expectancyUsdt ?? -1e6) * 10 + m.totalNetReturnPct - m.maxDrawdownPct * 0.5;
+      m.tradeCount < minTrainTrades
+        ? -1e9 + m.tradeCount
+        : (m.costAdjustedExpectancyUsdt ?? m.expectancyUsdt ?? -1e6) * 10 +
+          m.totalNetReturnPct -
+          m.maxDrawdownPct * 0.5;
 
     if (score > bestScore) {
       bestScore = score;
@@ -654,16 +769,25 @@ export function runHistoricalBacktest(
   }));
 
   // 3. True Rolling Walk-Forward Testing (Train IS -> Pick Parameter -> Apply to Unseen Test OOS)
+  // Optional untouched final holdout segment reserved strictly outside walk-forward selection
+  const holdoutRatio =
+    typeof config.holdoutRatio === 'number' && Number.isFinite(config.holdoutRatio)
+      ? Math.max(0, Math.min(0.35, config.holdoutRatio))
+      : 0;
   const requestedWindows = Math.min(Math.max(Math.round(config.walkForwardWindowsCount ?? 3), 2), 5);
   const evalStart = 60;
-  const availableEvalBars = n - evalStart;
+  const holdoutBars = holdoutRatio > 0 ? Math.floor((n - evalStart) * holdoutRatio) : 0;
+  const wfEndIdx = holdoutBars >= 15 ? n - holdoutBars - 1 : n - 1;
+  const availableEvalBars = wfEndIdx - evalStart + 1;
   const walkForwardWindows: WalkForwardWindowResult[] = [];
   const wfAllOosTrades: BacktestTradeRecord[] = [];
   const wfEquityCurve: Array<{ time: number; equity: number; drawdownPct: number }> = [
     { time: scopedCandles[evalStart].openTime, equity: config.initialCapitalUsdt, drawdownPct: 0 },
   ];
+  let wfGapThroughStops = 0;
+  let wfRejectedConstraints = 0;
 
-  // Divide [evalStart .. n-1] into (requestedWindows + 1) equal blocks so fold w trains on blocks [w] (or anchored) and tests on block [w+1]
+  // Divide [evalStart .. wfEndIdx] into (requestedWindows + 1) equal blocks so fold w trains on expanding blocks and tests on block [w+1]
   const blockSize = Math.floor(availableEvalBars / (requestedWindows + 1));
   if (blockSize >= 15) {
     let runningWfEquity = config.initialCapitalUsdt;
@@ -674,11 +798,11 @@ export function runHistoricalBacktest(
       const trainStartIdx = evalStart;
       const trainEndIdx = evalStart + (w + 1) * blockSize - 1;
       const testStartIdx = trainEndIdx + 1;
-      const testEndIdx = w === requestedWindows - 1 ? n - 1 : Math.min(n - 1, testStartIdx + blockSize - 1);
+      const testEndIdx = w === requestedWindows - 1 ? wfEndIdx : Math.min(wfEndIdx, testStartIdx + blockSize - 1);
 
       if (testEndIdx - testStartIdx < 5) continue;
 
-      // Parameter selection strictly on Train slice ONLY (zero look-ahead into Test slice!)
+      // Parameter selection strictly on Train slice ONLY (zero look-ahead into Test slice or final holdout!)
       const { bestRr, bestMetrics: trainMetrics } = selectBestTrainRr(
         scopedCandles,
         trainStartIdx,
@@ -698,6 +822,8 @@ export function runHistoricalBacktest(
         walkForwardWindow: w + 1,
         tradeIndexOffset: wfAllOosTrades.length,
       });
+      wfGapThroughStops += testSim.gapThroughStopCount;
+      wfRejectedConstraints += testSim.rejectedConstraintTrades;
 
       const testMetrics = computeBacktestMetrics(testSim.trades, runningWfEquity);
       for (const tr of testSim.trades) {
@@ -725,6 +851,8 @@ export function runHistoricalBacktest(
   }
 
   const combinedWfMetrics = computeBacktestMetrics(wfAllOosTrades, config.initialCapitalUsdt);
+  combinedWfMetrics.gapThroughStopCount = wfGapThroughStops;
+  combinedWfMetrics.rejectedConstraintTrades = wfRejectedConstraints;
   const walkForwardSummary =
     walkForwardWindows.length > 0
       ? {
@@ -736,6 +864,13 @@ export function runHistoricalBacktest(
       : null;
 
   // Choose primary displayed trades & equity curve according to selected mode
+  const primarySimMeta =
+    config.mode === 'WALK_FORWARD' && walkForwardWindows.length > 0
+      ? { gap: wfGapThroughStops, rej: wfRejectedConstraints }
+      : config.mode === 'OUT_OF_SAMPLE'
+        ? { gap: outOfSampleSim.gapThroughStopCount, rej: outOfSampleSim.rejectedConstraintTrades }
+        : { gap: fullSim.gapThroughStopCount, rej: fullSim.rejectedConstraintTrades };
+
   const primaryTrades =
     config.mode === 'WALK_FORWARD' && walkForwardWindows.length > 0
       ? wfAllOosTrades
@@ -751,6 +886,8 @@ export function runHistoricalBacktest(
         : fullSim.equityCurve;
 
   const overall = computeBacktestMetrics(primaryTrades, config.initialCapitalUsdt);
+  overall.gapThroughStopCount = primarySimMeta.gap;
+  overall.rejectedConstraintTrades = primarySimMeta.rej;
 
   return {
     runId,

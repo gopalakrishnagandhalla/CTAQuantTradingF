@@ -252,6 +252,7 @@ export async function runFullInstrumentAnalysis(params: {
       rawFunding: bundle.funding,
       liquidityConfig: liquidityCfg,
       fundingConfig: fundingCfg,
+      requireRawSnapshots: true,
     },
     nowMs
   );

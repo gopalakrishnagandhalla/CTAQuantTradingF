@@ -1115,6 +1115,25 @@ export interface BacktestConfig {
   mode: 'IN_SAMPLE' | 'OUT_OF_SAMPLE' | 'WALK_FORWARD';
   inSampleRatio: number;
   walkForwardWindowsCount?: number;
+  /** Optional untouched final holdout fraction (e.g. 0.15) isolated strictly outside walk-forward selection */
+  holdoutRatio?: number;
+  /** Minimum training trade count required for a walk-forward parameter candidate to be eligible */
+  minTrainTrades?: number;
+  /** Optional historical funding rate observations (sorted or unsorted) used instead of constant fundingBpsPer8h */
+  historicalFundingRates?: Array<{ timestamp: number; rateBpsPer8h: number }>;
+  /** Optional linear market impact coefficient in bps per $100k notional */
+  marketImpactBpsPer100k?: number;
+  /** Optional volatility multiplier applied to spread during high-range bars */
+  volatilitySpreadScale?: boolean;
+  /** Optional exchange contract execution constraints */
+  contractConstraints?: {
+    contractMultiplier?: number;
+    lotSize?: number;
+    minQty?: number;
+    minNotional?: number;
+    tickSize?: number;
+    maxLeverage?: number;
+  };
 }
 
 export interface BacktestTradeRecord {
@@ -1190,6 +1209,12 @@ export interface BacktestMetrics {
   recoveryFactor?: number | null;
   intrabarAmbiguityCount?: number;
   partialTargetExitCount?: number;
+  totalExecutionCostsUsdt?: number;
+  executionCostRatioPct?: number | null;
+  costAdjustedExpectancyUsdt?: number | null;
+  costAdjustedExpectancyR?: number | null;
+  gapThroughStopCount?: number;
+  rejectedConstraintTrades?: number;
 }
 
 export interface WalkForwardWindowResult {
@@ -1616,11 +1641,26 @@ export interface ExchangeStreamHealth {
   lastError: string | null;
 }
 
+export interface FeedAssetHealth {
+  exchange: ExchangeId;
+  canonicalAssetId: string;
+  exchangeSymbol: string;
+  transport: 'WEBSOCKET' | 'REST_FALLBACK' | 'NONE';
+  lastReceivedAt: string | null;
+  exchangeTimestamp: number | null;
+  ageMs: number | null;
+  exchangeLagMs: number | null;
+  stale: boolean;
+  spreadBps: number | null;
+}
+
 export interface MarketStreamStatus {
   active: boolean;
   updatedAt: string;
   exchanges: ExchangeStreamHealth[];
   liveTicks: StreamTickerTick[];
+  assetHealth?: FeedAssetHealth[];
+  fallbackQueueCoveragePct?: number;
 }
 
 export type WorkerLifecycleStatus = 'STOPPED' | 'IDLE' | 'RUNNING' | 'PAUSED' | 'ERROR';
@@ -1894,6 +1934,19 @@ export interface PositionSizingPlan {
   withinExposureCap: boolean;
   activeSignalsCount: number;
   maxConcurrentSignals: number;
+  /** Optional Phase 2B risk-hardening metadata */
+  availableMarginUsdt?: number;
+  requiredMarginUsdt?: number;
+  maxLeverage?: number;
+  estimatedExecutionCostUsdt?: number;
+  estimatedLiquidationPrice?: number | null;
+  liquidationBufferPct?: number | null;
+  liquidationBufferOk?: boolean;
+  contractMultiplier?: number;
+  roundedQtyStep?: number | null;
+  resizedByCap?: boolean;
+  resizeFactor?: number;
+  blockingReasons?: string[];
 }
 
 export interface PortfolioExposureSummary {
@@ -1906,6 +1959,12 @@ export interface PortfolioExposureSummary {
   remainingRiskBudgetPct: number;
   canOpenNewSignal: boolean;
   blockingReasons: string[];
+  maxGrossNotionalPct?: number;
+  clusterRiskExposurePct?: number;
+  maxClusterRiskPct?: number;
+  btcEthCorrelatedCount?: number;
+  maxCorrelatedPositions?: number;
+  recommendedResizeFactor?: number;
 }
 
 export interface MultiTargetRiskPlan {
@@ -2727,6 +2786,180 @@ export interface SignalQualityAuditReport {
   signal_approved: false;
   execution_enabled: false;
 }
+
+// ============================================================
+// Phase 3 — Dedicated Stop-Loss Failure Analysis Types
+// ============================================================
+
+export type SlFailureCategory =
+  | 'TIGHT_STOP_DISTANCE'
+  | 'LIQUIDITY_SWEEP'
+  | 'INCORRECT_MARKET_STRUCTURE'
+  | 'LATE_ENTRY'
+  | 'WRONG_MARKET_REGIME'
+  | 'VOLATILITY_SHOCK'
+  | 'EXECUTION_COST'
+  | 'MARKET_DATA_ISSUE';
+
+export interface SlFailureCategoryStats {
+  category: SlFailureCategory;
+  count: number;
+  shareOfLossesPct: number | null;
+  avgMaeR: number | null;
+  avgMfeR: number | null;
+  avgStopDistanceAtr: number | null;
+  netExpectancyR: number | null;
+  totalRealizedR: number;
+  sampleSignalIds: string[];
+}
+
+export interface SlFailureDimensionRow {
+  key: string;
+  triggeredCount: number;
+  stopLossCount: number;
+  stopOutFrequencyPct: number | null;
+  winCount: number;
+  netExpectancyR: number | null;
+  avgStopDistanceAtr: number | null;
+  avgMaeR: number | null;
+  avgMfeR: number | null;
+  topFailureCategory: SlFailureCategory | null;
+}
+
+export interface SlFailureSignalItem {
+  signalId: string;
+  canonicalAssetId: string;
+  exchange: ExchangeId;
+  timeframe: PrimaryTimeframe;
+  direction: CandidateDirection;
+  regimeAtEntry: string;
+  stopDistanceAtr: number | null;
+  stopDistancePct: number;
+  maeR: number | null;
+  mfeR: number | null;
+  realizedR: number | null;
+  executionCostBps: number | null;
+  categories: SlFailureCategory[];
+  evidence: string[];
+}
+
+export interface SlFailureAnalysisReport {
+  generatedAt: string;
+  totalEvaluatedSignals: number;
+  triggeredSignalsCount: number;
+  stopLossCount: number;
+  stopOutFrequencyPct: number | null;
+  avgStopDistanceAtr: number | null;
+  avgMaeR: number | null;
+  avgMfeR: number | null;
+  netExpectancyR: number | null;
+  categories: SlFailureCategoryStats[];
+  byCoin: SlFailureDimensionRow[];
+  byExchange: SlFailureDimensionRow[];
+  byTimeframe: SlFailureDimensionRow[];
+  byRegime: SlFailureDimensionRow[];
+  stopLossRecords: SlFailureSignalItem[];
+  recommendations: string[];
+  autoWidenStopsApplied: false;
+  requiresOutOfSampleEvidence: true;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+// ============================================================
+// Phase 4 — Exchange-Specific Execution Simulator Types
+// ============================================================
+
+export interface SimulatedOrderRequest {
+  exchange: ExchangeId;
+  exchangeSymbol: string;
+  side: 'LONG' | 'SHORT';
+  orderType: 'MARKET' | 'LIMIT';
+  requestedPrice: number;
+  requestedBaseQty: number;
+  orderBook: OrderBookSnapshot;
+  contract: NormalizedContract;
+  leverage?: number;
+  maxLeverage?: number;
+  feeBps?: number;
+  slippageBps?: number;
+}
+
+export interface SimulatedOrderResult {
+  accepted: boolean;
+  exchange: ExchangeId;
+  exchangeSymbol: string;
+  side: 'LONG' | 'SHORT';
+  orderType: 'MARKET' | 'LIMIT';
+  normalizedPrice: number | null;
+  normalizedBaseQty: number | null;
+  notionalUsdt: number | null;
+  estimatedFillPrice: number | null;
+  spreadBps: number | null;
+  estimatedSlippageBps: number | null;
+  estimatedFeeUsdt: number | null;
+  liquiditySufficient: boolean;
+  rejectionReasons: string[];
+  execution_enabled: false;
+  signal_approved: false;
+}
+
+// ============================================================
+// Phase 6 — Modular Strategies & Regime Meta-Strategy Selector
+// ============================================================
+
+export type ModularStrategyId =
+  | 'TREND_CONTINUATION'
+  | 'LIQUIDITY_SWEEP_REVERSAL'
+  | 'BREAKOUT_RETEST'
+  | 'MEAN_REVERSION';
+
+export interface ModularStrategyEvaluation {
+  strategyId: ModularStrategyId;
+  label: string;
+  triggered: boolean;
+  direction: CandidateDirection | 'NONE';
+  referenceEntry: number | null;
+  stopLossReference: number | null;
+  targetPrice: number | null;
+  riskRewardRatio: number | null;
+  reasons: string[];
+  blockingReasons: string[];
+  suitableRegimes: MarketRegimeType[];
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export interface StrategyOosPerformanceRecord {
+  strategyId: ModularStrategyId;
+  regime: MarketRegimeType | 'ALL';
+  oosTradeCount: number;
+  oosNetExpectancyR: number | null;
+  oosProfitFactor: number | null;
+  oosMaxDrawdownPct: number | null;
+}
+
+export interface MetaStrategySelectionResult {
+  selectedStrategyId: ModularStrategyId | null;
+  regime: MarketRegimeType;
+  selectionBasis: 'OOS_EXPECTANCY' | 'NO_ELIGIBLE_STRATEGY';
+  minRequiredOosTrades: number;
+  selectedMetrics: StrategyOosPerformanceRecord | null;
+  candidatesEvaluated: Array<{
+    strategyId: ModularStrategyId;
+    triggered: boolean;
+    direction: CandidateDirection | 'NONE';
+    eligibleByRegime: boolean;
+    eligibleByOosSample: boolean;
+    oosTradeCount: number;
+    oosNetExpectancyR: number | null;
+    rejectionReason: string | null;
+  }>;
+  rationale: string[];
+  signal_approved: false;
+  execution_enabled: false;
+}
+
 
 
 

@@ -33,6 +33,65 @@ export function atomicWriteJsonFile(filePath: string, payload: unknown, pretty =
   }
 }
 
+export interface CorruptStorageWarning {
+  filePath: string;
+  backupPath: string | null;
+  error: string;
+  detectedAt: string;
+}
+
+const corruptStorageWarnings: CorruptStorageWarning[] = [];
+
+export function getCorruptStorageWarnings(): CorruptStorageWarning[] {
+  return [...corruptStorageWarnings];
+}
+
+export function clearCorruptStorageWarningsForTests(): void {
+  corruptStorageWarnings.length = 0;
+}
+
+/**
+ * Reads and validates a JSON file safely. If the file exists but cannot be parsed or
+ * fails structural validation, preserves the corrupt original at `<file>.corrupt.<ts>.bak`
+ * and logs a warning instead of silently discarding historical data on the next write.
+ */
+export function readJsonFileSafe<T>(
+  filePath: string,
+  validator: (parsed: unknown) => parsed is T,
+  fallback: T
+): T {
+  if (!fs.existsSync(filePath)) return fallback;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (validator(parsed)) {
+      return parsed;
+    }
+    throw new Error('Parsed JSON failed schema validation');
+  } catch (err) {
+    const backupPath = `${filePath}.corrupt.${Date.now()}.bak`;
+    let savedBackup: string | null = null;
+    try {
+      fs.copyFileSync(filePath, backupPath);
+      savedBackup = backupPath;
+    } catch {
+      savedBackup = null;
+    }
+    const msg = err instanceof Error ? err.message : 'JSON parse error';
+    corruptStorageWarnings.unshift({
+      filePath,
+      backupPath: savedBackup,
+      error: msg,
+      detectedAt: new Date().toISOString(),
+    });
+    if (corruptStorageWarnings.length > 50) {
+      corruptStorageWarnings.length = 50;
+    }
+    console.warn(`[storage] Corrupt JSON detected at ${path.basename(filePath)} (${msg}); backup=${savedBackup ?? 'unavailable'}`);
+    return fallback;
+  }
+}
+
 interface LockMeta {
   lockId: string;
   pid: number;

@@ -18,7 +18,7 @@ import type {
 } from '../../src/types/market.ts';
 import { evaluatePortfolioExposure } from '../engines/riskGeometryEngine.ts';
 import { realtimeEventBus } from '../realtime/eventBus.ts';
-import { atomicWriteJsonFile, withFileLock } from './fileMutex.ts';
+import { atomicWriteJsonFile, readJsonFileSafe, withFileLock } from './fileMutex.ts';
 import { DEFAULT_AUTO_SIGNAL_CONFIG, loadAutoSignalConfig } from './signalConfigStore.ts';
 
 const SIGNAL_DISCLAIMER =
@@ -66,29 +66,26 @@ function getStoreFilePath(): string {
   return resolved;
 }
 
+function isPersistedSignalStore(parsed: unknown): parsed is PersistedSignalStore {
+  if (!parsed || typeof parsed !== 'object') return false;
+  const obj = parsed as Partial<PersistedSignalStore>;
+  return Array.isArray(obj.signals) && Array.isArray(obj.auditLog);
+}
+
 function readStore(): PersistedSignalStore {
   const filePath = getStoreFilePath();
-  try {
-    if (fs.existsSync(filePath)) {
-      const raw = fs.readFileSync(filePath, 'utf-8');
-      const parsed = JSON.parse(raw) as Partial<PersistedSignalStore>;
-      if (parsed && Array.isArray(parsed.signals) && Array.isArray(parsed.auditLog)) {
-        return {
-          version: 1,
-          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-          signals: parsed.signals,
-          auditLog: parsed.auditLog,
-        };
-      }
-    }
-  } catch {
-    // Fail safely to empty store if unreadable/corrupt
-  }
-  return {
+  const fallback: PersistedSignalStore = {
     version: 1,
     updatedAt: new Date().toISOString(),
     signals: [],
     auditLog: [],
+  };
+  const loaded = readJsonFileSafe(filePath, isPersistedSignalStore, fallback);
+  return {
+    version: 1,
+    updatedAt: typeof loaded.updatedAt === 'string' ? loaded.updatedAt : new Date().toISOString(),
+    signals: loaded.signals,
+    auditLog: loaded.auditLog,
   };
 }
 

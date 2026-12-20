@@ -466,6 +466,7 @@ test('Phase F Risk Engine: fails closed on chased entry deviation, excessive sto
       confluence,
       minRiskReward: 3,
       rawPrimaryCandles: candles,
+      rawContract: venue.contract,
       rawOrderBook: venue.orderBook,
       rawFunding: venue.funding,
       riskPlan: tamperedPlan,

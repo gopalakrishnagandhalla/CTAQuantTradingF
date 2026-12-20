@@ -33,7 +33,6 @@ declare global {
 }
 
 let customVerifierForTests: AuthTokenVerifierFn | null = null;
-let bootstrapAdminEmail: string | null = null;
 
 function loadProjectIdFromAppletConfig(): string | null {
   try {
@@ -76,7 +75,6 @@ export function setAuthTokenVerifierForTests(verifier: AuthTokenVerifierFn | nul
 
 export function resetAuthStateForTests(): void {
   customVerifierForTests = null;
-  bootstrapAdminEmail = null;
 }
 
 function getConfiguredAdminEmails(): Set<string> {
@@ -100,20 +98,11 @@ export function resolveUserRole(decoded: DecodedTokenClaims): AuthRole {
   }
 
   const configuredAdmins = getConfiguredAdminEmails();
-  if (configuredAdmins.size > 0) {
-    return normalizedEmail && configuredAdmins.has(normalizedEmail) ? 'ADMIN' : 'OPERATOR';
+  if (configuredAdmins.size > 0 && normalizedEmail && configuredAdmins.has(normalizedEmail)) {
+    return 'ADMIN';
   }
 
-  // First verified operator in absence of ADMIN_EMAILS acts as workspace admin; additional users default to OPERATOR
-  if (normalizedEmail) {
-    if (!bootstrapAdminEmail) {
-      bootstrapAdminEmail = normalizedEmail;
-      return 'ADMIN';
-    }
-    if (bootstrapAdminEmail === normalizedEmail) {
-      return 'ADMIN';
-    }
-  }
+  // Never implicitly promote the first user to ADMIN when ADMIN_EMAILS is unset.
   return 'OPERATOR';
 }
 

@@ -12,7 +12,7 @@ import {
 } from '../server/engines/signalNotifier.ts';
 import { MarketStreamManager, type MinimalWebSocket } from '../server/providers/streamManager.ts';
 import { realtimeEventBus, type ServerRealtimeEvent } from '../server/realtime/eventBus.ts';
-import { attachRealtimeWsHub } from '../server/realtime/wsHub.ts';
+import { attachRealtimeWsHub, issueWsTicket } from '../server/realtime/wsHub.ts';
 import {
   closePaperTradeRecord,
   createPaperTradeRecord,
@@ -274,8 +274,22 @@ test('Real-time /ws hub broadcasts init, tick updates, signal lifecycle, scoreca
     saveAutoSignalConfig(DEFAULT_AUTO_SIGNAL_CONFIG);
     restoreSignalsFromCloudSnapshot([makeFixtureSignal()]);
 
+    // 0. Unauthenticated /ws upgrade MUST be rejected
+    await assert.rejects(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          const unauth = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+          unauth.once('open', () => {
+            unauth.close();
+            resolve();
+          });
+          unauth.once('error', reject);
+        })
+    );
+
+    const { ticket } = issueWsTicket('uid-rt-test');
     const received: RealtimeServerMessage[] = [];
-    client = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    client = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${encodeURIComponent(ticket)}`);
     client.on('message', (raw) => {
       const msg = JSON.parse(raw.toString('utf-8')) as RealtimeServerMessage;
       received.push(msg);
