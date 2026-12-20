@@ -39,12 +39,20 @@ function makeTrendingCandles(
     const phase = i % 10;
     const delta =
       direction === 'UP'
-        ? phase < 7
-          ? 1.5
-          : -1.4
-        : phase < 7
-          ? -1.5
-          : 1.4;
+        ? i < 70
+          ? phase < 6
+            ? 2.0
+            : -0.8
+          : phase < 6
+            ? 1.8
+            : -2.5
+        : i < 70
+          ? phase < 6
+            ? -2.0
+            : 0.8
+          : phase < 6
+            ? -1.8
+            : 2.5;
     const open = price;
     const close = Math.max(5, price + delta);
     const high = Math.max(open, close) + 0.5;
@@ -97,10 +105,10 @@ test('Phase 5 Scanner Pipeline: runs complete 15-step sequence, excludes prohibi
     clearScannerHistoryForTests();
 
     const now = Date.now();
-    const up15m = makeTrendingCandles(116, '15m', 'UP', now);
-    const up1h = makeTrendingCandles(116, '1h', 'UP', now);
-    const up4h = makeTrendingCandles(116, '4h', 'UP', now);
-    const down4h = makeTrendingCandles(116, '4h', 'DOWN', now);
+    const up15m = makeTrendingCandles(108, '15m', 'UP', now);
+    const up1h = makeTrendingCandles(108, '1h', 'UP', now);
+    const up4h = makeTrendingCandles(108, '4h', 'UP', now);
+    const down4h = makeTrendingCandles(108, '4h', 'DOWN', now);
     const lastClose = up1h[up1h.length - 1].close;
 
     setFetchImplementation(async (input) => {

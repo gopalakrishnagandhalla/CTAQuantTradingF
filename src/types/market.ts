@@ -1384,7 +1384,13 @@ export interface UserSettings {
  * AUTOMATED RESEARCH SIGNAL ENGINE (PHASE B+: CONFIG & STRATEGY)
  * ============================================================ */
 
-export type ScanProfileMode = 'MAJOR_COINS' | 'SMALL_CAP_FUTURES' | 'BOTH';
+export type ScanProfileMode =
+  | 'MAJOR_COINS'
+  | 'SMALL_CAP_FUTURES'
+  | 'BOTH'
+  | 'MID_CAP'
+  | 'MICRO_CAP'
+  | 'ALL';
 export type ScanIntervalSec = 60 | 180 | 300 | 900;
 export type StructureConfirmationMode =
   | 'BOS_OR_CHOCH'
@@ -1451,10 +1457,8 @@ export interface AutoSignalStrategyConfig {
   emaMid: number;
   emaSlow: number;
   requireEmaSlope: boolean;
-  rsiMinLong: number;
-  rsiMaxLong: number;
-  rsiMinShort: number;
-  rsiMaxShort: number;
+  rsiLongMaxExclusive: number;
+  rsiShortMinExclusive: number;
   requireMacdAlignment: boolean;
   minAdx: number;
   minRelativeVolume: number;
@@ -1734,7 +1738,7 @@ export interface WorkerStatusSnapshot {
  * PHASE D: AUTOMATED PROFILE A & B CANDIDATE ORCHESTRATOR
  * ============================================================ */
 
-export type CandidateProfileTag = 'MAJOR_COINS' | 'SMALL_CAP_FUTURES';
+export type CandidateProfileTag = 'MAJOR_COINS' | 'MID_CAP' | 'MICRO_CAP' | 'SMALL_CAP_FUTURES';
 
 export interface AutomatedCandidateDescriptor {
   canonicalAssetId: string;
@@ -1742,6 +1746,7 @@ export interface AutomatedCandidateDescriptor {
   profiles: CandidateProfileTag[];
   eligible: boolean;
   marketCapUsd: number | null;
+  marketCapVerification?: MarketCapVerificationRecord;
   volume24hUsd: number | null;
   currentPrice: number | null;
   priceChange24hPct: number | null;
@@ -1752,6 +1757,9 @@ export interface AutomatedCandidateDescriptor {
   exchangeSymbols: Partial<Record<ExchangeId, string>>;
   category: string;
   rejectionReasons: string[];
+  rejectionCodes?: MarketQualityRejectionCode[];
+  marketQuality?: MarketQualityAssessment;
+  ranking?: CoinRankingEntry;
   evaluatedAt: string;
 }
 
@@ -1773,6 +1781,19 @@ export interface ProfileBSummary {
   rejectedCount: number;
 }
 
+export interface ProfileTierSummary {
+  active: boolean;
+  minMarketCapUsd: number;
+  maxMarketCapUsd: number;
+  discoveredCount: number;
+  unverifiedMcapCount: number;
+  excludedCategoryCount: number;
+  mcapEligibleCount: number;
+  mappingEligibleCount: number;
+  eligibleCount: number;
+  rejectedCount: number;
+}
+
 export interface AutomatedCandidateUniverseResult {
   discoveryId: string;
   profile: ScanProfileMode;
@@ -1784,6 +1805,12 @@ export interface AutomatedCandidateUniverseResult {
   maxAssetsPerScan: number;
   profileA: ProfileASummary;
   profileB: ProfileBSummary;
+  profileMidCap?: ProfileTierSummary;
+  profileMicroCap?: ProfileTierSummary;
+  unverifiedMcapCount?: number;
+  tickerCollisionCount?: number;
+  rejectionCodeCounts?: Partial<Record<MarketQualityRejectionCode, number>>;
+  rankingWeights?: CoinRankingWeights;
   totalEligibleBeforeCap: number;
   eligibleCandidates: AutomatedCandidateDescriptor[];
   rejectedCandidates: AutomatedCandidateDescriptor[];
@@ -2959,6 +2986,186 @@ export interface MetaStrategySelectionResult {
   signal_approved: false;
   execution_enabled: false;
 }
+
+/* ============================================================
+ * SMART COIN DISCOVERY, MARKET QUALITY, RANKING & CORRELATION
+ * ============================================================ */
+
+export type MarketCapVerificationStatus = 'VERIFIED' | 'UNVERIFIED' | 'COLLISION';
+export type MarketCapConfidence = 'HIGH' | 'MEDIUM' | 'LOW' | 'UNVERIFIED';
+
+export interface MarketCapVerificationRecord {
+  symbol: string;
+  providerAssetId: string | null;
+  assetName: string;
+  marketCapUsd: number | null;
+  marketCapRank: number | null;
+  volume24hUsd: number | null;
+  chainPlatform: string | null;
+  contractAddress: string | null;
+  status: MarketCapVerificationStatus;
+  confidence: MarketCapConfidence;
+  collisionDetected: boolean;
+  collisionCandidates: string[];
+  source: string;
+  fetchedAt: string;
+  ttlMs: number;
+  notes: string[];
+}
+
+export type MarketQualityStatus = 'PASS' | 'WARNING' | 'BLOCKED';
+
+export type MarketQualityRejectionCode =
+  | 'CONTRACT_INACTIVE'
+  | 'NOT_USDT_PERPETUAL'
+  | 'CONTRACT_UNVERIFIED'
+  | 'AMBIGUOUS_MAPPING'
+  | 'INSUFFICIENT_EXCHANGES'
+  | 'MCAP_UNVERIFIED'
+  | 'MCAP_OUT_OF_RANGE'
+  | 'MCAP_TICKER_COLLISION'
+  | 'LOW_24H_QUOTE_VOLUME'
+  | 'SPREAD_TOO_WIDE'
+  | 'DEPTH_TOO_LOW'
+  | 'SLIPPAGE_TOO_HIGH'
+  | 'ORDER_BOOK_STALE'
+  | 'ORDER_BOOK_MISSING'
+  | 'ADVERSE_FUNDING_TOO_HIGH'
+  | 'FUNDING_MISSING'
+  | 'INSUFFICIENT_HISTORY_DAYS'
+  | 'EXCLUDED_ASSET_CATEGORY'
+  | 'STALE_OR_INCOMPLETE_DATA'
+  | 'SUSPICIOUS_VOLUME_SPIKE'
+  | 'WASH_TRADING_RISK'
+  | 'EXCESSIVE_VOLATILITY';
+
+export interface MarketQualityFilterResult {
+  code: MarketQualityRejectionCode | 'OK_CHECK';
+  id: string;
+  label: string;
+  mandatory: boolean;
+  status: CheckStatus | 'WARNING';
+  observedValue: string;
+  threshold: string;
+  source: string;
+  timestamp: string;
+  detail: string;
+}
+
+export interface MarketQualityThresholds {
+  minVolume24hQuoteUsd: number;
+  minExchangeListings: number;
+  maxSpreadBps: number;
+  minVisibleDepthUsdt: number;
+  maxOrderBookAgeSec: number;
+  maxSlippageBps: number;
+  maxAdverseFundingBps: number;
+  minHistoryDays: number;
+  maxVolumeToMcapRatio: number;
+  maxSingleBarVolumeSpikeRatio: number;
+  maxDailyMoveAbsPct: number;
+}
+
+export interface MarketQualityAssessment {
+  canonicalAssetId: string;
+  profile: CandidateProfileTag;
+  status: MarketQualityStatus;
+  qualityScore: number;
+  mandatoryBlocked: boolean;
+  rejectionCodes: MarketQualityRejectionCode[];
+  warningCodes: MarketQualityRejectionCode[];
+  filters: MarketQualityFilterResult[];
+  metrics: {
+    volume24hQuoteUsd: number | null;
+    spreadBps: number | null;
+    visibleDepthUsdt: number | null;
+    orderBookAgeSec: number | null;
+    estimatedSlippageBps: number | null;
+    fundingRateBps: number | null;
+    fundingIntervalHours: number | null;
+    adverseFundingBps: number | null;
+    verifiedExchangeCount: number;
+    historyDays: number | null;
+    volumeToMcapRatio: number | null;
+    volatility24hPct: number | null;
+  };
+  dataFreshnessMs: number | null;
+  source: string;
+  evaluatedAt: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export interface CoinRankingWeights {
+  liquidity: number;
+  relativeVolume: number;
+  volatilitySuitability: number;
+  trendQuality: number;
+  structureQuality: number;
+  funding: number;
+  exchangeCoverage: number;
+  dataQuality: number;
+}
+
+export interface CoinRankingFactorBreakdown {
+  key: keyof CoinRankingWeights;
+  label: string;
+  rawScore: number;
+  weight: number;
+  weightedContribution: number;
+  detail: string;
+}
+
+export interface CoinRankingEntry {
+  rank: number;
+  canonicalAssetId: string;
+  profile: CandidateProfileTag;
+  totalScore: number;
+  eligibleForPipeline: boolean;
+  marketQualityStatus: MarketQualityStatus;
+  rankingReason: string;
+  breakdown: CoinRankingFactorBreakdown[];
+  computedAt: string;
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export interface CorrelationFilterResult {
+  allowed: boolean;
+  status: CheckStatus;
+  candidateAsset: string;
+  maxCorrelationThreshold: number;
+  highestAbsCorrelation: number | null;
+  correlatedWithAsset: string | null;
+  lookbackBars: number;
+  pairsEvaluated: Array<{
+    activeAsset: string;
+    activeDirection: 'LONG' | 'SHORT';
+    overlapBars: number;
+    correlation: number | null;
+    exceedsThreshold: boolean;
+  }>;
+  reasons: string[];
+  evaluatedAt: string;
+}
+
+export interface SmartDiscoveryConfig {
+  majorWatchlist: string[];
+  midCapMinUsd: number;
+  midCapMaxUsd: number;
+  microCapMinUsd: number;
+  microCapMaxUsd: number;
+  minVolume24hQuoteUsd: number;
+  minExchangeListings: number;
+  maxSpreadBps: number;
+  minVisibleDepthUsdt: number;
+  maxOrderBookAgeSec: number;
+  maxAdverseFundingBps: number;
+  minHistoryDays: number;
+  maxCorrelationThreshold: number;
+  rankingWeights: CoinRankingWeights;
+}
+
 
 
 

@@ -384,6 +384,11 @@ function makeQualifiedCandidate(
     evaluatedAt: new Date(nowMs).toISOString(),
   };
 
+  // Explicit test-only RSI override so synthetic trend fixture focuses on append-only lifecycle persistence
+  const testCfg = structuredClone(DEFAULT_AUTO_SIGNAL_CONFIG);
+  testCfg.strategy.rsiLongMaxExclusive = 75;
+  testCfg.strategy.rsiShortMinExclusive = 25;
+
   return evaluateCandidatePipelineFromSnapshot({
     candidate: descriptor,
     timeframe,
@@ -394,6 +399,7 @@ function makeQualifiedCandidate(
     higherCandles: higher,
     candles4h,
     venueSnapshots: [makeVenueSnapshot('okx', base, mid, nowMs)],
+    config: testCfg,
     nowMs,
   });
 }

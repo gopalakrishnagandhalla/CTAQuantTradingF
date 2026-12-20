@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {
   AutomatedCandidateDescriptor,
+  AutoSignalConfig,
   ExchangeId,
   MarketStructureResult,
   NormalizedContract,
@@ -12,6 +13,7 @@ import type {
   OrderBookSnapshot,
   PrimaryTimeframe,
 } from '../src/types/market.ts';
+import { DEFAULT_AUTO_SIGNAL_CONFIG } from '../server/storage/signalConfigStore.ts';
 import { runTechnicalAnalysis } from '../server/engines/indicators.ts';
 import {
   buildMultiTargetRiskPlan,
@@ -488,6 +490,11 @@ test('Phase F Pipeline Integration: exposes T1/T2/T3 plan and fails closed when 
   const candles4hUp = buildSyntheticTrendCandles({ count: 110, timeframe: '4h', direction: 'UP', nowMs });
   const refMid = primaryUp[primaryUp.length - 1].close;
 
+  // Explicit test-only RSI override so synthetic trend fixture focuses on T1/T2/T3 plan & entry drift rejection
+  const testCfg = JSON.parse(JSON.stringify(DEFAULT_AUTO_SIGNAL_CONFIG)) as AutoSignalConfig;
+  testCfg.strategy.rsiLongMaxExclusive = 75;
+  testCfg.strategy.rsiShortMinExclusive = 25;
+
   // Aligned live mid-price -> QUALIFIED_RESEARCH_CANDIDATE with full T1/T2/T3 riskPlan
   const okRun = evaluateCandidatePipelineFromSnapshot({
     candidate: makeCandidateDescriptor('BTC'),
@@ -501,6 +508,7 @@ test('Phase F Pipeline Integration: exposes T1/T2/T3 plan and fails closed when 
     venueSnapshots: [
       makeVenueSnapshot({ exchange: 'okx', base: 'BTC', mid: refMid, spreadBps: 1.0, fundingRate: 0.0001, nowMs }),
     ],
+    config: testCfg,
     nowMs,
   });
 
@@ -536,6 +544,7 @@ test('Phase F Pipeline Integration: exposes T1/T2/T3 plan and fails closed when 
         nowMs,
       }),
     ],
+    config: testCfg,
     nowMs,
   });
 

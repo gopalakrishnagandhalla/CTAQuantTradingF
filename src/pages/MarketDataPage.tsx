@@ -1,16 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { CandlestickChart } from '../components/CandlestickChart.tsx';
+import { TradingViewChart } from '../components/TradingViewChart.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
 import { useAppState } from '../context/AppContext.tsx';
 import {
   SUPPORTED_EXCHANGES,
   type ExchangeId,
   type MarketDataBundle,
+  type OhlcvCandle,
+  type PublishedResearchSignal,
   type Timeframe,
   type UserSettings,
 } from '../types/market.ts';
 import { api } from '../utils/api.ts';
+import { mergeAndNormalizeCandles } from '../utils/tradingChartMath.ts';
 import {
   formatAgeMs,
   formatBps,
@@ -52,6 +56,11 @@ export const MarketDataPage: React.FC<MarketDataPageProps> = ({
   const [symbol, setSymbol] = useState<string>(initialSymbol);
   const [timeframe, setTimeframe] = useState<Timeframe>(settings.defaultTimeframe);
   const [bundle, setBundle] = useState<MarketDataBundle | null>(null);
+  const [historicalCandles, setHistoricalCandles] = useState<OhlcvCandle[]>([]);
+  const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(true);
+  const [loadingMoreHistory, setLoadingMoreHistory] = useState<boolean>(false);
+  const [chartEngine, setChartEngine] = useState<'tradingview' | 'volatility'>('tradingview');
+  const [publishedSignals, setPublishedSignals] = useState<PublishedResearchSignal[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -71,6 +80,8 @@ export const MarketDataPage: React.FC<MarketDataPageProps> = ({
     try {
       const data = await api.getMarketData(settings.apiBaseUrl, ex, clean, tf, 180);
       setBundle(data);
+      setHistoricalCandles([]);
+      setHasMoreHistory(data.candles.length >= 20);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to fetch market data');
     } finally {
@@ -82,6 +93,59 @@ export const MarketDataPage: React.FC<MarketDataPageProps> = ({
     fetchBundle(initialExchange, initialSymbol, timeframe);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialExchange, initialSymbol]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getPublishedSignals(settings.apiBaseUrl, { limit: 40 })
+      .then((res) => {
+        if (active) setPublishedSignals(res.signals);
+      })
+      .catch(() => {
+        // Non-fatal if signal store empty
+      });
+    return () => {
+      active = false;
+    };
+  }, [settings.apiBaseUrl, exchange, symbol]);
+
+  const handleLoadMoreHistory = useCallback(
+    async (earliestOpenTimeMs: number) => {
+      if (!bundle || loadingMoreHistory || !hasMoreHistory) return;
+      setLoadingMoreHistory(true);
+      try {
+        const res = await api.getMarketDataHistory(
+          settings.apiBaseUrl,
+          bundle.exchange,
+          bundle.exchangeSymbol,
+          timeframe,
+          earliestOpenTimeMs,
+          150
+        );
+        if (res.candles.length > 0) {
+          setHistoricalCandles((prev) => mergeAndNormalizeCandles(res.candles, prev));
+        }
+        setHasMoreHistory(res.hasMore && res.candles.length > 0);
+      } catch {
+        setHasMoreHistory(false);
+      } finally {
+        setLoadingMoreHistory(false);
+      }
+    },
+    [bundle, loadingMoreHistory, hasMoreHistory, settings.apiBaseUrl, timeframe]
+  );
+
+  const combinedClosedCandles = useMemo(() => {
+    if (!bundle) return [];
+    const liveClosed = bundle.candles.filter((c) => c.isClosed);
+    return mergeAndNormalizeCandles(historicalCandles, liveClosed);
+  }, [bundle, historicalCandles]);
+
+  const assetSignals = useMemo(() => {
+    if (!bundle) return [];
+    const canonical = (bundle.contract?.canonicalAssetId ?? extractCanonicalAsset(bundle.exchangeSymbol)).toUpperCase();
+    return publishedSignals.filter((s) => s.canonicalAssetId.toUpperCase() === canonical);
+  }, [bundle, publishedSignals]);
 
   // Subscribe active symbol & exchange to real-time WebSocket stream
   useEffect(() => {
@@ -293,20 +357,72 @@ export const MarketDataPage: React.FC<MarketDataPageProps> = ({
             </div>
           </div>
 
-          {/* OHLCV Chart with Live Candle Check */}
-          <CandlestickChart
-            candles={bundle.candles.filter((c) => c.isClosed)}
-            formingCandle={bundle.candles.find((c) => !c.isClosed) ?? null}
-            liveTick={liveTick}
-            timeframe={timeframe}
-            wsConnectionState={wsConnectionState}
-            titleLabel={`${bundle.exchangeSymbol} · ${bundle.exchange.toUpperCase()} · ${timeframe}`}
-            onCandleClosed={() => {
-              if (!loading) void fetchBundle(bundle.exchange, bundle.exchangeSymbol, timeframe);
-            }}
-            timezone={settings.timezone}
-            height={380}
-          />
+          {/* Interactive Chart View Selector */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="inline-flex bg-[#080E1A] border border-[#1E2E4A] rounded p-0.5">
+              <button
+                type="button"
+                onClick={() => setChartEngine('tradingview')}
+                className={`px-3 py-1 rounded cursor-pointer ${
+                  chartEngine === 'tradingview'
+                    ? 'bg-teal-600 text-slate-950 font-semibold'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Interactive Pro Chart (TradingView)
+              </button>
+              <button
+                type="button"
+                onClick={() => setChartEngine('volatility')}
+                className={`px-3 py-1 rounded cursor-pointer ${
+                  chartEngine === 'volatility'
+                    ? 'bg-teal-600 text-slate-950 font-semibold'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Volatility &amp; StdDev Thresholds
+              </button>
+            </div>
+            <div className="text-[11px] text-slate-400 tabular">
+              Timeframes supported by all 4 exchanges: 3m, 5m, 15m, 1h, 4h, 1d, 1w
+            </div>
+          </div>
+
+          {chartEngine === 'tradingview' ? (
+            <TradingViewChart
+              candles={combinedClosedCandles}
+              formingCandle={bundle.candles.find((c) => !c.isClosed) ?? null}
+              liveTick={liveTick}
+              exchange={bundle.exchange}
+              symbol={bundle.exchangeSymbol}
+              timeframe={timeframe}
+              wsConnectionState={wsConnectionState}
+              activeSignals={assetSignals}
+              timezone={settings.timezone}
+              height={460}
+              hasMoreHistory={hasMoreHistory}
+              loadingMoreHistory={loadingMoreHistory}
+              onLoadMoreHistory={handleLoadMoreHistory}
+              onCandleClosed={() => {
+                if (!loading) void fetchBundle(bundle.exchange, bundle.exchangeSymbol, timeframe);
+              }}
+              onSelectSignal={() => onOpenAnalysis(bundle.exchange, bundle.exchangeSymbol)}
+            />
+          ) : (
+            <CandlestickChart
+              candles={combinedClosedCandles}
+              formingCandle={bundle.candles.find((c) => !c.isClosed) ?? null}
+              liveTick={liveTick}
+              timeframe={timeframe}
+              wsConnectionState={wsConnectionState}
+              titleLabel={`${bundle.exchangeSymbol} · ${bundle.exchange.toUpperCase()} · ${timeframe}`}
+              onCandleClosed={() => {
+                if (!loading) void fetchBundle(bundle.exchange, bundle.exchangeSymbol, timeframe);
+              }}
+              timezone={settings.timezone}
+              height={380}
+            />
+          )}
 
           {/* Order Book + Contract Metadata */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">

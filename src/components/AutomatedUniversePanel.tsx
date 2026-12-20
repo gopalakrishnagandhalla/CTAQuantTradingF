@@ -25,9 +25,12 @@ interface AutomatedUniversePanelProps {
 }
 
 const PROFILE_OPTIONS: Array<{ id: ScanProfileMode; label: string }> = [
-  { id: 'BOTH', label: 'Both (Profile A + B)' },
+  { id: 'ALL', label: 'All Profiles (Major + Mid + Micro)' },
   { id: 'MAJOR_COINS', label: 'Profile A: Major Coins' },
-  { id: 'SMALL_CAP_FUTURES', label: 'Profile B: Small-Cap ($1M–$50M)' },
+  { id: 'MID_CAP', label: 'Profile B: Mid-Cap ($50M–$500M)' },
+  { id: 'MICRO_CAP', label: 'Profile C: Micro-Cap ($1M–$50M)' },
+  { id: 'BOTH', label: 'Legacy: Major + Small-Cap' },
+  { id: 'SMALL_CAP_FUTURES', label: 'Legacy: Small-Cap ($1M–$50M)' },
 ];
 
 const TIMEFRAME_OPTIONS: PrimaryTimeframe[] = ['5m', '15m', '1h', '4h', '1d'];
@@ -585,12 +588,19 @@ export const AutomatedUniversePanel: React.FC<AutomatedUniversePanelProps> = ({
               </div>
 
               <div className="bg-[#080E1A] border border-[#1A2844] rounded p-3 space-y-1">
-                <div className="text-slate-400">Profile B — Small-Cap Futures</div>
+                <div className="text-slate-400">Mid-Cap / Micro-Cap / Small-Cap</div>
                 <div className="text-slate-100 font-semibold tabular">
-                  {result.profileB.active ? `${result.profileB.eligibleCount} Eligible` : 'Disabled'}
+                  {result.profileMidCap?.active
+                    ? `Mid ${result.profileMidCap.eligibleCount}`
+                    : result.profileB.active
+                      ? `${result.profileB.eligibleCount} Eligible`
+                      : 'Disabled'}
+                  {result.profileMicroCap?.active ? ` · Micro ${result.profileMicroCap.eligibleCount}` : ''}
                 </div>
                 <div className="text-[11px] text-slate-400 tabular">
-                  Discovered: {result.profileB.discoveredCount} · Band: {result.profileB.mcapEligibleCount} · Excluded: {result.profileB.excludedCategoryCount}
+                  Disc: {result.profileB.discoveredCount || result.profileMidCap?.discoveredCount || result.profileMicroCap?.discoveredCount || 0}
+                  {result.unverifiedMcapCount !== undefined ? ` · Unver MCap: ${result.unverifiedMcapCount}` : ''}
+                  {result.tickerCollisionCount !== undefined ? ` · Collisions: ${result.tickerCollisionCount}` : ''}
                 </div>
               </div>
 
@@ -655,6 +665,7 @@ export const AutomatedUniversePanel: React.FC<AutomatedUniversePanelProps> = ({
                         <th className="py-2 px-3 font-medium text-right">Price</th>
                         <th className="py-2 px-3 font-medium text-right">Market Cap</th>
                         <th className="py-2 px-3 font-medium text-right">24h Volume</th>
+                        <th className="py-2 px-3 font-medium text-right">Quality / Rank</th>
                         <th className="py-2 px-3 font-medium">Verified Venues</th>
                         <th className="py-2 px-3 font-medium text-right">Actions</th>
                       </tr>
@@ -674,8 +685,16 @@ export const AutomatedUniversePanel: React.FC<AutomatedUniversePanelProps> = ({
                                 {cand.profiles.map((p) => (
                                   <StatusBadge
                                     key={p}
-                                    label={p === 'MAJOR_COINS' ? 'PROFILE A' : 'PROFILE B'}
-                                    tone={p === 'MAJOR_COINS' ? 'pass' : 'warn'}
+                                    label={
+                                      p === 'MAJOR_COINS'
+                                        ? 'MAJOR'
+                                        : p === 'MID_CAP'
+                                          ? 'MID-CAP'
+                                          : p === 'MICRO_CAP'
+                                            ? 'MICRO-CAP'
+                                            : 'SMALL-CAP'
+                                    }
+                                    tone={p === 'MAJOR_COINS' ? 'pass' : p === 'MID_CAP' ? 'neutral' : 'warn'}
                                   />
                                 ))}
                               </div>
@@ -684,10 +703,37 @@ export const AutomatedUniversePanel: React.FC<AutomatedUniversePanelProps> = ({
                               {cand.currentPrice !== null ? formatPrice(cand.currentPrice) : '—'}
                             </td>
                             <td className="py-2 px-3 text-right tabular text-slate-300">
-                              {cand.marketCapUsd !== null ? formatUsdCompact(cand.marketCapUsd) : '—'}
+                              {cand.marketCapUsd !== null ? formatUsdCompact(cand.marketCapUsd) : 'UNVERIFIED'}
                             </td>
                             <td className="py-2 px-3 text-right tabular text-slate-300">
                               {cand.volume24hUsd !== null ? formatUsdCompact(cand.volume24hUsd) : '—'}
+                            </td>
+                            <td
+                              className="py-2 px-3 text-right tabular"
+                              title={cand.ranking?.rankingReason ?? undefined}
+                            >
+                              {cand.marketQuality ? (
+                                <div className="flex flex-col items-end">
+                                  <span
+                                    className={
+                                      cand.marketQuality.status === 'PASS'
+                                        ? 'text-emerald-300 font-semibold'
+                                        : cand.marketQuality.status === 'WARNING'
+                                          ? 'text-amber-300 font-semibold'
+                                          : 'text-rose-300 font-semibold'
+                                    }
+                                  >
+                                    Q {cand.marketQuality.qualityScore} · {cand.marketQuality.status}
+                                  </span>
+                                  {cand.ranking && (
+                                    <span className="text-[10px] text-slate-400">
+                                      Rank {cand.ranking.totalScore.toFixed(1)}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-slate-500">—</span>
+                              )}
                             </td>
                             <td className="py-2 px-3">
                               <div className="flex flex-wrap gap-1">
@@ -760,7 +806,14 @@ export const AutomatedUniversePanel: React.FC<AutomatedUniversePanelProps> = ({
                           <td className="py-2 px-3 tabular text-slate-300">
                             {cand.verifiedExchangeCount}/{cand.requiredExchangeCount}
                           </td>
-                          <td className="py-2 px-3 text-rose-300">{cand.rejectionReasons.join(' | ')}</td>
+                          <td className="py-2 px-3 text-rose-300">
+                            {cand.rejectionCodes && cand.rejectionCodes.length > 0 && (
+                              <span className="font-mono text-[10px] text-amber-300 mr-1.5">
+                                [{cand.rejectionCodes.join(', ')}]
+                              </span>
+                            )}
+                            {cand.rejectionReasons.join(' | ')}
+                          </td>
                         </tr>
                       ))}
                     </tbody>

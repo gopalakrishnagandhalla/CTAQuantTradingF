@@ -596,6 +596,18 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
                   <div className="space-y-1.5 bg-[#0A1120] border border-[#1A2844] rounded p-3">
                     <div className="text-slate-300 font-semibold">Momentum (RSI 14, MACD, ADX / DI)</div>
                     <div className="flex justify-between"><span className="text-slate-500">RSI (14)</span><span className="tabular text-slate-100">{formatNumber(report.technical.momentum.rsi14, 2)}</span></div>
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                      <span className="text-slate-500">LONG: RSI &lt; 45</span>
+                      <span className={report.technical.momentum.rsi14 === null || !Number.isFinite(report.technical.momentum.rsi14) ? 'text-amber-300' : report.technical.momentum.rsi14 < 45 ? 'text-emerald-300' : 'text-rose-300'}>
+                        {report.technical.momentum.rsi14 === null || !Number.isFinite(report.technical.momentum.rsi14) ? 'BLOCKED' : report.technical.momentum.rsi14 < 45 ? 'PASS' : 'FAIL'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                      <span className="text-slate-500">SHORT: RSI &gt; 55</span>
+                      <span className={report.technical.momentum.rsi14 === null || !Number.isFinite(report.technical.momentum.rsi14) ? 'text-amber-300' : report.technical.momentum.rsi14 > 55 ? 'text-emerald-300' : 'text-rose-300'}>
+                        {report.technical.momentum.rsi14 === null || !Number.isFinite(report.technical.momentum.rsi14) ? 'BLOCKED' : report.technical.momentum.rsi14 > 55 ? 'PASS' : 'FAIL'}
+                      </span>
+                    </div>
                     <div className="flex justify-between"><span className="text-slate-500">MACD / Signal</span><span className="tabular text-slate-200">{formatNumber(report.technical.momentum.macd, 4)} / {formatNumber(report.technical.momentum.macdSignal, 4)}</span></div>
                     <div className="flex justify-between"><span className="text-slate-500">MACD Histogram</span><span className="tabular text-slate-100">{formatNumber(report.technical.momentum.macdHistogram, 4)}</span></div>
                     <div className="flex justify-between"><span className="text-slate-500">ADX (14)</span><span className="tabular text-slate-100">{formatNumber(report.technical.momentum.adx14, 2)}</span></div>

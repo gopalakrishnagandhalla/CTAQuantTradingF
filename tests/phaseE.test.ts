@@ -220,8 +220,18 @@ function makeCandidateDescriptor(base: string): AutomatedCandidateDescriptor {
   };
 }
 
-function cloneDefaultConfig(): AutoSignalConfig {
-  return JSON.parse(JSON.stringify(DEFAULT_AUTO_SIGNAL_CONFIG)) as AutoSignalConfig;
+function cloneDefaultConfig(direction: 'LONG' | 'SHORT' = 'LONG'): AutoSignalConfig {
+  const cfg = JSON.parse(JSON.stringify(DEFAULT_AUTO_SIGNAL_CONFIG)) as AutoSignalConfig;
+  // Explicit non-overlapping test-only RSI override so synthetic trend waves exercise venue selection & pipeline fail-closed checks
+  // independently of strict pullback RSI selectivity (covered in tests/rsiPullback.test.ts).
+  if (direction === 'SHORT') {
+    cfg.strategy.rsiLongMaxExclusive = 20;
+    cfg.strategy.rsiShortMinExclusive = 25;
+  } else {
+    cfg.strategy.rsiLongMaxExclusive = 75;
+    cfg.strategy.rsiShortMinExclusive = 80;
+  }
+  return cfg;
 }
 
 let tempSigDir: string | null = null;
@@ -305,7 +315,7 @@ test('Phase E End-to-End Pipeline: valid SHORT candidate selects best venue and 
     higherCandles,
     candles4h,
     venueSnapshots,
-    config: cloneDefaultConfig(),
+    config: cloneDefaultConfig('SHORT'),
     nowMs,
   });
 
@@ -362,6 +372,7 @@ test('Phase E End-to-End Pipeline: fails closed on short candles, stale order bo
       makeVenueSnapshot({ exchange: 'okx', base: 'BTC', mid, spreadBps: 1.0, fundingRate: 0.0001, ageMs: 12_000, nowMs }),
       makeVenueSnapshot({ exchange: 'bybit', base: 'BTC', mid, spreadBps: 1.0, fundingRate: 0.0001, ageMs: 15_000, nowMs }),
     ],
+    config: cloneDefaultConfig('LONG'),
     nowMs,
   });
   assert.equal(staleVenues.overallOutcome, 'REJECTED');
@@ -385,6 +396,7 @@ test('Phase E End-to-End Pipeline: fails closed on short candles, stale order bo
         orderBook: null,
       },
     ],
+    config: cloneDefaultConfig('LONG'),
     nowMs,
   });
   assert.equal(missingBooks.overallOutcome, 'BLOCKED');
@@ -404,6 +416,7 @@ test('Phase E End-to-End Pipeline: fails closed on short candles, stale order bo
     venueSnapshots: [
       makeVenueSnapshot({ exchange: 'okx', base: 'BTC', mid, spreadBps: 1.0, fundingRate: 0.0012, nowMs }), // 12 bps adverse for LONG
     ],
+    config: cloneDefaultConfig('LONG'),
     nowMs,
   });
   assert.equal(highFunding.overallOutcome, 'REJECTED');

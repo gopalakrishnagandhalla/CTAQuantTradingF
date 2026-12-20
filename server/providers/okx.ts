@@ -288,18 +288,23 @@ export async function fetchOkxTickerFundingOi(symbol: string): Promise<{
 export async function fetchOkxCandles(
   symbol: string,
   timeframe: Timeframe,
-  limit = 220
+  limit = 220,
+  beforeMs?: number
 ): Promise<{ candles: OhlcvCandle[]; fetchedAt: string; error: string | null }> {
   const encoded = encodeURIComponent(symbol);
   const bar = OKX_BAR_MAP[timeframe];
   const capped = Math.min(Math.max(limit, 10), 300);
+  const afterParam =
+    beforeMs !== undefined && Number.isFinite(beforeMs) && beforeMs > 0
+      ? `&after=${Math.floor(beforeMs)}`
+      : '';
   const res = await safeFetchJson<{
     code: string;
     msg: string;
     data?: Array<string[]>;
   }>({
     provider: 'okx',
-    url: `${BASE_URL}/api/v5/market/candles?instId=${encoded}&bar=${bar}&limit=${capped}`,
+    url: `${BASE_URL}/api/v5/market/candles?instId=${encoded}&bar=${bar}&limit=${capped}${afterParam}`,
   });
 
   if (!res.ok || !res.data || res.data.code !== '0' || !Array.isArray(res.data.data)) {

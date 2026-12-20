@@ -181,8 +181,8 @@ test('Phase B: Strict config validation rejects invalid parameter combinations',
       emaFast: 60,
       emaMid: 50,
       emaSlow: 200,
-      rsiMinLong: 72,
-      rsiMaxLong: 65,
+      rsiLongMaxExclusive: 0,
+      rsiShortMinExclusive: 100,
       minConfluenceFactors: 7,
     },
     risk: {
@@ -198,7 +198,8 @@ test('Phase B: Strict config validation rejects invalid parameter combinations',
   assert.ok(result.errors.some((e) => e.includes('minMarketCapUsd')));
   assert.ok(result.errors.some((e) => e.includes('watchlist')));
   assert.ok(result.errors.some((e) => e.includes('emaFast < emaMid < emaSlow')));
-  assert.ok(result.errors.some((e) => e.includes('rsiMinLong')));
+  assert.ok(result.errors.some((e) => e.includes('rsiLongMaxExclusive')));
+  assert.ok(result.errors.some((e) => e.includes('rsiShortMinExclusive')));
   assert.ok(result.errors.some((e) => e.includes('minConfluenceFactors')));
   assert.ok(result.errors.some((e) => e.includes('minRiskReward')));
   assert.ok(result.errors.some((e) => e.includes('cooldownMinutes')));
@@ -273,6 +274,9 @@ test('Phase B: Valid LONG setup passes all 10 explainable conditions with breako
   const higherCandles = buildSyntheticTrendCandles({ count: 90, timeframe: '1h', direction: 'UP', nowMs });
 
   const technical = runTechnicalAnalysis(primaryCandles);
+  assert.ok(technical);
+  // Apply deterministic pullback RSI so all 10 conditions are tested with LONG RSI < 45
+  technical.momentum.rsi14 = 40.5;
   const structure = analyzeMarketStructure(primaryCandles);
   const mtf = evaluateMtfConfirmation({
     primaryTimeframe: '15m',
@@ -325,6 +329,9 @@ test('Phase B: Valid SHORT setup passes all 10 explainable conditions with break
   const higherCandles = buildSyntheticTrendCandles({ count: 90, timeframe: '1h', direction: 'DOWN', nowMs });
 
   const technical = runTechnicalAnalysis(primaryCandles);
+  assert.ok(technical);
+  // Apply deterministic pullback RSI so all 10 conditions are tested with SHORT RSI > 55
+  technical.momentum.rsi14 = 59.5;
   const structure = analyzeMarketStructure(primaryCandles);
   const mtf = evaluateMtfConfirmation({
     primaryTimeframe: '15m',
@@ -376,6 +383,7 @@ test('Phase B: Individual condition failures reject candidate fail-closed (RSI, 
 
   const baseTechnical = runTechnicalAnalysis(primaryCandles);
   assert.ok(baseTechnical);
+  baseTechnical.momentum.rsi14 = 35.5;
   const baseStructure = analyzeMarketStructure(primaryCandles);
   const baseMtf = evaluateMtfConfirmation({
     primaryTimeframe: '15m',
@@ -387,12 +395,12 @@ test('Phase B: Individual condition failures reject candidate fail-closed (RSI, 
   });
   const baseConfluence = evaluateConfluence(baseTechnical, baseStructure, 'LONG');
 
-  // 1. RSI overextension violation
-  const overextendedTech = structuredClone(baseTechnical);
-  overextendedTech.momentum.rsi14 = 78.5;
+  // 1. RSI pullback threshold violation (strict < 45 boundary)
+  const failedRsiTech = structuredClone(baseTechnical);
+  failedRsiTech.momentum.rsi14 = 45;
   const rsiFail = evaluateSignalStrategy({
     closedCandles: primaryCandles,
-    technical: overextendedTech,
+    technical: failedRsiTech,
     structure: baseStructure,
     mtf: baseMtf,
     confluence: baseConfluence,
@@ -400,7 +408,8 @@ test('Phase B: Individual condition failures reject candidate fail-closed (RSI, 
   });
   assert.equal(rsiFail.candidateDirection, 'NONE');
   assert.equal(rsiFail.longEvaluation.conditions[5].status, 'FAIL');
-  assert.ok(rsiFail.longEvaluation.conditions[5].rationale.includes('overextension'));
+  assert.ok(rsiFail.longEvaluation.conditions[5].rationale.includes('failed LONG pullback'));
+  assert.ok(rsiFail.longEvaluation.conditions[5].rationale.includes('RSI < 45'));
 
   // 2. Weak ADX failure
   const weakAdxTech = structuredClone(baseTechnical);
@@ -555,10 +564,9 @@ test('Phase B: RETEST_REQUIRED rejects un-retested breakout while BOS_OR_CHOCH a
     higherCandles,
     nowMs,
   });
+  // Keep RSI inside LONG pullback bounds deterministically for this specific retest-mode comparison
+  technical.momentum.rsi14 = 35.5;
   const confluence = evaluateConfluence(technical, structure, 'LONG');
-
-  // Keep RSI inside bounds deterministically for this specific retest-mode comparison
-  technical.momentum.rsi14 = 61.5;
 
   const requireRetestCfg = cloneDefaultConfig();
   requireRetestCfg.strategy.structureConfirmationMode = 'RETEST_REQUIRED';

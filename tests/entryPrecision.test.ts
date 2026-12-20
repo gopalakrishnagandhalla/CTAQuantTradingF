@@ -97,6 +97,9 @@ test('Phase 4 Entry Precision: returns ENTRY_READY when Breakout, Retest, BOS, V
   const higherCandles = buildConfirmedBullCandles(nowMs, '4h');
 
   const technical = runTechnicalAnalysis(primaryCandles);
+  assert.ok(technical);
+  // Apply deterministic LONG pullback RSI (< 40) to test ENTRY_READY under default rules
+  technical.momentum.rsi14 = 35.5;
   const structure = analyzeMarketStructure(primaryCandles);
   const mtf = evaluateMtfConfirmation({
     primaryTimeframe: '1h',

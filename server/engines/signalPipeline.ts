@@ -230,7 +230,11 @@ export function evaluateCandidatePipelineFromSnapshot(
     nowMs,
   });
 
-  const initialConfluence = evaluateConfluence(technical, structure, initialDirectionHint);
+  const rsiThresholds = {
+    longMaxExclusive: config.strategy.rsiLongMaxExclusive,
+    shortMinExclusive: config.strategy.rsiShortMinExclusive,
+  };
+  const initialConfluence = evaluateConfluence(technical, structure, initialDirectionHint, rsiThresholds);
 
   // Stage 3: Phase B 10-Condition Explainable Strategy Evaluation (blocked if unsuitable market regime)
   const strategyEvaluation = evaluateSignalStrategy({
@@ -291,7 +295,7 @@ export function evaluateCandidatePipelineFromSnapshot(
   const confluence =
     resolvedDirection === initialDirectionHint
       ? initialConfluence
-      : evaluateConfluence(technical, structure, resolvedDirection);
+      : evaluateConfluence(technical, structure, resolvedDirection, rsiThresholds);
 
   // Stage 4: Phase C Multi-Exchange Preferred Venue Selection (runs whenever direction is LONG or SHORT)
   let bestVenue: BestVenueSelectionResult | null = null;

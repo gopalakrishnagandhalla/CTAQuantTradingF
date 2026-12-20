@@ -238,18 +238,23 @@ export async function fetchBybitTickerBundle(symbol: string): Promise<{
 export async function fetchBybitCandles(
   symbol: string,
   timeframe: Timeframe,
-  limit = 220
+  limit = 220,
+  beforeMs?: number
 ): Promise<{ candles: OhlcvCandle[]; fetchedAt: string; error: string | null }> {
   const encoded = encodeURIComponent(symbol);
   const interval = BYBIT_INTERVAL_MAP[timeframe];
   const capped = Math.min(Math.max(limit, 10), 1000);
+  const endParam =
+    beforeMs !== undefined && Number.isFinite(beforeMs) && beforeMs > 0
+      ? `&end=${Math.floor(beforeMs) - 1}`
+      : '';
   const res = await safeFetchJson<{
     retCode: number;
     retMsg: string;
     result?: { list?: Array<string[]> };
   }>({
     provider: 'bybit',
-    url: `${BASE_URL}/v5/market/kline?category=linear&symbol=${encoded}&interval=${interval}&limit=${capped}`,
+    url: `${BASE_URL}/v5/market/kline?category=linear&symbol=${encoded}&interval=${interval}&limit=${capped}${endParam}`,
   });
 
   if (!res.ok || !res.data || res.data.retCode !== 0 || !Array.isArray(res.data.result?.list)) {

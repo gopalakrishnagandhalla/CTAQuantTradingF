@@ -17,7 +17,7 @@ import { atomicWriteJsonFile } from './fileMutex.ts';
 
 const VALID_EXCHANGES = new Set<string>(SUPPORTED_EXCHANGES);
 const VALID_INTERVALS = new Set<number>([60, 180, 300, 900]);
-const VALID_PROFILES = new Set<string>(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH']);
+const VALID_PROFILES = new Set<string>(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH', 'MID_CAP', 'MICRO_CAP', 'ALL']);
 const VALID_PRIMARY_TFS = new Set<string>(['5m', '15m', '1h', '4h', '1d']);
 const VALID_REGIME_POLICIES = new Set<string>(['STRICT', 'BALANCED', 'ADAPTIVE']);
 const VALID_STRUCTURE_MODES = new Set<string>([
@@ -59,10 +59,8 @@ export const DEFAULT_AUTO_SIGNAL_CONFIG: AutoSignalConfig = {
     emaMid: 50,
     emaSlow: 200,
     requireEmaSlope: true,
-    rsiMinLong: 45,
-    rsiMaxLong: 70,
-    rsiMinShort: 30,
-    rsiMaxShort: 55,
+    rsiLongMaxExclusive: 45,
+    rsiShortMinExclusive: 55,
     requireMacdAlignment: true,
     minAdx: 20,
     minRelativeVolume: 1.0,
@@ -207,7 +205,7 @@ export function validateAutoSignalConfig(raw: unknown): {
   }
   if (sc.profile !== undefined) {
     if (typeof sc.profile !== 'string' || !VALID_PROFILES.has(sc.profile)) {
-      errors.push('scanning.profile must be MAJOR_COINS, SMALL_CAP_FUTURES, or BOTH');
+      errors.push('scanning.profile must be MAJOR_COINS, MID_CAP, MICRO_CAP, SMALL_CAP_FUTURES, BOTH, or ALL');
     } else {
       base.scanning.profile = sc.profile as ScanProfileMode;
     }
@@ -231,7 +229,7 @@ export function validateAutoSignalConfig(raw: unknown): {
       }
       if (cleaned.length > 40) {
         errors.push('scanning.majorWatchlist cannot exceed 40 symbols');
-      } else if (cleaned.length === 0 && (base.scanning.profile === 'MAJOR_COINS' || base.scanning.profile === 'BOTH')) {
+      } else if (cleaned.length === 0 && (base.scanning.profile === 'MAJOR_COINS' || base.scanning.profile === 'BOTH' || base.scanning.profile === 'ALL')) {
         errors.push('scanning.majorWatchlist must contain at least 1 symbol when Major Coins profile is active');
       } else {
         base.scanning.majorWatchlist = cleaned;
@@ -318,43 +316,21 @@ export function validateAutoSignalConfig(raw: unknown): {
   if (st.requireEmaSlope !== undefined) {
     base.strategy.requireEmaSlope = Boolean(st.requireEmaSlope);
   }
-  if (st.rsiMinLong !== undefined) {
-    const v = asFiniteNumber(st.rsiMinLong);
-    if (v === null || v < 20 || v > 70) {
-      errors.push('strategy.rsiMinLong must be between 20 and 70');
+  if (st.rsiLongMaxExclusive !== undefined) {
+    const v = asFiniteNumber(st.rsiLongMaxExclusive);
+    if (v === null || v <= 0 || v >= 100) {
+      errors.push('strategy.rsiLongMaxExclusive must be strictly between 0 and 100 (default 45)');
     } else {
-      base.strategy.rsiMinLong = v;
+      base.strategy.rsiLongMaxExclusive = v;
     }
   }
-  if (st.rsiMaxLong !== undefined) {
-    const v = asFiniteNumber(st.rsiMaxLong);
-    if (v === null || v < 50 || v > 90) {
-      errors.push('strategy.rsiMaxLong must be between 50 and 90');
+  if (st.rsiShortMinExclusive !== undefined) {
+    const v = asFiniteNumber(st.rsiShortMinExclusive);
+    if (v === null || v <= 0 || v >= 100) {
+      errors.push('strategy.rsiShortMinExclusive must be strictly between 0 and 100 (default 55)');
     } else {
-      base.strategy.rsiMaxLong = v;
+      base.strategy.rsiShortMinExclusive = v;
     }
-  }
-  if (base.strategy.rsiMinLong >= base.strategy.rsiMaxLong) {
-    errors.push('strategy.rsiMinLong must be strictly less than strategy.rsiMaxLong');
-  }
-  if (st.rsiMinShort !== undefined) {
-    const v = asFiniteNumber(st.rsiMinShort);
-    if (v === null || v < 10 || v > 50) {
-      errors.push('strategy.rsiMinShort must be between 10 and 50');
-    } else {
-      base.strategy.rsiMinShort = v;
-    }
-  }
-  if (st.rsiMaxShort !== undefined) {
-    const v = asFiniteNumber(st.rsiMaxShort);
-    if (v === null || v < 30 || v > 80) {
-      errors.push('strategy.rsiMaxShort must be between 30 and 80');
-    } else {
-      base.strategy.rsiMaxShort = v;
-    }
-  }
-  if (base.strategy.rsiMinShort >= base.strategy.rsiMaxShort) {
-    errors.push('strategy.rsiMinShort must be strictly less than strategy.rsiMaxShort');
   }
   if (st.requireMacdAlignment !== undefined) {
     base.strategy.requireMacdAlignment = Boolean(st.requireMacdAlignment);
@@ -750,6 +726,11 @@ export function saveAutoSignalConfig(raw: unknown): {
     strategy: {
       ...current.config.strategy,
       ...(typeof incomingObj.strategy === 'object' && incomingObj.strategy ? incomingObj.strategy : {}),
+      // Strip deprecated range fields so legacy payloads never persist unused RSI overrides
+      rsiMinLong: undefined,
+      rsiMaxLong: undefined,
+      rsiMinShort: undefined,
+      rsiMaxShort: undefined,
       smc: {
         ...(DEFAULT_AUTO_SIGNAL_CONFIG.strategy.smc ?? {}),
         ...(current.config.strategy.smc ?? {}),

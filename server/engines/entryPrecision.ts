@@ -555,14 +555,15 @@ export function evaluateEntryPrecision(input: EntryPrecisionInput): EntryPrecisi
   const volumeConfirmed =
     rvol !== null && Number.isFinite(rvol) && rvol >= cfg.strategy.minRelativeVolume;
 
-  // Momentum confirmation (RSI bounds + MACD + ADX/DI)
+  // Momentum confirmation (RSI pullback trigger + MACD + ADX/DI)
   const rsi = technical.momentum.rsi14;
+  const rsiLongMax = cfg.strategy.rsiLongMaxExclusive;
+  const rsiShortMin = cfg.strategy.rsiShortMinExclusive;
   const { macd, macdSignal, macdHistogram, adx14, plusDi14, minusDi14 } = technical.momentum;
-  const rsiOk =
-    rsi !== null &&
-    (isLong
-      ? rsi >= cfg.strategy.rsiMinLong && rsi <= cfg.strategy.rsiMaxLong
-      : rsi >= cfg.strategy.rsiMinShort && rsi <= cfg.strategy.rsiMaxShort);
+  const rsiValid = rsi !== null && Number.isFinite(rsi);
+  const longRsiPassed = rsiValid && rsi < rsiLongMax;
+  const shortRsiPassed = rsiValid && rsi > rsiShortMin;
+  const rsiOk = isLong ? longRsiPassed : shortRsiPassed;
   const macdOk =
     !cfg.strategy.requireMacdAlignment ||
     (macd !== null &&
@@ -732,10 +733,10 @@ export function evaluateEntryPrecision(input: EntryPrecisionInput): EntryPrecisi
     },
     {
       id: 'momentum',
-      label: 'Momentum Confirmation',
+      label: 'Momentum & RSI Pullback Confirmation',
       passed: momentumConfirmed,
-      status: rsi === null || adx14 === null ? 'BLOCKED' : momentumConfirmed ? 'PASS' : 'FAIL',
-      detail: `RSI=${rsi?.toFixed(1) ?? 'n/a'}, ADX=${adx14?.toFixed(1) ?? 'n/a'}, MACD hist=${macdHistogram?.toFixed(5) ?? 'n/a'}.`,
+      status: !rsiValid || adx14 === null || !Number.isFinite(adx14) ? 'BLOCKED' : momentumConfirmed ? 'PASS' : 'FAIL',
+      detail: `RSI=${rsiValid ? rsi.toFixed(2) : 'n/a'} (req ${isLong ? `< ${rsiLongMax}` : `> ${rsiShortMin}`}: ${!rsiValid ? 'BLOCKED' : rsiOk ? 'PASS' : 'FAIL'}), ADX=${adx14 !== null && Number.isFinite(adx14) ? adx14.toFixed(1) : 'n/a'}, MACD hist=${macdHistogram !== null && Number.isFinite(macdHistogram) ? macdHistogram.toFixed(5) : 'n/a'}.`,
     },
     {
       id: 'entry_zone',

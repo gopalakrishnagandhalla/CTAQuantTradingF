@@ -43,12 +43,20 @@ function makeTrendingCandles(
     const phase = i % 10;
     const delta =
       direction === 'UP'
-        ? phase < 7
-          ? 1.5
-          : -1.4
-        : phase < 7
-          ? -1.5
-          : 1.4;
+        ? i < 70
+          ? phase < 6
+            ? 2.0
+            : -0.8
+          : phase < 6
+            ? 1.8
+            : -2.5
+        : i < 70
+          ? phase < 6
+            ? -2.0
+            : 0.8
+          : phase < 6
+            ? -1.8
+            : 2.5;
     const open = price;
     const close = Math.max(5, price + delta);
     const high = Math.max(open, close) + 0.5;
@@ -142,9 +150,9 @@ test('Phase 4 MTF: verifies exact 5 timeframe stacks and exposes PASS/FAIL/BLOCK
     const alignedLong = evaluateMtfConfirmation({
       primaryTimeframe: primaryTf,
       candidateDirection: 'LONG',
-      lowerCandles: makeTrendingCandles(80, stack.lower, 'UP', now),
-      primaryCandles: makeTrendingCandles(80, stack.primary, 'UP', now),
-      higherCandles: makeTrendingCandles(80, stack.higher, 'UP', now),
+      lowerCandles: makeTrendingCandles(108, stack.lower, 'UP', now),
+      primaryCandles: makeTrendingCandles(108, stack.primary, 'UP', now),
+      higherCandles: makeTrendingCandles(108, stack.higher, 'UP', now),
       nowMs: now,
     });
     assert.equal(alignedLong.status, 'ALIGNED', `Expected ALIGNED for ${primaryTf}`);
@@ -161,9 +169,9 @@ test('Phase 4 MTF: verifies exact 5 timeframe stacks and exposes PASS/FAIL/BLOCK
   const conflicting = evaluateMtfConfirmation({
     primaryTimeframe: '1h',
     candidateDirection: 'LONG',
-    lowerCandles: makeTrendingCandles(80, '15m', 'UP', now),
-    primaryCandles: makeTrendingCandles(80, '1h', 'UP', now),
-    higherCandles: makeTrendingCandles(80, '4h', 'DOWN', now),
+    lowerCandles: makeTrendingCandles(108, '15m', 'UP', now),
+    primaryCandles: makeTrendingCandles(108, '1h', 'UP', now),
+    higherCandles: makeTrendingCandles(108, '4h', 'DOWN', now),
     nowMs: now,
   });
   assert.equal(conflicting.status, 'NOT_ALIGNED');
@@ -328,8 +336,8 @@ test('Phase 4 Funding: directional adverse cost, default 5 bps threshold, unavai
 
 test('Phase 4 Risk Geometry & R:R: valid LONG/SHORT, out-of-range RR, missing structure, invalid ordering', () => {
   const now = 1_770_000_000_000;
-  const upCandles = makeTrendingCandles(100, '1h', 'UP', now);
-  const downCandles = makeTrendingCandles(100, '1h', 'DOWN', now);
+  const upCandles = makeTrendingCandles(108, '1h', 'UP', now);
+  const downCandles = makeTrendingCandles(108, '1h', 'DOWN', now);
 
   const upTech = runTechnicalAnalysis(upCandles)!;
   const upStruct = analyzeMarketStructure(upCandles);
@@ -397,9 +405,9 @@ test('Phase 4 Risk Geometry & R:R: valid LONG/SHORT, out-of-range RR, missing st
 
 test('Phase 4 Verifier: passes all 13 checks when valid, independently catches tampered upstream modules, never approves', () => {
   const now = 1_770_000_000_000;
-  const c15m = makeTrendingCandles(106, '15m', 'UP', now, { volumeExpansion: true });
-  const c1h = makeTrendingCandles(106, '1h', 'UP', now, { volumeExpansion: true });
-  const c4h = makeTrendingCandles(106, '4h', 'UP', now, { volumeExpansion: true });
+  const c15m = makeTrendingCandles(108, '15m', 'UP', now, { volumeExpansion: true });
+  const c1h = makeTrendingCandles(108, '1h', 'UP', now, { volumeExpansion: true });
+  const c4h = makeTrendingCandles(108, '4h', 'UP', now, { volumeExpansion: true });
 
   const { report: dq, validClosedCandles } = validateMarketDataQuality(c1h, { timeframe: '1h', nowMs: now });
   const tech = runTechnicalAnalysis(validClosedCandles)!;
@@ -572,9 +580,9 @@ test('Phase 4 Integration: runFullInstrumentAnalysis handles healthy run, invali
       resetProviderHealthForTests();
       clearContractsCacheForTests();
       const now = Date.now();
-      const c15m = makeTrendingCandles(116, '15m', 'UP', now, { volumeExpansion: true });
-      const c1h = makeTrendingCandles(116, '1h', 'UP', now, { volumeExpansion: true });
-      const c4h = makeTrendingCandles(116, '4h', 'UP', now, { volumeExpansion: true });
+      const c15m = makeTrendingCandles(108, '15m', 'UP', now, { volumeExpansion: true });
+      const c1h = makeTrendingCandles(108, '1h', 'UP', now, { volumeExpansion: true });
+      const c4h = makeTrendingCandles(108, '4h', 'UP', now, { volumeExpansion: true });
       const lastClose = c1h[c1h.length - 1].close;
 
       setFetchImplementation(async (input) => {
@@ -759,9 +767,9 @@ test('Phase 4 Integration: runFullInstrumentAnalysis handles healthy run, invali
       resetProviderHealthForTests();
       clearContractsCacheForTests();
       const now = Date.now();
-      const c15m = makeTrendingCandles(116, '15m', 'UP', now, { volumeExpansion: true });
-      const c1h = makeTrendingCandles(116, '1h', 'UP', now, { volumeExpansion: true });
-      const c4hDown = makeTrendingCandles(116, '4h', 'DOWN', now);
+      const c15m = makeTrendingCandles(108, '15m', 'UP', now, { volumeExpansion: true });
+      const c1h = makeTrendingCandles(108, '1h', 'UP', now, { volumeExpansion: true });
+      const c4hDown = makeTrendingCandles(108, '4h', 'DOWN', now);
       const lastClose = c1h[c1h.length - 1].close;
 
       setFetchImplementation(async (input) => {

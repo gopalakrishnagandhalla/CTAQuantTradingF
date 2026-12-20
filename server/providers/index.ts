@@ -129,17 +129,18 @@ export async function fetchCandlesForExchange(
   exchange: ExchangeId,
   exchangeSymbol: string,
   timeframe: Timeframe,
-  limit = 220
+  limit = 220,
+  beforeMs?: number
 ): Promise<{ candles: OhlcvCandle[]; fetchedAt: string; error: string | null }> {
   switch (exchange) {
     case 'binance':
-      return fetchBinanceCandles(exchangeSymbol, timeframe, limit);
+      return fetchBinanceCandles(exchangeSymbol, timeframe, limit, beforeMs);
     case 'bybit':
-      return fetchBybitCandles(exchangeSymbol, timeframe, limit);
+      return fetchBybitCandles(exchangeSymbol, timeframe, limit, beforeMs);
     case 'bitget':
-      return fetchBitgetCandles(exchangeSymbol, timeframe, limit);
+      return fetchBitgetCandles(exchangeSymbol, timeframe, limit, beforeMs);
     case 'okx':
-      return fetchOkxCandles(exchangeSymbol, timeframe, limit);
+      return fetchOkxCandles(exchangeSymbol, timeframe, limit, beforeMs);
   }
 }
 

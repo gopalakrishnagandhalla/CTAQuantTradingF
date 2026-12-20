@@ -699,66 +699,46 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                    <div>
-                      <label className="block text-slate-400 mb-1">LONG RSI Min</label>
-                      <input
-                        type="number"
-                        min={20}
-                        max={70}
-                        value={signalDraft.strategy.rsiMinLong}
-                        onChange={(e) =>
-                          setSignalDraft((p) =>
-                            p ? { ...p, strategy: { ...p.strategy, rsiMinLong: Number(e.target.value) } } : p
-                          )
-                        }
-                        className="w-full px-2 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100 tabular"
-                      />
+                  <div className="bg-[#080E1A] border border-[#1A2844] rounded p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-semibold text-slate-200">RSI (14) Pullback Trigger Rules</span>
+                      <span className="font-mono text-teal-300">LONG: RSI &lt; {signalDraft.strategy.rsiLongMaxExclusive} · SHORT: RSI &gt; {signalDraft.strategy.rsiShortMinExclusive}</span>
                     </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">LONG RSI Max</label>
-                      <input
-                        type="number"
-                        min={50}
-                        max={90}
-                        value={signalDraft.strategy.rsiMaxLong}
-                        onChange={(e) =>
-                          setSignalDraft((p) =>
-                            p ? { ...p, strategy: { ...p.strategy, rsiMaxLong: Number(e.target.value) } } : p
-                          )
-                        }
-                        className="w-full px-2 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100 tabular"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">SHORT RSI Min</label>
-                      <input
-                        type="number"
-                        min={10}
-                        max={50}
-                        value={signalDraft.strategy.rsiMinShort}
-                        onChange={(e) =>
-                          setSignalDraft((p) =>
-                            p ? { ...p, strategy: { ...p.strategy, rsiMinShort: Number(e.target.value) } } : p
-                          )
-                        }
-                        className="w-full px-2 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100 tabular"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">SHORT RSI Max</label>
-                      <input
-                        type="number"
-                        min={30}
-                        max={80}
-                        value={signalDraft.strategy.rsiMaxShort}
-                        onChange={(e) =>
-                          setSignalDraft((p) =>
-                            p ? { ...p, strategy: { ...p.strategy, rsiMaxShort: Number(e.target.value) } } : p
-                          )
-                        }
-                        className="w-full px-2 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100 tabular"
-                      />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-slate-400 mb-1">LONG RSI Max (strict &lt;)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={99}
+                          step={0.5}
+                          value={signalDraft.strategy.rsiLongMaxExclusive}
+                          onChange={(e) =>
+                            setSignalDraft((p) =>
+                              p ? { ...p, strategy: { ...p.strategy, rsiLongMaxExclusive: Number(e.target.value) } } : p
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 bg-[#0C1425] border border-[#1E2E4A] rounded text-slate-100 tabular"
+                        />
+                        <div className="text-[10px] text-slate-500 mt-1">Accepts all finite RSI &lt; {signalDraft.strategy.rsiLongMaxExclusive} (no lower limit; {signalDraft.strategy.rsiLongMaxExclusive}.00 fails).</div>
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">SHORT RSI Min (strict &gt;)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={99}
+                          step={0.5}
+                          value={signalDraft.strategy.rsiShortMinExclusive}
+                          onChange={(e) =>
+                            setSignalDraft((p) =>
+                              p ? { ...p, strategy: { ...p.strategy, rsiShortMinExclusive: Number(e.target.value) } } : p
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 bg-[#0C1425] border border-[#1E2E4A] rounded text-slate-100 tabular"
+                        />
+                        <div className="text-[10px] text-slate-500 mt-1">Accepts all finite RSI &gt; {signalDraft.strategy.rsiShortMinExclusive} (no upper limit; {signalDraft.strategy.rsiShortMinExclusive}.00 fails).</div>
+                      </div>
                     </div>
                   </div>
 

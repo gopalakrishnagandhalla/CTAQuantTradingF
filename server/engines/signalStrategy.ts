@@ -192,7 +192,7 @@ function evaluateDirection(
       `EMA ${st.emaFast} Slope Direction`,
       'Confirmed Market Structure Event',
       isLong ? 'Breakout Retest & Bullish Reclaim' : 'Breakdown Retest & Bearish Rejection',
-      'RSI 14 Momentum & Overextension Bounds',
+      'RSI 14 Pullback Trigger',
       'MACD Directional Alignment',
       'ADX Trend Strength & Directional (+DI/-DI)',
       'Relative Volume Confirmation',
@@ -386,32 +386,37 @@ function evaluateDirection(
     rationale: c5Rationale,
   });
 
-  // Condition 6: RSI 14 momentum within configurable bounds (no overextension violation)
+  // Condition 6: RSI 14 one-sided pullback trigger (LONG: RSI < 45, SHORT: RSI > 55)
   const rsi = technical.momentum.rsi14;
-  const rsiMin = isLong ? st.rsiMinLong : st.rsiMinShort;
-  const rsiMax = isLong ? st.rsiMaxLong : st.rsiMaxShort;
+  const rsiLongMax = st.rsiLongMaxExclusive;
+  const rsiShortMin = st.rsiShortMinExclusive;
+  const rsiValid = rsi !== null && Number.isFinite(rsi);
+  const longRsiPassed = rsiValid && rsi < rsiLongMax;
+  const shortRsiPassed = rsiValid && rsi > rsiShortMin;
+  const rsiPassed = isLong ? longRsiPassed : shortRsiPassed;
   let c6Status: CheckStatus = 'FAIL';
   let c6Rationale = '';
-  if (rsi === null) {
+  if (!rsiValid) {
     c6Status = 'BLOCKED';
-    c6Rationale = 'RSI 14 unavailable';
-  } else if (rsi >= rsiMin && rsi <= rsiMax) {
+    c6Rationale = 'RSI 14 unavailable or invalid';
+  } else if (rsiPassed) {
     c6Status = 'PASS';
-    c6Rationale = `RSI 14 (${rsi.toFixed(2)}) supports ${expectedBias} momentum within [${rsiMin}, ${rsiMax}]`;
-  } else if ((isLong && rsi > rsiMax) || (!isLong && rsi < rsiMin)) {
-    c6Status = 'FAIL';
-    c6Rationale = `RSI 14 (${rsi.toFixed(2)}) violates overextension limit (allowed range [${rsiMin}, ${rsiMax}])`;
+    c6Rationale = isLong
+      ? `RSI 14 (${rsi.toFixed(2)}) confirms LONG pullback strictly below ${rsiLongMax}`
+      : `RSI 14 (${rsi.toFixed(2)}) confirms SHORT pullback strictly above ${rsiShortMin}`;
   } else {
     c6Status = 'FAIL';
-    c6Rationale = `RSI 14 (${rsi.toFixed(2)}) lacks ${expectedBias} momentum (required [${rsiMin}, ${rsiMax}])`;
+    c6Rationale = isLong
+      ? `RSI 14 (${rsi.toFixed(2)}) failed LONG pullback condition (required RSI < ${rsiLongMax})`
+      : `RSI 14 (${rsi.toFixed(2)}) failed SHORT pullback condition (required RSI > ${rsiShortMin})`;
   }
   conditions.push({
     index: 6,
     id: 'rsi_momentum',
-    name: 'RSI 14 Momentum & Overextension Bounds',
+    name: 'RSI 14 Pullback Trigger',
     status: c6Status,
-    observedValue: rsi !== null ? rsi.toFixed(2) : 'Unavailable',
-    threshold: `${rsiMin} <= RSI <= ${rsiMax}`,
+    observedValue: rsiValid ? rsi.toFixed(2) : 'Unavailable',
+    threshold: isLong ? `RSI < ${rsiLongMax}` : `RSI > ${rsiShortMin}`,
     rationale: c6Rationale,
   });
 

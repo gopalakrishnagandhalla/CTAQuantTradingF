@@ -251,18 +251,23 @@ export async function fetchBitgetTickerAndFunding(symbol: string): Promise<{
 export async function fetchBitgetCandles(
   symbol: string,
   timeframe: Timeframe,
-  limit = 220
+  limit = 220,
+  beforeMs?: number
 ): Promise<{ candles: OhlcvCandle[]; fetchedAt: string; error: string | null }> {
   const encoded = encodeURIComponent(symbol);
   const granularity = BITGET_GRANULARITY_MAP[timeframe];
   const capped = Math.min(Math.max(limit, 10), 200);
+  const endParam =
+    beforeMs !== undefined && Number.isFinite(beforeMs) && beforeMs > 0
+      ? `&endTime=${Math.floor(beforeMs) - 1}`
+      : '';
   const res = await safeFetchJson<{
     code: string;
     msg: string;
     data?: Array<string[]>;
   }>({
     provider: 'bitget',
-    url: `${BASE_URL}/api/v2/mix/market/candles?productType=USDT-FUTURES&symbol=${encoded}&granularity=${granularity}&limit=${capped}`,
+    url: `${BASE_URL}/api/v2/mix/market/candles?productType=USDT-FUTURES&symbol=${encoded}&granularity=${granularity}&limit=${capped}${endParam}`,
   });
 
   if (!res.ok || !res.data || res.data.code !== '00000' || !Array.isArray(res.data.data)) {

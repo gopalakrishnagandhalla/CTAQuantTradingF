@@ -195,6 +195,28 @@ export const api = {
       `/market-data?exchange=${encodeURIComponent(exchange)}&symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&limit=${limit}`
     ),
 
+  getMarketDataHistory: (
+    baseUrl: string,
+    exchange: ExchangeId,
+    symbol: string,
+    timeframe: Timeframe,
+    beforeMs: number,
+    limit = 150
+  ) =>
+    apiRequest<{
+      exchange: ExchangeId;
+      exchangeSymbol: string;
+      timeframe: Timeframe;
+      beforeMs: number | null;
+      candles: import('../types/market.ts').OhlcvCandle[];
+      fetchedAt: string;
+      error: string | null;
+      hasMore: boolean;
+    }>(
+      baseUrl,
+      `/market-data/history?exchange=${encodeURIComponent(exchange)}&symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&before=${encodeURIComponent(String(Math.floor(beforeMs)))}&limit=${limit}`
+    ),
+
   runAnalysis: (
     baseUrl: string,
     payload: {

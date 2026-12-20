@@ -823,6 +823,11 @@ test('Hierarchical Regime Pipeline & Verifier Integration: enforces 15M/1H/4H po
   const candles4hBear = buildCandles(160, nowMs, 'BEAR_TREND', '4h');
   const mid = primaryUp[primaryUp.length - 1].close;
 
+  // Explicit test-only RSI override so synthetic trend fixture focuses on 15M/1H/4H regime policy gating
+  const testCfg = structuredClone(DEFAULT_AUTO_SIGNAL_CONFIG);
+  testCfg.strategy.rsiLongMaxExclusive = 75;
+  testCfg.strategy.rsiShortMinExclusive = 25;
+
   // 1. Aligned -> passes all pipeline stages + 13 verifier checks + Extended Check C2
   const alignedRes = evaluateCandidatePipelineFromSnapshot({
     candidate: makeCandidateDescriptor('SOL', nowMs),
@@ -834,6 +839,7 @@ test('Hierarchical Regime Pipeline & Verifier Integration: enforces 15M/1H/4H po
     higherCandles: higherUp,
     candles4h: candles4hUp,
     venueSnapshots: [makeVenueSnapshot('okx', 'SOL', mid, nowMs)],
+    config: testCfg,
     regimePolicy: 'BALANCED',
     nowMs,
   });
@@ -857,6 +863,7 @@ test('Hierarchical Regime Pipeline & Verifier Integration: enforces 15M/1H/4H po
     higherCandles: higherUp,
     candles4h: candles4hBear,
     venueSnapshots: [makeVenueSnapshot('okx', 'SOL', mid, nowMs)],
+    config: testCfg,
     regimePolicy: 'BALANCED',
     nowMs,
   });

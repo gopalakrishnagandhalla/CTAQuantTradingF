@@ -35,13 +35,27 @@ function buildFactor(params: {
   };
 }
 
+export interface ConfluenceRsiThresholds {
+  longMaxExclusive?: number;
+  shortMinExclusive?: number;
+}
+
 export function evaluateConfluence(
   technical: TechnicalAnalysisResult | null,
   structure: MarketStructureResult | null,
-  candidateDirection: CandidateDirection
+  candidateDirection: CandidateDirection,
+  rsiThresholds?: ConfluenceRsiThresholds
 ): ConfluenceResult {
+  const longMax =
+    typeof rsiThresholds?.longMaxExclusive === 'number' && Number.isFinite(rsiThresholds.longMaxExclusive)
+      ? rsiThresholds.longMaxExclusive
+      : 45;
+  const shortMin =
+    typeof rsiThresholds?.shortMinExclusive === 'number' && Number.isFinite(rsiThresholds.shortMinExclusive)
+      ? rsiThresholds.shortMinExclusive
+      : 55;
   const note =
-    'Explainable 6-factor checklist count only. Confluence count is NOT a probability, win rate, confidence score, or trade approval.';
+    `Explainable 6-factor checklist count only (RSI 14 is evaluated as a direction-specific pullback trigger: LONG < ${longMax}, SHORT > ${shortMin}, rather than conventional directional momentum). Confluence count is NOT a probability, win rate, confidence score, or trade approval.`;
 
   if (!technical || !structure) {
     return {
@@ -80,21 +94,32 @@ export function evaluateConfluence(
     available: structure.swingPoints.length >= 2,
   });
 
-  // 3. RSI 14
+  // 3. RSI 14 Pullback Trigger (LONG: RSI < 45, SHORT: RSI > 55)
+  // Low RSI (< 45) confirms a LONG pullback entry rather than a bearish conflict.
+  // High RSI (> 55) confirms a SHORT pullback entry rather than a bullish conflict.
   const rsi = technical.momentum.rsi14;
+  const rsiValid = rsi !== null && Number.isFinite(rsi);
   let rsiDir: DirectionalBias | 'UNAVAILABLE' = 'UNAVAILABLE';
-  if (rsi !== null) {
-    if (rsi >= 52 && rsi <= 75) rsiDir = 'BULLISH';
-    else if (rsi <= 48 && rsi >= 25) rsiDir = 'BEARISH';
-    else rsiDir = 'NEUTRAL';
+  let rsiObserved = 'Unavailable';
+  if (rsiValid) {
+    if (rsi < longMax) {
+      rsiDir = 'BULLISH';
+      rsiObserved = `${rsi.toFixed(2)} (LONG pullback < ${longMax})`;
+    } else if (rsi > shortMin) {
+      rsiDir = 'BEARISH';
+      rsiObserved = `${rsi.toFixed(2)} (SHORT pullback > ${shortMin})`;
+    } else {
+      rsiDir = 'NEUTRAL';
+      rsiObserved = `${rsi.toFixed(2)} (Neutral; LONG < ${longMax}, SHORT > ${shortMin})`;
+    }
   }
   const rsiFactor = buildFactor({
     id: 'rsi',
-    label: 'RSI (14)',
-    observedValue: rsi !== null ? rsi.toFixed(2) : 'Unavailable',
+    label: `RSI (14) Pullback Trigger (L<${longMax} / S>${shortMin})`,
+    observedValue: rsiObserved,
     direction: rsiDir,
     candidateDirection,
-    available: rsi !== null,
+    available: rsiValid,
   });
 
   // 4. MACD

@@ -453,6 +453,40 @@ export function createApiRouter(): Router {
     }
   });
 
+  // 5b. Paginated historical candles (for interactive chart left-scroll loading)
+  router.get('/market-data/history', async (req: Request, res: Response) => {
+    const exchange = validateExchange(req.query.exchange);
+    const symbol = validateSymbol(req.query.symbol);
+    const timeframe = validateTimeframe(req.query.timeframe ?? '1h');
+    const limit = Math.round(parseBoundedNumber(req.query.limit, 150, 20, 300));
+    const beforeRaw = req.query.before !== undefined ? Number(req.query.before) : undefined;
+    const beforeMs =
+      beforeRaw !== undefined && Number.isFinite(beforeRaw) && beforeRaw > 0 ? beforeRaw : undefined;
+
+    if (!exchange || !symbol || !timeframe) {
+      res.status(400).json({
+        error: 'Invalid parameters. Provide valid exchange (binance|bybit|bitget|okx), symbol, and timeframe.',
+      });
+      return;
+    }
+
+    try {
+      const candleRes = await fetchCandlesForExchange(exchange, symbol, timeframe, limit, beforeMs);
+      res.json({
+        exchange,
+        exchangeSymbol: symbol,
+        timeframe,
+        beforeMs: beforeMs ?? null,
+        candles: candleRes.candles,
+        fetchedAt: candleRes.fetchedAt,
+        error: candleRes.error,
+        hasMore: candleRes.candles.length >= Math.min(limit, 20),
+      });
+    } catch {
+      res.status(502).json({ error: 'Historical candle pagination request failed' });
+    }
+  });
+
   // 6. Full Analysis Lab (Data Quality + Indicators + Structure + MTF + Liquidity + Funding + Risk + Confluence + Verifier)
   router.post('/analysis/run', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
@@ -1282,16 +1316,16 @@ export function createApiRouter(): Router {
 
   router.post('/signals/candidates/discover', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
-    const validProfiles = new Set(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH']);
+    const validProfiles = new Set(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH', 'MID_CAP', 'MICRO_CAP', 'ALL']);
     const profile =
       body.profile !== undefined
         ? typeof body.profile === 'string' && validProfiles.has(body.profile)
-          ? (body.profile as 'MAJOR_COINS' | 'SMALL_CAP_FUTURES' | 'BOTH')
+          ? (body.profile as 'MAJOR_COINS' | 'SMALL_CAP_FUTURES' | 'BOTH' | 'MID_CAP' | 'MICRO_CAP' | 'ALL')
           : null
         : undefined;
 
     if (profile === null) {
-      res.status(400).json({ error: 'profile must be MAJOR_COINS, SMALL_CAP_FUTURES, or BOTH' });
+      res.status(400).json({ error: 'profile must be MAJOR_COINS, MID_CAP, MICRO_CAP, SMALL_CAP_FUTURES, BOTH, or ALL' });
       return;
     }
 
@@ -1337,12 +1371,18 @@ export function createApiRouter(): Router {
           .filter((e: ExchangeId | null): e is ExchangeId => e !== null)
       : undefined;
 
+    const minVolume24hQuoteUsd =
+      body.minVolume24hQuoteUsd !== undefined
+        ? parseBoundedNumber(body.minVolume24hQuoteUsd, 5_000_000, 0, 100_000_000_000)
+        : undefined;
+
     try {
       const result = await runAutomatedCandidateDiscovery({
         profile,
         majorWatchlist,
         minMarketCapUsd,
         maxMarketCapUsd,
+        minVolume24hQuoteUsd,
         minExchangeListings,
         maxAssetsPerScan,
         selectedExchanges,
@@ -1366,16 +1406,16 @@ export function createApiRouter(): Router {
 
   router.post('/signals/pipeline/run', heavyComputeLimiter, requireOperator, async (req: Request, res: Response) => {
     const body = req.body ?? {};
-    const validProfiles = new Set(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH']);
+    const validProfiles = new Set(['MAJOR_COINS', 'SMALL_CAP_FUTURES', 'BOTH', 'MID_CAP', 'MICRO_CAP', 'ALL']);
     const profile =
       body.profile !== undefined
         ? typeof body.profile === 'string' && validProfiles.has(body.profile)
-          ? (body.profile as 'MAJOR_COINS' | 'SMALL_CAP_FUTURES' | 'BOTH')
+          ? (body.profile as 'MAJOR_COINS' | 'SMALL_CAP_FUTURES' | 'BOTH' | 'MID_CAP' | 'MICRO_CAP' | 'ALL')
           : null
         : undefined;
 
     if (profile === null) {
-      res.status(400).json({ error: 'profile must be MAJOR_COINS, SMALL_CAP_FUTURES, or BOTH' });
+      res.status(400).json({ error: 'profile must be MAJOR_COINS, MID_CAP, MICRO_CAP, SMALL_CAP_FUTURES, BOTH, or ALL' });
       return;
     }
 

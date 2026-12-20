@@ -166,13 +166,18 @@ export async function fetchBinanceTicker(symbol: string): Promise<{
 export async function fetchBinanceCandles(
   symbol: string,
   timeframe: Timeframe,
-  limit = 220
+  limit = 220,
+  beforeMs?: number
 ): Promise<{ candles: OhlcvCandle[]; fetchedAt: string; error: string | null }> {
   const encoded = encodeURIComponent(symbol);
   const capped = Math.min(Math.max(limit, 10), 1000);
+  const endParam =
+    beforeMs !== undefined && Number.isFinite(beforeMs) && beforeMs > 0
+      ? `&endTime=${Math.floor(beforeMs) - 1}`
+      : '';
   const res = await safeFetchJson<Array<Array<string | number>>>({
     provider: 'binance',
-    url: `${BASE_URL}/fapi/v1/klines?symbol=${encoded}&interval=${timeframe}&limit=${capped}`,
+    url: `${BASE_URL}/fapi/v1/klines?symbol=${encoded}&interval=${timeframe}&limit=${capped}${endParam}`,
   });
 
   if (!res.ok || !Array.isArray(res.data)) {

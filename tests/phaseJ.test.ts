@@ -581,6 +581,10 @@ test('Phase J Persistent Store Integration: computeStoredSignalPerformance refle
         rejectionReasons: [],
         evaluatedAt: new Date(t0).toISOString(),
       };
+      // Explicit test-only RSI override so synthetic trend fixture focuses on stored performance aggregation
+      const testCfg = structuredClone(DEFAULT_AUTO_SIGNAL_CONFIG);
+      testCfg.strategy.rsiLongMaxExclusive = 75;
+      testCfg.strategy.rsiShortMinExclusive = 25;
       return evaluateCandidatePipelineFromSnapshot({
         candidate: desc,
         timeframe: '15m',
@@ -591,6 +595,7 @@ test('Phase J Persistent Store Integration: computeStoredSignalPerformance refle
         higherCandles: higher,
         candles4h,
         venueSnapshots: [makeVenue('okx', base, mid, t0)],
+        config: testCfg,
         nowMs: t0,
       });
     };

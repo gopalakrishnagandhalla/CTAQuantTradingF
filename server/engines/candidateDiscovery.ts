@@ -5,9 +5,14 @@ import {
   type AutomatedCandidateUniverseResult,
   type AutoSignalConfig,
   type CandidateProfileTag,
+  type CoinRankingWeights,
   type DiscoveredAsset,
   type ExchangeId,
+  type MarketCapVerificationRecord,
+  type MarketQualityRejectionCode,
+  type MarketQualityThresholds,
   type NormalizedContract,
+  type ProfileTierSummary,
   type ScanProfileMode,
 } from '../../src/types/market.ts';
 import { classifyDiscoveredAsset, fetchCoinGeckoDiscovery } from '../providers/coingecko.ts';
@@ -17,7 +22,21 @@ import {
   DEFAULT_AUTO_SIGNAL_CONFIG,
   loadAutoSignalConfig,
 } from '../storage/signalConfigStore.ts';
+import { DEFAULT_COIN_RANKING_WEIGHTS, rankCoinsDeterministically } from './coinRankingEngine.ts';
+import {
+  buildMarketCapVerificationIndex,
+  checkMarketCapBandEligibility,
+} from './marketCapVerification.ts';
+import {
+  DEFAULT_MARKET_QUALITY_THRESHOLDS,
+  evaluateMarketQuality,
+} from './marketQualityEngine.ts';
 import { buildCanonicalInstrumentMapping } from './normalization.ts';
+
+export const DEFAULT_MID_CAP_MIN_USD = 50_000_000;
+export const DEFAULT_MID_CAP_MAX_USD = 500_000_000;
+export const DEFAULT_MICRO_CAP_MIN_USD = 1_000_000;
+export const DEFAULT_MICRO_CAP_MAX_USD = 50_000_000;
 
 export interface BuildUniverseInput {
   discoveredAssets: DiscoveredAsset[];
@@ -25,6 +44,11 @@ export interface BuildUniverseInput {
   config?: AutoSignalConfig;
   discoveryError?: string | null;
   contractErrors?: Partial<Record<ExchangeId, string>>;
+  minVolume24hQuoteUsd?: number;
+  rankingWeights?: Partial<CoinRankingWeights>;
+  midCapRange?: { minUsd: number; maxUsd: number };
+  microCapRange?: { minUsd: number; maxUsd: number };
+  qualityThresholds?: Partial<MarketQualityThresholds>;
   nowMs?: number;
 }
 
@@ -44,10 +68,15 @@ export function clearCandidateDiscoveryHistoryForTests(): void {
 }
 
 /**
- * Pure deterministic orchestrator implementing Profile A (Major Coins Watchlist)
- * and Profile B (Small-Cap Futures $1M–$50M) candidate filtering, exclusion enforcement,
- * multi-exchange contract verification, deduplication, and priority capping.
- * Reuses existing CoinGecko asset classification & canonical instrument mapping without duplication.
+ * Pure deterministic Smart Coin Discovery orchestrator implementing:
+ *  - Profile A: Major Coins Watchlist (BTC, ETH, BNB, SOL, XRP — exempt from small-cap mcap bounds)
+ *  - Profile B: Mid-Cap Futures ($50M–$500M verified market cap)
+ *  - Profile C: Micro-Cap Futures ($1M–$50M verified market cap, strict anomaly checks)
+ *  - Backward-compatible SMALL_CAP_FUTURES / BOTH modes alongside MID_CAP / MICRO_CAP / ALL
+ *
+ * Applies market-cap verification (collision detection, UNVERIFIED exclusion),
+ * Market Quality Engine scoring with non-overrideable BLOCKED gates, and
+ * transparent multi-factor Coin Ranking. Never creates signals or enables execution.
  */
 export function buildAutomatedCandidateUniverse(
   input: BuildUniverseInput
@@ -56,6 +85,7 @@ export function buildAutomatedCandidateUniverse(
   const startedAt = new Date(nowMs).toISOString();
   const config = input.config ?? DEFAULT_AUTO_SIGNAL_CONFIG;
   const sc = config.scanning;
+  const eq = config.executionQuality;
   const configHash = computeAutoSignalConfigHash(config);
   const discoveryId = `DISC-${nowMs.toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
@@ -67,17 +97,20 @@ export function buildAutomatedCandidateUniverse(
   const requiredListings = Math.min(sc.minExchangeListings, selectedExchanges.length);
   const selectedSet = new Set<ExchangeId>(selectedExchanges);
 
-  // Filter contracts strictly to the configured exchange universe before canonical mapping
   const scopedContracts = input.allContracts.filter((c) => selectedSet.has(c.exchange));
   const canonicalMaps = buildCanonicalInstrumentMapping(scopedContracts, requiredListings);
   const mapByCanonical = new Map(canonicalMaps.map((m) => [m.canonicalAssetId, m]));
 
-  // Index CoinGecko discovery rows by uppercase symbol (keep highest market-cap row on symbol collision)
+  // Market-cap verification layer with collision detection & strict UNVERIFIED handling
+  const mcapIndex = buildMarketCapVerificationIndex(input.discoveredAssets, { nowMs });
+
   const assetBySymbol = new Map<string, DiscoveredAsset>();
   for (const a of input.discoveredAssets) {
     const sym = a.symbol.toUpperCase().trim();
-    const existing = assetBySymbol.get(sym);
-    if (!existing || (a.marketCap ?? -1) > (existing.marketCap ?? -1)) {
+    const rec = mcapIndex.bySymbol.get(sym);
+    if (rec?.providerAssetId && a.id === rec.providerAssetId) {
+      assetBySymbol.set(sym, a);
+    } else if (!assetBySymbol.has(sym)) {
       assetBySymbol.set(sym, a);
     }
   }
@@ -100,18 +133,175 @@ export function buildAutomatedCandidateUniverse(
     reasons: a.exclusionReasons,
   }));
 
-  const profileAActive = sc.profile === 'MAJOR_COINS' || sc.profile === 'BOTH';
-  const profileBActive = sc.profile === 'SMALL_CAP_FUTURES' || sc.profile === 'BOTH';
+  const qualityThresholds: MarketQualityThresholds = {
+    ...DEFAULT_MARKET_QUALITY_THRESHOLDS,
+    minExchangeListings: requiredListings,
+    maxSpreadBps: eq.maxSpreadBps,
+    minVisibleDepthUsdt: eq.minVisibleDepthUsdt,
+    maxOrderBookAgeSec: eq.maxOrderBookAgeSec,
+    maxSlippageBps: eq.maxSlippageBps,
+    maxAdverseFundingBps: eq.maxAdverseFundingBps,
+    ...(input.minVolume24hQuoteUsd !== undefined ? { minVolume24hQuoteUsd: input.minVolume24hQuoteUsd } : {}),
+    ...(input.qualityThresholds ?? {}),
+  };
+
+  // Profile activation flags (strictly backward compatible)
+  const profileAActive = sc.profile === 'MAJOR_COINS' || sc.profile === 'BOTH' || sc.profile === 'ALL';
+  const legacySmallCapActive = sc.profile === 'SMALL_CAP_FUTURES' || sc.profile === 'BOTH';
+  const midCapActive = sc.profile === 'MID_CAP' || sc.profile === 'ALL';
+  const microCapActive = sc.profile === 'MICRO_CAP' || sc.profile === 'ALL';
+
+  const midMin = input.midCapRange?.minUsd ?? DEFAULT_MID_CAP_MIN_USD;
+  const midMax = input.midCapRange?.maxUsd ?? DEFAULT_MID_CAP_MAX_USD;
+  const microMin = input.microCapRange?.minUsd ?? DEFAULT_MICRO_CAP_MIN_USD;
+  const microMax = input.microCapRange?.maxUsd ?? DEFAULT_MICRO_CAP_MAX_USD;
 
   const eligibleMap = new Map<string, AutomatedCandidateDescriptor>();
   const rejectedMap = new Map<string, AutomatedCandidateDescriptor>();
+  const rejectionCodeCounts: Partial<Record<MarketQualityRejectionCode, number>> = {};
 
+  const recordRejectionCodes = (codes: MarketQualityRejectionCode[]) => {
+    for (const c of codes) {
+      rejectionCodeCounts[c] = (rejectionCodeCounts[c] ?? 0) + 1;
+    }
+  };
+
+  const evaluateDescriptor = (params: {
+    symbol: string;
+    profile: CandidateProfileTag;
+    marketAsset: DiscoveredAsset | null;
+    mcapRec: MarketCapVerificationRecord | null;
+    mcapBand: { minUsd: number; maxUsd: number } | null;
+    fallbackName?: string;
+    applyVolumeFilter?: boolean;
+  }): AutomatedCandidateDescriptor => {
+    const { symbol, profile, marketAsset, mcapRec, mcapBand } = params;
+    const mapping = mapByCanonical.get(symbol) ?? null;
+
+    const fallbackClass = marketAsset
+      ? {
+          category: marketAsset.category,
+          excluded: marketAsset.excluded,
+          exclusionReasons: marketAsset.exclusionReasons,
+        }
+      : classifyDiscoveredAsset({
+          id: symbol.toLowerCase(),
+          symbol,
+          name: params.fallbackName ?? symbol,
+          current_price: null,
+          market_cap: null,
+          market_cap_rank: null,
+          total_volume: null,
+          price_change_percentage_24h: null,
+        });
+
+    const verifiedExchanges = mapping ? (Object.keys(mapping.exchanges) as ExchangeId[]) : [];
+    const exchangeSymbols: Partial<Record<ExchangeId, string>> = {};
+    let primaryContract: NormalizedContract | null = null;
+    if (mapping) {
+      for (const [ex, contract] of Object.entries(mapping.exchanges)) {
+        if (contract) {
+          exchangeSymbols[ex as ExchangeId] = contract.exchangeSymbol;
+          if (!primaryContract) primaryContract = contract;
+        }
+      }
+    }
+
+    const effectiveThresholds: MarketQualityThresholds =
+      params.applyVolumeFilter === false
+        ? { ...qualityThresholds, minVolume24hQuoteUsd: 0 }
+        : qualityThresholds;
+
+    const mq = evaluateMarketQuality({
+      canonicalAssetId: symbol,
+      profile,
+      volume24hQuoteUsd:
+        profile === 'MAJOR_COINS' && (marketAsset?.volume24h ?? null) === null
+          ? null
+          : mcapRec?.volume24hUsd ?? marketAsset?.volume24h ?? null,
+      priceChange24hPct: marketAsset?.priceChange24hPct ?? null,
+      verifiedExchangeCount: mapping?.verifiedExchangeCount ?? 0,
+      requiredExchangeCount: requiredListings,
+      mappingOutcome: mapping?.outcome ?? 'UNMATCHED',
+      primaryContract,
+      marketCapVerification: mcapRec,
+      mcapBand,
+      excludedCategory: fallbackClass.excluded,
+      exclusionReasons: fallbackClass.exclusionReasons,
+      thresholds: effectiveThresholds,
+      requireLiveExecutionFeeds: false,
+      nowMs,
+    });
+
+    const rejectionReasons: string[] = [];
+    const rejectionCodes: MarketQualityRejectionCode[] = [...mq.rejectionCodes];
+
+    if (fallbackClass.excluded) {
+      rejectionReasons.push(...fallbackClass.exclusionReasons);
+    }
+    if (!mapping) {
+      rejectionReasons.push(
+        `No active verified USDT perpetual contract found for ${symbol} across selected exchanges (${selectedExchanges.map((e) => e.toUpperCase()).join(', ')})`
+      );
+    } else if (mapping.outcome === 'AMBIGUOUS') {
+      rejectionReasons.push(
+        `Ambiguous contract mapping for ${symbol}: ${mapping.reasons.join('; ') || 'scaled or duplicate contract conflict'}`
+      );
+    } else if (mapping.verifiedExchangeCount < requiredListings) {
+      rejectionReasons.push(
+        `Verified on ${mapping.verifiedExchangeCount}/${requiredListings} required exchanges (${verifiedExchanges.map((e) => e.toUpperCase()).join(', ') || 'none'})`
+      );
+    }
+
+    if (profile !== 'MAJOR_COINS' && mcapBand) {
+      const mcapCheck = checkMarketCapBandEligibility(mcapRec, mcapBand.minUsd, mcapBand.maxUsd);
+      if (!mcapCheck.eligible) {
+        rejectionReasons.push(mcapCheck.reason);
+      }
+    }
+
+    // Add any extra mandatory market quality failures (e.g., low 24h quote vol, wash trading for micro-cap)
+    for (const f of mq.filters) {
+      if (f.mandatory && (f.status === 'BLOCKED' || f.status === 'FAIL')) {
+        if (!rejectionReasons.some((r) => r.toLowerCase().includes(f.label.toLowerCase().slice(0, 10)))) {
+          if (f.code === 'LOW_24H_QUOTE_VOLUME' || f.code === 'WASH_TRADING_RISK' || f.code === 'EXCESSIVE_VOLATILITY' || f.code === 'SUSPICIOUS_VOLUME_SPIKE') {
+            rejectionReasons.push(f.detail);
+          }
+        }
+      }
+    }
+
+    const eligible = rejectionReasons.length === 0 && !mq.mandatoryBlocked;
+
+    return {
+      canonicalAssetId: symbol,
+      assetName: marketAsset?.name ?? mcapRec?.assetName ?? symbol,
+      profiles: [profile],
+      eligible,
+      marketCapUsd: mcapRec?.marketCapUsd ?? null,
+      marketCapVerification: mcapRec ?? undefined,
+      volume24hUsd: mcapRec?.volume24hUsd ?? marketAsset?.volume24h ?? null,
+      currentPrice: marketAsset?.currentPrice ?? null,
+      priceChange24hPct: marketAsset?.priceChange24hPct ?? null,
+      mappingOutcome: mapping?.outcome ?? 'UNMATCHED',
+      verifiedExchangeCount: mapping?.verifiedExchangeCount ?? 0,
+      requiredExchangeCount: requiredListings,
+      verifiedExchanges,
+      exchangeSymbols,
+      category: fallbackClass.category,
+      rejectionReasons: Array.from(new Set(rejectionReasons)),
+      rejectionCodes: Array.from(new Set(rejectionCodes)),
+      marketQuality: mq,
+      evaluatedAt: startedAt,
+    };
+  };
+
+  // =========================================================================
+  // PROFILE A — MAJOR COINS WATCHLIST (exempt from small-cap mcap ceiling/floor)
+  // =========================================================================
   let profileAEligibleCount = 0;
   let profileARejectedCount = 0;
 
-  // =========================================================================
-  // PROFILE A — MAJOR COINS WATCHLIST (BTC, ETH, XRP, SOL, BNB by default)
-  // =========================================================================
   const cleanWatchlist = Array.from(
     new Set(sc.majorWatchlist.map((s) => s.toUpperCase().trim()).filter((s) => /^[A-Z0-9]{2,15}$/.test(s)))
   );
@@ -119,192 +309,203 @@ export function buildAutomatedCandidateUniverse(
   if (profileAActive) {
     for (const symbol of cleanWatchlist) {
       const marketAsset = assetBySymbol.get(symbol) ?? null;
-      const mapping = mapByCanonical.get(symbol) ?? null;
-      const rejectionReasons: string[] = [];
+      const mcapRec = mcapIndex.bySymbol.get(symbol) ?? null;
+      // Only enforce $5M volume floor when volume metadata is actually provided (or explicit override passed)
+      const enforceVol = input.minVolume24hQuoteUsd !== undefined || (marketAsset?.volume24h ?? null) !== null;
+      const descriptor = evaluateDescriptor({
+        symbol,
+        profile: 'MAJOR_COINS',
+        marketAsset,
+        mcapRec,
+        mcapBand: null,
+        applyVolumeFilter: enforceVol,
+      });
 
-      // Even for manual watchlist entries, enforce prohibited asset exclusions (stablecoin/RWA/UP-DOWN/wrapped)
-      const fallbackClass = marketAsset
-        ? {
-            category: marketAsset.category,
-            excluded: marketAsset.excluded,
-            exclusionReasons: marketAsset.exclusionReasons,
-          }
-        : classifyDiscoveredAsset({
-            id: symbol.toLowerCase(),
-            symbol,
-            name: symbol,
-            current_price: null,
-            market_cap: null,
-            market_cap_rank: null,
-            total_volume: null,
-            price_change_percentage_24h: null,
-          });
-
-      if (fallbackClass.excluded) {
-        rejectionReasons.push(...fallbackClass.exclusionReasons);
-      }
-
-      const verifiedExchanges = mapping ? (Object.keys(mapping.exchanges) as ExchangeId[]) : [];
-      const exchangeSymbols: Partial<Record<ExchangeId, string>> = {};
-      if (mapping) {
-        for (const [ex, contract] of Object.entries(mapping.exchanges)) {
-          if (contract) exchangeSymbols[ex as ExchangeId] = contract.exchangeSymbol;
-        }
-      }
-
-      if (!mapping) {
-        rejectionReasons.push(
-          `No active verified USDT perpetual contract found for ${symbol} across selected exchanges (${selectedExchanges.map((e) => e.toUpperCase()).join(', ')})`
-        );
-      } else if (mapping.outcome === 'AMBIGUOUS') {
-        rejectionReasons.push(
-          `Ambiguous contract mapping for ${symbol}: ${mapping.reasons.join('; ') || 'scaled or duplicate contract conflict'}`
-        );
-      } else if (mapping.verifiedExchangeCount < requiredListings) {
-        rejectionReasons.push(
-          `Verified on ${mapping.verifiedExchangeCount}/${requiredListings} required exchanges (${verifiedExchanges.map((e) => e.toUpperCase()).join(', ') || 'none'})`
-        );
-      }
-
-      const eligible = rejectionReasons.length === 0;
-      const descriptor: AutomatedCandidateDescriptor = {
-        canonicalAssetId: symbol,
-        assetName: marketAsset?.name ?? symbol,
-        profiles: ['MAJOR_COINS'],
-        eligible,
-        marketCapUsd: marketAsset?.marketCap ?? null,
-        volume24hUsd: marketAsset?.volume24h ?? null,
-        currentPrice: marketAsset?.currentPrice ?? null,
-        priceChange24hPct: marketAsset?.priceChange24hPct ?? null,
-        mappingOutcome: mapping?.outcome ?? 'UNMATCHED',
-        verifiedExchangeCount: mapping?.verifiedExchangeCount ?? 0,
-        requiredExchangeCount: requiredListings,
-        verifiedExchanges,
-        exchangeSymbols,
-        category: fallbackClass.category,
-        rejectionReasons,
-        evaluatedAt: startedAt,
-      };
-
-      if (eligible) {
+      if (descriptor.eligible) {
         profileAEligibleCount += 1;
         eligibleMap.set(symbol, descriptor);
       } else {
         profileARejectedCount += 1;
+        recordRejectionCodes(descriptor.rejectionCodes ?? []);
         rejectedMap.set(symbol, descriptor);
       }
     }
   }
 
+  // Helper to evaluate a market-cap band profile cleanly
+  const evaluateCapBandProfile = (params: {
+    profile: 'MID_CAP' | 'MICRO_CAP' | 'SMALL_CAP_FUTURES';
+    minUsd: number;
+    maxUsd: number;
+    applyVolumeFilter: boolean;
+  }): ProfileTierSummary => {
+    let unverifiedMcapCount = 0;
+    let mcapEligibleCount = 0;
+    let mappingEligibleCount = 0;
+    let eligibleCount = 0;
+    let rejectedCount = 0;
+
+    for (const [symbol, mcapRec] of mcapIndex.bySymbol.entries()) {
+      const marketAsset = assetBySymbol.get(symbol) ?? null;
+      if (marketAsset?.excluded) continue;
+
+      if (mcapRec.status !== 'VERIFIED' || mcapRec.marketCapUsd === null) {
+        unverifiedMcapCount += 1;
+        // Retain rejected collision/unverified items that have an active futures listing for operator visibility
+        const mapping = mapByCanonical.get(symbol);
+        if (mapping && mapping.verifiedExchangeCount > 0 && !rejectedMap.has(symbol)) {
+          const desc = evaluateDescriptor({
+            symbol,
+            profile: params.profile,
+            marketAsset,
+            mcapRec,
+            mcapBand: { minUsd: params.minUsd, maxUsd: params.maxUsd },
+            applyVolumeFilter: params.applyVolumeFilter,
+          });
+          recordRejectionCodes(desc.rejectionCodes ?? []);
+          rejectedMap.set(symbol, desc);
+        }
+        continue;
+      }
+
+      if (mcapRec.marketCapUsd < params.minUsd || mcapRec.marketCapUsd > params.maxUsd) {
+        continue;
+      }
+      mcapEligibleCount += 1;
+
+      const descriptor = evaluateDescriptor({
+        symbol,
+        profile: params.profile,
+        marketAsset,
+        mcapRec,
+        mcapBand: { minUsd: params.minUsd, maxUsd: params.maxUsd },
+        applyVolumeFilter: params.applyVolumeFilter,
+      });
+
+      if (descriptor.eligible) {
+        mappingEligibleCount += 1;
+        eligibleCount += 1;
+
+        const existingEligible = eligibleMap.get(symbol);
+        if (existingEligible) {
+          if (!existingEligible.profiles.includes(params.profile)) {
+            existingEligible.profiles.push(params.profile);
+          }
+        } else {
+          eligibleMap.set(symbol, descriptor);
+        }
+      } else {
+        rejectedCount += 1;
+        recordRejectionCodes(descriptor.rejectionCodes ?? []);
+        if (!rejectedMap.has(symbol) && (descriptor.verifiedExchangeCount > 0 || (descriptor.rejectionCodes ?? []).length > 0)) {
+          rejectedMap.set(symbol, descriptor);
+        }
+      }
+    }
+
+    return {
+      active: true,
+      minMarketCapUsd: params.minUsd,
+      maxMarketCapUsd: params.maxUsd,
+      discoveredCount: input.discoveredAssets.length,
+      unverifiedMcapCount,
+      excludedCategoryCount: excludedAssets.length,
+      mcapEligibleCount,
+      mappingEligibleCount,
+      eligibleCount,
+      rejectedCount,
+    };
+  };
+
   // =========================================================================
-  // PROFILE B — SMALL-CAP FUTURES ($1M–$50M USD, verified multi-exchange)
+  // LEGACY PROFILE B — SMALL_CAP_FUTURES (preserves exact existing behavior + volume filter only when passed)
   // =========================================================================
   let mcapEligibleCount = 0;
   let mappingEligibleCount = 0;
   let profileBEligibleCount = 0;
   let profileBRejectedCount = 0;
 
-  if (profileBActive) {
-    const mcapCandidates = input.discoveredAssets.filter((a) => {
-      if (a.excluded) return false;
-      if (a.marketCap === null || !Number.isFinite(a.marketCap)) return false;
-      return a.marketCap >= sc.minMarketCapUsd && a.marketCap <= sc.maxMarketCapUsd;
+  if (legacySmallCapActive) {
+    const legacySummary = evaluateCapBandProfile({
+      profile: 'SMALL_CAP_FUTURES',
+      minUsd: sc.minMarketCapUsd,
+      maxUsd: sc.maxMarketCapUsd,
+      applyVolumeFilter: input.minVolume24hQuoteUsd !== undefined,
     });
-    mcapEligibleCount = mcapCandidates.length;
-
-    // Deduplicate symbols within mcapCandidates (highest volume wins if CoinGecko has duplicate ticker symbols)
-    const dedupSmallCap = new Map<string, DiscoveredAsset>();
-    for (const a of mcapCandidates) {
-      const sym = a.symbol.toUpperCase().trim();
-      const prev = dedupSmallCap.get(sym);
-      if (!prev || (a.volume24h ?? -1) > (prev.volume24h ?? -1)) {
-        dedupSmallCap.set(sym, a);
-      }
-    }
-
-    for (const [symbol, asset] of dedupSmallCap.entries()) {
-      const mapping = mapByCanonical.get(symbol) ?? null;
-      const verifiedExchanges = mapping ? (Object.keys(mapping.exchanges) as ExchangeId[]) : [];
-      const exchangeSymbols: Partial<Record<ExchangeId, string>> = {};
-      if (mapping) {
-        for (const [ex, contract] of Object.entries(mapping.exchanges)) {
-          if (contract) exchangeSymbols[ex as ExchangeId] = contract.exchangeSymbol;
-        }
-      }
-
-      const rejectionReasons: string[] = [];
-      if (!mapping) {
-        rejectionReasons.push(`No verified USDT perpetual futures contract found on selected exchanges`);
-      } else if (mapping.outcome === 'AMBIGUOUS') {
-        rejectionReasons.push(`Ambiguous futures contract mapping: ${mapping.reasons.join('; ')}`);
-      } else if (mapping.verifiedExchangeCount < requiredListings) {
-        rejectionReasons.push(
-          `Listed on ${mapping.verifiedExchangeCount}/${requiredListings} required exchanges (${verifiedExchanges.map((e) => e.toUpperCase()).join(', ') || 'none'})`
-        );
-      }
-
-      const eligible = rejectionReasons.length === 0;
-      if (eligible) {
-        mappingEligibleCount += 1;
-        profileBEligibleCount += 1;
-
-        const existingEligible = eligibleMap.get(symbol);
-        if (existingEligible) {
-          if (!existingEligible.profiles.includes('SMALL_CAP_FUTURES')) {
-            existingEligible.profiles.push('SMALL_CAP_FUTURES');
-          }
-        } else {
-          eligibleMap.set(symbol, {
-            canonicalAssetId: symbol,
-            assetName: asset.name,
-            profiles: ['SMALL_CAP_FUTURES'],
-            eligible: true,
-            marketCapUsd: asset.marketCap,
-            volume24hUsd: asset.volume24h,
-            currentPrice: asset.currentPrice,
-            priceChange24hPct: asset.priceChange24hPct,
-            mappingOutcome: mapping!.outcome,
-            verifiedExchangeCount: mapping!.verifiedExchangeCount,
-            requiredExchangeCount: requiredListings,
-            verifiedExchanges,
-            exchangeSymbols,
-            category: asset.category,
-            rejectionReasons: [],
-            evaluatedAt: startedAt,
-          });
-        }
-      } else {
-        profileBRejectedCount += 1;
-        // Retain rejected small-cap candidates that have at least 1 futures listing (most informative for operators)
-        if (!rejectedMap.has(symbol) && (mapping?.verifiedExchangeCount ?? 0) > 0) {
-          rejectedMap.set(symbol, {
-            canonicalAssetId: symbol,
-            assetName: asset.name,
-            profiles: ['SMALL_CAP_FUTURES'],
-            eligible: false,
-            marketCapUsd: asset.marketCap,
-            volume24hUsd: asset.volume24h,
-            currentPrice: asset.currentPrice,
-            priceChange24hPct: asset.priceChange24hPct,
-            mappingOutcome: mapping?.outcome ?? 'UNMATCHED',
-            verifiedExchangeCount: mapping?.verifiedExchangeCount ?? 0,
-            requiredExchangeCount: requiredListings,
-            verifiedExchanges,
-            exchangeSymbols,
-            category: asset.category,
-            rejectionReasons,
-            evaluatedAt: startedAt,
-          });
-        }
-      }
-    }
+    mcapEligibleCount = legacySummary.mcapEligibleCount;
+    mappingEligibleCount = legacySummary.mappingEligibleCount;
+    profileBEligibleCount = legacySummary.eligibleCount;
+    profileBRejectedCount = legacySummary.rejectedCount;
   }
 
-  // Deterministic prioritization:
-  // 1) Profile A Major Coins (in configured watchlist order)
-  // 2) Profile B Small-Cap Futures sorted by 24h volume descending, then symbol
+  // =========================================================================
+  // PROFILE B (SMART) — MID_CAP ($50M–$500M, enforces $5M 24h volume)
+  // =========================================================================
+  const profileMidCap: ProfileTierSummary = midCapActive
+    ? evaluateCapBandProfile({
+        profile: 'MID_CAP',
+        minUsd: midMin,
+        maxUsd: midMax,
+        applyVolumeFilter: true,
+      })
+    : {
+        active: false,
+        minMarketCapUsd: midMin,
+        maxMarketCapUsd: midMax,
+        discoveredCount: 0,
+        unverifiedMcapCount: 0,
+        excludedCategoryCount: 0,
+        mcapEligibleCount: 0,
+        mappingEligibleCount: 0,
+        eligibleCount: 0,
+        rejectedCount: 0,
+      };
+
+  // =========================================================================
+  // PROFILE C (SMART) — MICRO_CAP ($1M–$50M, enforces $5M 24h vol + strict wash/anomaly checks)
+  // =========================================================================
+  const profileMicroCap: ProfileTierSummary = microCapActive
+    ? evaluateCapBandProfile({
+        profile: 'MICRO_CAP',
+        minUsd: microMin,
+        maxUsd: microMax,
+        applyVolumeFilter: true,
+      })
+    : {
+        active: false,
+        minMarketCapUsd: microMin,
+        maxMarketCapUsd: microMax,
+        discoveredCount: 0,
+        unverifiedMcapCount: 0,
+        excludedCategoryCount: 0,
+        mcapEligibleCount: 0,
+        mappingEligibleCount: 0,
+        eligibleCount: 0,
+        rejectedCount: 0,
+      };
+
+  // Rank eligible candidates transparently using multi-factor weights
+  const allEligibleList = Array.from(eligibleMap.values());
+  const rankingResult = rankCoinsDeterministically(
+    allEligibleList
+      .filter((d) => Boolean(d.marketQuality))
+      .map((d) => ({
+        canonicalAssetId: d.canonicalAssetId,
+        profile: d.profiles[0],
+        marketQuality: d.marketQuality!,
+        absPriceChange24hPct: d.priceChange24hPct !== null ? Math.abs(d.priceChange24hPct) : null,
+        nowMs,
+      })),
+    input.rankingWeights ?? DEFAULT_COIN_RANKING_WEIGHTS
+  );
+  const rankBySymbol = new Map(rankingResult.entries.map((r) => [r.canonicalAssetId, r]));
+  for (const d of allEligibleList) {
+    d.ranking = rankBySymbol.get(d.canonicalAssetId);
+  }
+
+  // Deterministic ordering: Profile A majors first (watchlist order), then multi-factor rank score desc
   const watchlistRank = new Map(cleanWatchlist.map((sym, idx) => [sym, idx]));
-  const allEligible = Array.from(eligibleMap.values()).sort((a, b) => {
+  const allEligible = allEligibleList.sort((a, b) => {
     const aMajor = a.profiles.includes('MAJOR_COINS');
     const bMajor = b.profiles.includes('MAJOR_COINS');
     if (aMajor && !bMajor) return -1;
@@ -312,6 +513,8 @@ export function buildAutomatedCandidateUniverse(
     if (aMajor && bMajor) {
       return (watchlistRank.get(a.canonicalAssetId) ?? 999) - (watchlistRank.get(b.canonicalAssetId) ?? 999);
     }
+    const scoreDiff = (b.ranking?.totalScore ?? 0) - (a.ranking?.totalScore ?? 0);
+    if (Math.abs(scoreDiff) > 1e-6) return scoreDiff;
     const volDiff = (b.volume24hUsd ?? -1) - (a.volume24hUsd ?? -1);
     if (volDiff !== 0) return volDiff;
     return a.canonicalAssetId.localeCompare(b.canonicalAssetId);
@@ -326,7 +529,7 @@ export function buildAutomatedCandidateUniverse(
       if (aMajor !== bMajor) return aMajor ? -1 : 1;
       return b.verifiedExchangeCount - a.verifiedExchangeCount || (b.volume24hUsd ?? -1) - (a.volume24hUsd ?? -1);
     })
-    .slice(0, 60);
+    .slice(0, 80);
 
   return {
     discoveryId,
@@ -345,14 +548,20 @@ export function buildAutomatedCandidateUniverse(
       rejectedCount: profileARejectedCount,
     },
     profileB: {
-      active: profileBActive,
-      discoveredCount: profileBActive ? input.discoveredAssets.length : 0,
-      excludedCategoryCount: profileBActive ? excludedAssets.length : 0,
-      mcapEligibleCount,
-      mappingEligibleCount,
-      eligibleCount: profileBEligibleCount,
-      rejectedCount: profileBRejectedCount,
+      active: legacySmallCapActive || midCapActive,
+      discoveredCount: legacySmallCapActive || midCapActive ? input.discoveredAssets.length : 0,
+      excludedCategoryCount: legacySmallCapActive || midCapActive ? excludedAssets.length : 0,
+      mcapEligibleCount: legacySmallCapActive ? mcapEligibleCount : profileMidCap.mcapEligibleCount,
+      mappingEligibleCount: legacySmallCapActive ? mappingEligibleCount : profileMidCap.mappingEligibleCount,
+      eligibleCount: legacySmallCapActive ? profileBEligibleCount : profileMidCap.eligibleCount,
+      rejectedCount: legacySmallCapActive ? profileBRejectedCount : profileMidCap.rejectedCount,
     },
+    profileMidCap,
+    profileMicroCap,
+    unverifiedMcapCount: mcapIndex.unverifiedCount,
+    tickerCollisionCount: mcapIndex.collisionCount,
+    rejectionCodeCounts,
+    rankingWeights: rankingResult.weights,
     totalEligibleBeforeCap: allEligible.length,
     eligibleCandidates: cappedEligible,
     rejectedCandidates: rejectedList,
@@ -370,9 +579,11 @@ export interface DiscoveryRunOverrides {
   majorWatchlist?: string[];
   minMarketCapUsd?: number;
   maxMarketCapUsd?: number;
+  minVolume24hQuoteUsd?: number;
   minExchangeListings?: number;
   maxAssetsPerScan?: number;
   selectedExchanges?: ExchangeId[];
+  rankingWeights?: Partial<CoinRankingWeights>;
   forceRefresh?: boolean;
 }
 
@@ -401,7 +612,7 @@ export async function runAutomatedCandidateDiscovery(
   };
 
   const sc = effectiveConfig.scanning;
-  const needCoinGeckoPages = sc.profile === 'SMALL_CAP_FUTURES' || sc.profile === 'BOTH' ? 4 : 1;
+  const needCoinGeckoPages = sc.profile === 'MAJOR_COINS' ? 1 : 4;
 
   const [discoveryRes, contractBundle] = await Promise.all([
     fetchCoinGeckoDiscovery({ pages: needCoinGeckoPages, forceRefresh: Boolean(overrides?.forceRefresh) }),
@@ -414,6 +625,8 @@ export async function runAutomatedCandidateDiscovery(
     config: effectiveConfig,
     discoveryError: discoveryRes.error,
     contractErrors: contractBundle.errors,
+    minVolume24hQuoteUsd: overrides?.minVolume24hQuoteUsd,
+    rankingWeights: overrides?.rankingWeights,
   });
 
   discoveryHistory.unshift(result);

@@ -226,6 +226,16 @@ function makeQualifiedCandidate(
     evaluatedAt: new Date(nowMs).toISOString(),
   };
 
+  // Explicit non-overlapping test-only RSI override so synthetic trend fixture focuses on atomic publication, dedupe & cooldowns
+  const testCfg = structuredClone(DEFAULT_AUTO_SIGNAL_CONFIG);
+  if (direction === 'SHORT') {
+    testCfg.strategy.rsiLongMaxExclusive = 20;
+    testCfg.strategy.rsiShortMinExclusive = 25;
+  } else {
+    testCfg.strategy.rsiLongMaxExclusive = 75;
+    testCfg.strategy.rsiShortMinExclusive = 80;
+  }
+
   return evaluateCandidatePipelineFromSnapshot({
     candidate: descriptor,
     timeframe,
@@ -236,6 +246,7 @@ function makeQualifiedCandidate(
     higherCandles: higher,
     candles4h,
     venueSnapshots: [makeVenueSnapshot('okx', base, mid, nowMs)],
+    config: testCfg,
     nowMs,
   });
 }

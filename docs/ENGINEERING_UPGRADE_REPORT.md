@@ -55,3 +55,19 @@ For production multi-instance 24/7 operation:
 - Exchange WebSockets/REST endpoints may rate-limit or geo-restrict cloud egress IPs; fallback polling handles degraded connectivity best-effort without fabricating prices.
 - Historical OHLCV backtests cannot observe true intra-bar tick ordering (same-bar collisions remain conservatively flagged `AMBIGUOUS` or stop-first) and exclude delisted contracts (survivorship bias).
 - Passing unit/integration tests validates software determinism only — it does **not** prove live trading profitability or production uptime.
+
+## 5. RSI Pullback Strategy Conditions & Config Migration
+Condition 6 (`id: 'rsi_momentum'`, renamed `'RSI 14 Pullback Trigger'`) was upgraded across the strategy engine, Entry Precision, Confluence, Settings UI, and Analysis Lab to enforce strict one-sided pullback thresholds while keeping all 9 other mandatory conditions, `RETEST_PREFERRED` mode, `minConfluenceFactors: 4`, and `signal_approved: false` / `execution_enabled: false` locks unchanged:
+
+- **LONG**: `rsi14 !== null && Number.isFinite(rsi14) && rsi14 < rsiLongMaxExclusive` (default `45`; `44.99` passes; `45.00` fails; `null`/`NaN`/non-finite returns `BLOCKED`).
+- **SHORT**: `rsi14 !== null && Number.isFinite(rsi14) && rsi14 > rsiShortMinExclusive` (default `55`; `55.01` passes; `55.00` fails; `null`/`NaN`/non-finite returns `BLOCKED`).
+- **Confluence Pullback Methodology (`server/engines/confluence.ts`)**: RSI (14) is evaluated as a direction-specific pullback trigger rather than conventional directional momentum:
+  - `rsi < longMax` → `BULLISH` (supports LONG pullback, conflicts SHORT)
+  - `rsi > shortMin` → `BEARISH` (supports SHORT pullback, conflicts LONG)
+  - `longMax <= rsi <= shortMin` → `NEUTRAL` (neither aligned nor conflicting)
+  - `null` / non-finite → `UNAVAILABLE` (never counted toward alignment)
+  Non-RSI factors (trend, swing structure, MACD, ADX, relative volume) still enforce real directional conflicts identically.
+- **Entry Precision Alignment (`server/engines/entryPrecision.ts`)**: Uses the exact same strict inequality and fail-closed `BLOCKED` semantics as `signalStrategy.ts`.
+- **Legacy Config Migration (`server/storage/signalConfigStore.ts`)**: Legacy keys `rsiMinLong`, `rsiMaxLong`, `rsiMinShort`, and `rsiMaxShort` are ignored on load (falling back safely to `rsiLongMaxExclusive: 45` and `rsiShortMinExclusive: 55`) and automatically stripped when saving updated configurations (`configVersion` incremented, `configHash` recomputed). Both thresholds must be finite numbers strictly between `0` and `100`.
+- **Empirical Selectivity Note**: Requiring Wilder `RSI(14) < 45` (LONG) / `> 55` (SHORT) simultaneously with `EMA20 > EMA50`, positive `EMA20` slope, `MACD Histogram > 0`, and `+DI > -DI` is intentionally highly selective and rarely co-occurs in trending OHLCV series; live signal frequency may drop substantially unless thresholds are tuned via Settings.
+
