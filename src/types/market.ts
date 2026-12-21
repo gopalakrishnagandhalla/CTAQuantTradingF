@@ -1424,6 +1424,12 @@ export type TelegramVisualEventKind =
   | 'DAILY_PERFORMANCE_DIGEST'
   | 'WEEKLY_PERFORMANCE_DIGEST';
 
+export interface ProfileEvaluationQuotas {
+  major: number;
+  midCap: number;
+  microCap: number;
+}
+
 export interface AutoSignalScanningConfig {
   enabled: boolean;
   intervalSec: ScanIntervalSec;
@@ -1435,6 +1441,14 @@ export interface AutoSignalScanningConfig {
   minExchangeListings: number;
   primaryTimeframe: PrimaryTimeframe;
   maxAssetsPerScan: number;
+  /** Per-profile evaluation quotas per cycle so no profile starves another */
+  profileQuotas?: ProfileEvaluationQuotas;
+  /** Maximum concurrent candidate evaluations per batch (bounded for rate-limit safety) */
+  evaluationConcurrency?: number;
+  /** CoinGecko /coins/markets pagination depth (250 coins per page) */
+  coingeckoPages?: number;
+  /** Auto-start continuous scanning on server boot unless explicitly paused */
+  autoStartOnBoot?: boolean;
 }
 
 export interface SmcConfig {
@@ -1695,6 +1709,11 @@ export interface WorkerCycleSummary {
   discoveryId?: string | null;
   profileAEligible?: number;
   profileBEligible?: number;
+  profileMidCapEligible?: number;
+  profileMicroCapEligible?: number;
+  profileMetrics?: ProfileScanMetricsMap;
+  queuesWaiting?: ProfileQueueCounts;
+  allThreeProfilesScanned?: boolean;
   pipelineRunId?: string | null;
   qualifiedCandidates?: number;
   errors: string[];
@@ -1710,6 +1729,18 @@ export interface WorkerDeploymentLimitation {
   recommendedProductionArchitecture: string[];
 }
 
+export interface ThreeProfileCoverageStatus {
+  activeProfile: ScanProfileMode;
+  scanningEnabled: boolean;
+  allThreeProfilesActive: boolean;
+  majorActive: boolean;
+  midCapActive: boolean;
+  microCapActive: boolean;
+  queuesWaiting: ProfileQueueCounts;
+  lastSuccessfulScanAt: string | null;
+  lastProfileMetrics: ProfileScanMetricsMap | null;
+}
+
 export interface WorkerStatusSnapshot {
   status: WorkerLifecycleStatus;
   desiredRunning: boolean;
@@ -1720,6 +1751,7 @@ export interface WorkerStatusSnapshot {
   startedAt: string | null;
   lastHeartbeatAt: string;
   lastCycleAt: string | null;
+  lastSuccessfulScanAt?: string | null;
   nextScheduledAt: string | null;
   totalCyclesRun: number;
   totalCyclesSkippedLocked: number;
@@ -1729,6 +1761,7 @@ export interface WorkerStatusSnapshot {
   lock: WorkerLockInfo;
   recentCycles: WorkerCycleSummary[];
   streamStatus: MarketStreamStatus;
+  threeProfileCoverage?: ThreeProfileCoverageStatus;
   deploymentLimitation: WorkerDeploymentLimitation;
   executionEnabled: false;
   signalApprovedDefault: false;
@@ -1794,6 +1827,46 @@ export interface ProfileTierSummary {
   rejectedCount: number;
 }
 
+export type ScannerProfileKey = 'MAJOR_COINS' | 'MID_CAP' | 'MICRO_CAP';
+
+export interface ProfileQueueCounts {
+  major: number;
+  midCap: number;
+  microCap: number;
+}
+
+export interface ProfileScanMetrics {
+  profile: ScannerProfileKey;
+  active: boolean;
+  discovered: number;
+  eligible: number;
+  rejected: number;
+  queueWaiting: number;
+  evaluated: number;
+  qualified: number;
+  published: number;
+  failedValidations: number;
+  blocked: number;
+  skipped: number;
+  topRejectionReasons: string[];
+  errors: string[];
+}
+
+export type ProfileScanMetricsMap = Record<ScannerProfileKey, ProfileScanMetrics>;
+
+export interface SkippedCandidateRecord {
+  canonicalAssetId: string;
+  profile: ScannerProfileKey;
+  reason: 'QUEUE_ROTATION_WAITING' | 'QUOTA_FULL' | 'DEDUPED_ACROSS_PROFILES';
+  detail: string;
+}
+
+export interface ProfileQueues {
+  major: AutomatedCandidateDescriptor[];
+  midCap: AutomatedCandidateDescriptor[];
+  microCap: AutomatedCandidateDescriptor[];
+}
+
 export interface AutomatedCandidateUniverseResult {
   discoveryId: string;
   profile: ScanProfileMode;
@@ -1807,6 +1880,11 @@ export interface AutomatedCandidateUniverseResult {
   profileB: ProfileBSummary;
   profileMidCap?: ProfileTierSummary;
   profileMicroCap?: ProfileTierSummary;
+  profileQueues?: ProfileQueues;
+  profileQueueCounts?: ProfileQueueCounts;
+  profileDiscoveryErrors?: Partial<Record<ScannerProfileKey, string[]>>;
+  profileTopRejections?: Partial<Record<ScannerProfileKey, string[]>>;
+  coingeckoPagesFetched?: number;
   unverifiedMcapCount?: number;
   tickerCollisionCount?: number;
   rejectionCodeCounts?: Partial<Record<MarketQualityRejectionCode, number>>;
@@ -1905,6 +1983,14 @@ export interface AutomatedPipelineRunResult {
   durationMs: number;
   profileAEligible: number;
   profileBEligible: number;
+  profileMidCapEligible?: number;
+  profileMicroCapEligible?: number;
+  profileMetrics?: ProfileScanMetricsMap;
+  queuesWaiting?: ProfileQueueCounts;
+  skippedCandidates?: SkippedCandidateRecord[];
+  rotationCursors?: ProfileQueueCounts;
+  evaluationConcurrency?: number;
+  allThreeProfilesScanned?: boolean;
   evaluatedCount: number;
   qualifiedCount: number;
   rejectedCount: number;

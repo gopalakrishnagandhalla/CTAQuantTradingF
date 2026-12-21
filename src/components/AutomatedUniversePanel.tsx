@@ -14,6 +14,7 @@ import type {
   SignalPublicationAuditRecord,
   SignalStoreSummary,
   UserSettings,
+  WorkerStatusSnapshot,
 } from '../types/market.ts';
 import { api } from '../utils/api.ts';
 import { formatBps, formatPrice, formatTimestamp, formatUsdCompact } from '../utils/format.ts';
@@ -47,9 +48,10 @@ export const AutomatedUniversePanel: React.FC<AutomatedUniversePanelProps> = ({
   const [activeCooldowns, setActiveCooldowns] = useState<ActiveSignalCooldown[]>([]);
   const [auditRecords, setAuditRecords] = useState<SignalPublicationAuditRecord[]>([]);
   const [lifecycleRun, setLifecycleRun] = useState<LifecycleMonitorRunResult | null>(null);
-  const [profile, setProfile] = useState<ScanProfileMode>('BOTH');
+  const [workerStatus, setWorkerStatus] = useState<WorkerStatusSnapshot | null>(null);
+  const [profile, setProfile] = useState<ScanProfileMode>('ALL');
   const [timeframe, setTimeframe] = useState<PrimaryTimeframe>('15m');
-  const [maxEval, setMaxEval] = useState<number>(6);
+  const [maxEval, setMaxEval] = useState<number>(18);
   const [loading, setLoading] = useState(false);
   const [pipelineLoading, setPipelineLoading] = useState(false);
   const [monitorLoading, setMonitorLoading] = useState(false);
@@ -59,12 +61,13 @@ export const AutomatedUniversePanel: React.FC<AutomatedUniversePanelProps> = ({
 
   const loadLatest = useCallback(async () => {
     try {
-      const [discRes, pipeRes, pubRes, audRes, monRes] = await Promise.all([
+      const [discRes, pipeRes, pubRes, audRes, monRes, workRes] = await Promise.all([
         api.getLatestCandidateDiscovery(settings.apiBaseUrl),
         api.getLatestPipelineRun(settings.apiBaseUrl),
         api.getPublishedSignals(settings.apiBaseUrl, { limit: 12 }),
         api.getSignalPublicationAudit(settings.apiBaseUrl, { limit: 10 }),
         api.getLatestLifecycleMonitor(settings.apiBaseUrl),
+        api.getWorkerStatus(settings.apiBaseUrl).catch(() => null),
       ]);
       if (discRes.latest) {
         setResult(discRes.latest);
@@ -79,6 +82,7 @@ export const AutomatedUniversePanel: React.FC<AutomatedUniversePanelProps> = ({
       setActiveCooldowns(pubRes.activeCooldowns);
       setAuditRecords(audRes.records);
       if (monRes.latest) setLifecycleRun(monRes.latest);
+      if (workRes) setWorkerStatus(workRes);
     } catch {
       // Non-fatal on initial load
     }
@@ -189,7 +193,7 @@ export const AutomatedUniversePanel: React.FC<AutomatedUniversePanelProps> = ({
               onChange={(e) => setMaxEval(Number(e.target.value))}
               className="bg-[#080E1A] border border-[#1E2E4A] text-slate-200 text-xs rounded px-2 py-1"
             >
-              {[3, 6, 9, 12].map((n) => (
+              {[6, 12, 18, 24, 30, 36].map((n) => (
                 <option key={n} value={n}>
                   Max {n} assets
                 </option>
@@ -214,6 +218,159 @@ export const AutomatedUniversePanel: React.FC<AutomatedUniversePanelProps> = ({
             <ErrorBanner title="Automated Pipeline Error" message={error} onRetry={handleRunPipeline} />
           </div>
         )}
+
+        {/* 3-Profile Continuous Scanner Monitoring Matrix */}
+        {(() => {
+          const pm = pipelineResult?.profileMetrics ?? workerStatus?.threeProfileCoverage?.lastProfileMetrics ?? null;
+          const cov = workerStatus?.threeProfileCoverage;
+          const allThreeOn =
+            Boolean(pipelineResult?.allThreeProfilesScanned) || Boolean(cov?.allThreeProfilesActive);
+          const rows = [
+            { label: 'Discovered coins', key: 'discovered' as const },
+            { label: 'Eligible coins', key: 'eligible' as const },
+            { label: 'Rejected coins', key: 'rejected' as const },
+            { label: 'Queue waiting', key: 'queueWaiting' as const },
+            { label: 'Evaluated coins', key: 'evaluated' as const },
+            { label: 'Qualified setups', key: 'qualified' as const },
+            { label: 'Published signals', key: 'published' as const },
+            { label: 'Failed validations', key: 'failedValidations' as const },
+            { label: 'Blocked (data/feed)', key: 'blocked' as const },
+            { label: 'Skipped (rotated)', key: 'skipped' as const },
+          ];
+          const majorFallback = {
+            active: result?.profileA.active ?? cov?.majorActive ?? true,
+            discovered: result?.profileA.requestedCount ?? 0,
+            eligible: result?.profileQueueCounts?.major ?? result?.profileA.eligibleCount ?? 0,
+            rejected: result?.profileA.rejectedCount ?? 0,
+            queueWaiting: cov?.queuesWaiting.major ?? 0,
+            evaluated: 0,
+            qualified: 0,
+            published: 0,
+            failedValidations: 0,
+            blocked: 0,
+            skipped: 0,
+            topRejectionReasons: result?.profileTopRejections?.MAJOR_COINS ?? [],
+            errors: result?.profileDiscoveryErrors?.MAJOR_COINS ?? [],
+          };
+          const midFallback = {
+            active: result?.profileMidCap?.active ?? cov?.midCapActive ?? true,
+            discovered: result?.profileMidCap?.discoveredCount ?? 0,
+            eligible: result?.profileQueueCounts?.midCap ?? result?.profileMidCap?.eligibleCount ?? 0,
+            rejected: result?.profileMidCap?.rejectedCount ?? 0,
+            queueWaiting: cov?.queuesWaiting.midCap ?? 0,
+            evaluated: 0,
+            qualified: 0,
+            published: 0,
+            failedValidations: 0,
+            blocked: 0,
+            skipped: 0,
+            topRejectionReasons: result?.profileTopRejections?.MID_CAP ?? [],
+            errors: result?.profileDiscoveryErrors?.MID_CAP ?? [],
+          };
+          const microFallback = {
+            active: result?.profileMicroCap?.active ?? cov?.microCapActive ?? true,
+            discovered: result?.profileMicroCap?.discoveredCount ?? result?.profileB.discoveredCount ?? 0,
+            eligible: result?.profileQueueCounts?.microCap ?? result?.profileMicroCap?.eligibleCount ?? 0,
+            rejected: result?.profileMicroCap?.rejectedCount ?? result?.profileB.rejectedCount ?? 0,
+            queueWaiting: cov?.queuesWaiting.microCap ?? 0,
+            evaluated: 0,
+            qualified: 0,
+            published: 0,
+            failedValidations: 0,
+            blocked: 0,
+            skipped: 0,
+            topRejectionReasons: result?.profileTopRejections?.MICRO_CAP ?? [],
+            errors: result?.profileDiscoveryErrors?.MICRO_CAP ?? [],
+          };
+          const mMajor = pm?.MAJOR_COINS ?? majorFallback;
+          const mMid = pm?.MID_CAP ?? midFallback;
+          const mMicro = pm?.MICRO_CAP ?? microFallback;
+          const anyProfileErrs = [...mMajor.errors, ...mMid.errors, ...mMicro.errors];
+
+          return (
+            <div className="mb-4 pb-4 border-b border-[#1A2844] space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-slate-100">3-Profile Scanner Coverage Monitor</span>
+                  <StatusBadge
+                    label={allThreeOn ? 'ALL 3 PROFILES ACTIVE' : `PROFILE: ${cov?.activeProfile ?? profile}`}
+                    tone={allThreeOn ? 'pass' : 'warn'}
+                  />
+                  {workerStatus && (
+                    <StatusBadge
+                      label={`WORKER: ${workerStatus.status}`}
+                      tone={workerStatus.schedulerActive ? 'pass' : 'warn'}
+                    />
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400 tabular">
+                  <span>
+                    Last OK:{' '}
+                    {workerStatus?.lastSuccessfulScanAt
+                      ? formatTimestamp(workerStatus.lastSuccessfulScanAt, settings.timezone)
+                      : pipelineResult
+                        ? formatTimestamp(pipelineResult.completedAt, settings.timezone)
+                        : 'Pending'}
+                  </span>
+                  <span>
+                    Next:{' '}
+                    {workerStatus?.nextScheduledAt
+                      ? formatTimestamp(workerStatus.nextScheduledAt, settings.timezone)
+                      : 'Paused'}
+                  </span>
+                  {pipelineResult && <span>Duration: {pipelineResult.durationMs} ms</span>}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto border border-[#1A2844] rounded">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="bg-[#0A1120] border-b border-[#1A2844] text-slate-400 text-left">
+                      <th className="py-1.5 px-3 font-medium">Metric</th>
+                      <th className="py-1.5 px-3 font-medium text-right">
+                        Major Coins {mMajor.active ? '●' : '○'}
+                      </th>
+                      <th className="py-1.5 px-3 font-medium text-right">
+                        Mid-Cap ($50M–$500M) {mMid.active ? '●' : '○'}
+                      </th>
+                      <th className="py-1.5 px-3 font-medium text-right">
+                        Micro-Cap ($1M–$50M) {mMicro.active ? '●' : '○'}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#15223D] tabular">
+                    {rows.map((r) => (
+                      <tr key={r.key} className="hover:bg-[#111C33]">
+                        <td className="py-1.5 px-3 text-slate-300">{r.label}</td>
+                        <td className="py-1.5 px-3 text-right text-slate-100">{mMajor[r.key]}</td>
+                        <td className="py-1.5 px-3 text-right text-slate-100">{mMid[r.key]}</td>
+                        <td className="py-1.5 px-3 text-right text-slate-100">{mMicro[r.key]}</td>
+                      </tr>
+                    ))}
+                    <tr className="bg-[#080E1A]/60 text-[11px]">
+                      <td className="py-1.5 px-3 text-slate-400">Top Rejection Reasons</td>
+                      <td className="py-1.5 px-3 text-right text-slate-400">
+                        {mMajor.topRejectionReasons.slice(0, 2).join(', ') || '—'}
+                      </td>
+                      <td className="py-1.5 px-3 text-right text-slate-400">
+                        {mMid.topRejectionReasons.slice(0, 2).join(', ') || '—'}
+                      </td>
+                      <td className="py-1.5 px-3 text-right text-slate-400">
+                        {mMicro.topRejectionReasons.slice(0, 2).join(', ') || '—'}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              {anyProfileErrs.length > 0 && (
+                <div className="text-[11px] text-amber-200 bg-amber-950/25 border border-amber-800/50 rounded px-2.5 py-1.5">
+                  Scanner/Provider Notices: {anyProfileErrs.slice(0, 4).join(' • ')}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Phase G & H Persistent Signal Publication Store & 11-State Lifecycle Monitor Strip */}
         {signalSummary && (

@@ -479,9 +479,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
                         }
                         className="w-full px-2.5 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100"
                       >
-                        <option value="BOTH">Both (Profile A Majors + Profile B Small-Cap)</option>
+                        <option value="ALL">All 3 Profiles (Major + Mid-Cap + Micro-Cap)</option>
                         <option value="MAJOR_COINS">Profile A: Major Coins Only</option>
-                        <option value="SMALL_CAP_FUTURES">Profile B: Small-Cap Futures Only</option>
+                        <option value="MID_CAP">Profile B: Mid-Cap ($50M–$500M) Only</option>
+                        <option value="MICRO_CAP">Profile C: Micro-Cap ($1M–$50M) Only</option>
+                        <option value="BOTH">Legacy: Major + Small-Cap</option>
+                        <option value="SMALL_CAP_FUTURES">Legacy: Small-Cap ($1M–$50M)</option>
                       </select>
                     </div>
                     <div>
@@ -628,15 +631,135 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
                       />
                     </div>
                     <div>
-                      <label className="block text-slate-400 mb-1">Max/Scan</label>
+                      <label className="block text-slate-400 mb-1">Max/Scan (1–60)</label>
                       <input
                         type="number"
                         min={1}
-                        max={30}
+                        max={60}
                         value={signalDraft.scanning.maxAssetsPerScan}
                         onChange={(e) =>
                           setSignalDraft((p) =>
                             p ? { ...p, scanning: { ...p.scanning, maxAssetsPerScan: Number(e.target.value) } } : p
+                          )
+                        }
+                        className="w-full px-2 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100 tabular"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Per-Profile Fair Rotation Quotas & Capacity */}
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-1">
+                    <div>
+                      <label className="block text-slate-400 mb-1">Major Quota</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={30}
+                        value={signalDraft.scanning.profileQuotas?.major ?? 5}
+                        onChange={(e) =>
+                          setSignalDraft((p) =>
+                            p
+                              ? {
+                                  ...p,
+                                  scanning: {
+                                    ...p.scanning,
+                                    profileQuotas: {
+                                      major: Number(e.target.value),
+                                      midCap: p.scanning.profileQuotas?.midCap ?? 7,
+                                      microCap: p.scanning.profileQuotas?.microCap ?? 6,
+                                    },
+                                  },
+                                }
+                              : p
+                          )
+                        }
+                        className="w-full px-2 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100 tabular"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Mid-Cap Quota</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={30}
+                        value={signalDraft.scanning.profileQuotas?.midCap ?? 7}
+                        onChange={(e) =>
+                          setSignalDraft((p) =>
+                            p
+                              ? {
+                                  ...p,
+                                  scanning: {
+                                    ...p.scanning,
+                                    profileQuotas: {
+                                      major: p.scanning.profileQuotas?.major ?? 5,
+                                      midCap: Number(e.target.value),
+                                      microCap: p.scanning.profileQuotas?.microCap ?? 6,
+                                    },
+                                  },
+                                }
+                              : p
+                          )
+                        }
+                        className="w-full px-2 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100 tabular"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Micro-Cap Quota</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={30}
+                        value={signalDraft.scanning.profileQuotas?.microCap ?? 6}
+                        onChange={(e) =>
+                          setSignalDraft((p) =>
+                            p
+                              ? {
+                                  ...p,
+                                  scanning: {
+                                    ...p.scanning,
+                                    profileQuotas: {
+                                      major: p.scanning.profileQuotas?.major ?? 5,
+                                      midCap: p.scanning.profileQuotas?.midCap ?? 7,
+                                      microCap: Number(e.target.value),
+                                    },
+                                  },
+                                }
+                              : p
+                          )
+                        }
+                        className="w-full px-2 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100 tabular"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Concurrency (1–6)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={6}
+                        value={signalDraft.scanning.evaluationConcurrency ?? 3}
+                        onChange={(e) =>
+                          setSignalDraft((p) =>
+                            p
+                              ? {
+                                  ...p,
+                                  scanning: { ...p.scanning, evaluationConcurrency: Number(e.target.value) },
+                                }
+                              : p
+                          )
+                        }
+                        className="w-full px-2 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100 tabular"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">CG Pages (1–10)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={signalDraft.scanning.coingeckoPages ?? 6}
+                        onChange={(e) =>
+                          setSignalDraft((p) =>
+                            p ? { ...p, scanning: { ...p.scanning, coingeckoPages: Number(e.target.value) } } : p
                           )
                         }
                         className="w-full px-2 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100 tabular"

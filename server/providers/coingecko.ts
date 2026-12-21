@@ -89,6 +89,7 @@ export function classifyDiscoveredAsset(row: CoinGeckoMarketRow): {
 
 let cachedDiscovery: { assets: DiscoveredAsset[]; fetchedAt: number; pages: number } | null = null;
 const DISCOVERY_CACHE_TTL_MS = 120_000;
+const DISCOVERY_STALE_FALLBACK_MAX_AGE_MS = 30 * 60_000; // 30m safe stale fallback during CoinGecko 429 outages
 
 export function clearDiscoveryCacheForTests(): void {
   cachedDiscovery = null;
@@ -97,8 +98,15 @@ export function clearDiscoveryCacheForTests(): void {
 export async function fetchCoinGeckoDiscovery(options?: {
   pages?: number;
   forceRefresh?: boolean;
-}): Promise<{ assets: DiscoveredAsset[]; fetchedAt: string; error: string | null; cached: boolean }> {
-  const pages = Math.min(Math.max(options?.pages ?? 2, 1), 4);
+}): Promise<{
+  assets: DiscoveredAsset[];
+  fetchedAt: string;
+  error: string | null;
+  cached: boolean;
+  pagesFetched?: number;
+  staleFallback?: boolean;
+}> {
+  const pages = Math.min(Math.max(options?.pages ?? 6, 1), 10);
   if (
     !options?.forceRefresh &&
     cachedDiscovery &&
@@ -110,6 +118,8 @@ export async function fetchCoinGeckoDiscovery(options?: {
       fetchedAt: new Date(cachedDiscovery.fetchedAt).toISOString(),
       error: null,
       cached: true,
+      pagesFetched: cachedDiscovery.pages,
+      staleFallback: false,
     };
   }
 
@@ -121,6 +131,9 @@ export async function fetchCoinGeckoDiscovery(options?: {
   const allAssets: DiscoveredAsset[] = [];
   const seenIds = new Set<string>();
   const errors: string[] = [];
+  let pagesFetched = 0;
+  let consecutiveFailures = 0;
+  let hitRateLimit = false;
 
   for (let page = 1; page <= pages; page += 1) {
     const url = `https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=${page}&sparkline=false&price_change_percentage=24h`;
@@ -133,7 +146,25 @@ export async function fetchCoinGeckoDiscovery(options?: {
     });
 
     if (!res.ok || !Array.isArray(res.data)) {
-      errors.push(res.error ?? `CoinGecko page ${page} returned invalid payload`);
+      const errMsg = res.error ?? `CoinGecko page ${page} returned invalid payload`;
+      errors.push(`p${page}: ${errMsg}`);
+      consecutiveFailures += 1;
+      if (res.status === 429 || /429|rate.?limit/i.test(errMsg)) {
+        hitRateLimit = true;
+        // Stop hammering CoinGecko after a 429, preserving any pages already fetched
+        break;
+      }
+      if (consecutiveFailures >= 2) {
+        break;
+      }
+      continue;
+    }
+
+    consecutiveFailures = 0;
+    pagesFetched += 1;
+
+    if (res.data.length === 0) {
+      // End of available CoinGecko market catalog
       break;
     }
 
@@ -162,17 +193,53 @@ export async function fetchCoinGeckoDiscovery(options?: {
         fetchedAt: row.last_updated || res.fetchedAt,
       });
     }
+
+    // Stop early if provider returned a partial final page
+    if (res.data.length < 250) {
+      break;
+    }
   }
 
   const now = Date.now();
   if (allAssets.length > 0) {
-    cachedDiscovery = { assets: allAssets, fetchedAt: now, pages };
+    // Merge with previous cache on partial rate-limited refresh so Mid/Micro aren't dropped mid-outage
+    if ((hitRateLimit || errors.length > 0) && cachedDiscovery && now - cachedDiscovery.fetchedAt < DISCOVERY_STALE_FALLBACK_MAX_AGE_MS) {
+      for (const prev of cachedDiscovery.assets) {
+        if (!seenIds.has(prev.id)) {
+          seenIds.add(prev.id);
+          allAssets.push(prev);
+        }
+      }
+    }
+    cachedDiscovery = { assets: allAssets, fetchedAt: now, pages: Math.max(pagesFetched, cachedDiscovery?.pages ?? 0) };
+    return {
+      assets: allAssets,
+      fetchedAt: new Date(now).toISOString(),
+      error: errors.length > 0 ? errors.join('; ') : null,
+      cached: false,
+      pagesFetched,
+      staleFallback: false,
+    };
+  }
+
+  // Total upstream failure: safely fall back to recent cached snapshot while clearly reporting error
+  if (cachedDiscovery && now - cachedDiscovery.fetchedAt < DISCOVERY_STALE_FALLBACK_MAX_AGE_MS) {
+    return {
+      assets: cachedDiscovery.assets,
+      fetchedAt: new Date(cachedDiscovery.fetchedAt).toISOString(),
+      error: `Using cached CoinGecko catalog (${Math.round((now - cachedDiscovery.fetchedAt) / 1000)}s old): ${errors.join('; ')}`,
+      cached: true,
+      pagesFetched: cachedDiscovery.pages,
+      staleFallback: true,
+    };
   }
 
   return {
-    assets: allAssets,
+    assets: [],
     fetchedAt: new Date(now).toISOString(),
     error: errors.length > 0 ? errors.join('; ') : null,
     cached: false,
+    pagesFetched,
+    staleFallback: false,
   };
 }

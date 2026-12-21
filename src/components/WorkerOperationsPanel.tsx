@@ -249,11 +249,44 @@ export const WorkerOperationsPanel: React.FC<WorkerOperationsPanelProps> = ({ se
                     ? formatTimestamp(worker.nextScheduledAt, settings.timezone)
                     : 'Scheduler paused'}
                 </div>
-                <div className="text-[11px] text-emerald-300">
-                  executionEnabled=false · signalApproved=false
+                <div className="text-[11px] text-slate-400 tabular">
+                  Last OK: {worker.lastSuccessfulScanAt ? formatTimestamp(worker.lastSuccessfulScanAt, settings.timezone) : 'Pending'}
                 </div>
               </div>
             </div>
+
+            {worker.threeProfileCoverage && (
+              <div className="bg-[#080E1A] border border-[#1A2844] rounded p-3 text-xs flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-slate-300 font-medium">3-Profile Scanner Coverage:</span>
+                  <StatusBadge
+                    label={
+                      worker.threeProfileCoverage.allThreeProfilesActive
+                        ? 'ALL 3 PROFILES ACTIVE'
+                        : `PROFILE: ${worker.threeProfileCoverage.activeProfile}`
+                    }
+                    tone={worker.threeProfileCoverage.allThreeProfilesActive ? 'pass' : 'warn'}
+                  />
+                  <StatusBadge
+                    label={`MAJOR ${worker.threeProfileCoverage.majorActive ? 'ON' : 'OFF'}`}
+                    tone={worker.threeProfileCoverage.majorActive ? 'pass' : 'neutral'}
+                  />
+                  <StatusBadge
+                    label={`MID-CAP ${worker.threeProfileCoverage.midCapActive ? 'ON' : 'OFF'}`}
+                    tone={worker.threeProfileCoverage.midCapActive ? 'pass' : 'neutral'}
+                  />
+                  <StatusBadge
+                    label={`MICRO-CAP ${worker.threeProfileCoverage.microCapActive ? 'ON' : 'OFF'}`}
+                    tone={worker.threeProfileCoverage.microCapActive ? 'pass' : 'neutral'}
+                  />
+                </div>
+                <div className="text-[11px] text-slate-400 tabular">
+                  Waiting Queues — Major: {worker.threeProfileCoverage.queuesWaiting.major} · Mid:{' '}
+                  {worker.threeProfileCoverage.queuesWaiting.midCap} · Micro:{' '}
+                  {worker.threeProfileCoverage.queuesWaiting.microCap}
+                </div>
+              </div>
+            )}
 
             {/* Startup / Lock Recovery Notes */}
             {worker.recoveryNotes.length > 0 && (

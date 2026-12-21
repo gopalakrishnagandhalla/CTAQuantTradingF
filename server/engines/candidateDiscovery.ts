@@ -12,7 +12,10 @@ import {
   type MarketQualityRejectionCode,
   type MarketQualityThresholds,
   type NormalizedContract,
+  type ProfileQueueCounts,
+  type ProfileQueues,
   type ProfileTierSummary,
+  type ScannerProfileKey,
   type ScanProfileMode,
 } from '../../src/types/market.ts';
 import { classifyDiscoveredAsset, fetchCoinGeckoDiscovery } from '../providers/coingecko.ts';
@@ -49,6 +52,7 @@ export interface BuildUniverseInput {
   midCapRange?: { minUsd: number; maxUsd: number };
   microCapRange?: { minUsd: number; maxUsd: number };
   qualityThresholds?: Partial<MarketQualityThresholds>;
+  coingeckoPagesFetched?: number;
   nowMs?: number;
 }
 
@@ -503,24 +507,103 @@ export function buildAutomatedCandidateUniverse(
     d.ranking = rankBySymbol.get(d.canonicalAssetId);
   }
 
-  // Deterministic ordering: Profile A majors first (watchlist order), then multi-factor rank score desc
+  // Deterministic ordering inside each profile
   const watchlistRank = new Map(cleanWatchlist.map((sym, idx) => [sym, idx]));
-  const allEligible = allEligibleList.sort((a, b) => {
-    const aMajor = a.profiles.includes('MAJOR_COINS');
-    const bMajor = b.profiles.includes('MAJOR_COINS');
-    if (aMajor && !bMajor) return -1;
-    if (!aMajor && bMajor) return 1;
-    if (aMajor && bMajor) {
-      return (watchlistRank.get(a.canonicalAssetId) ?? 999) - (watchlistRank.get(b.canonicalAssetId) ?? 999);
-    }
+  const sortNonMajor = (a: AutomatedCandidateDescriptor, b: AutomatedCandidateDescriptor) => {
     const scoreDiff = (b.ranking?.totalScore ?? 0) - (a.ranking?.totalScore ?? 0);
     if (Math.abs(scoreDiff) > 1e-6) return scoreDiff;
     const volDiff = (b.volume24hUsd ?? -1) - (a.volume24hUsd ?? -1);
     if (volDiff !== 0) return volDiff;
     return a.canonicalAssetId.localeCompare(b.canonicalAssetId);
-  });
+  };
 
-  const cappedEligible = allEligible.slice(0, sc.maxAssetsPerScan);
+  // Build strictly disjoint per-profile queues (no duplicate assets across queues)
+  // Precedence: MAJOR_COINS > MID_CAP > MICRO_CAP
+  const assignedQueueAssets = new Set<string>();
+  const majorQueue: AutomatedCandidateDescriptor[] = [];
+  const midCapQueue: AutomatedCandidateDescriptor[] = [];
+  const microCapQueue: AutomatedCandidateDescriptor[] = [];
+
+  for (const d of allEligibleList
+    .filter((c) => c.profiles.includes('MAJOR_COINS'))
+    .sort((a, b) => (watchlistRank.get(a.canonicalAssetId) ?? 999) - (watchlistRank.get(b.canonicalAssetId) ?? 999))) {
+    if (assignedQueueAssets.has(d.canonicalAssetId)) continue;
+    assignedQueueAssets.add(d.canonicalAssetId);
+    majorQueue.push(d);
+  }
+
+  for (const d of allEligibleList
+    .filter((c) => c.profiles.includes('MID_CAP') && !assignedQueueAssets.has(c.canonicalAssetId))
+    .sort(sortNonMajor)) {
+    assignedQueueAssets.add(d.canonicalAssetId);
+    midCapQueue.push(d);
+  }
+
+  for (const d of allEligibleList
+    .filter(
+      (c) =>
+        (c.profiles.includes('MICRO_CAP') || c.profiles.includes('SMALL_CAP_FUTURES')) &&
+        !assignedQueueAssets.has(c.canonicalAssetId)
+    )
+    .sort(sortNonMajor)) {
+    assignedQueueAssets.add(d.canonicalAssetId);
+    microCapQueue.push(d);
+  }
+
+  const profileQueues: ProfileQueues = {
+    major: majorQueue,
+    midCap: midCapQueue,
+    microCap: microCapQueue,
+  };
+  const profileQueueCounts: ProfileQueueCounts = {
+    major: majorQueue.length,
+    midCap: midCapQueue.length,
+    microCap: microCapQueue.length,
+  };
+
+  // Legacy-safe combined sorted list
+  const allEligible = [...majorQueue, ...midCapQueue, ...microCapQueue];
+
+  // Fair selection up to maxAssetsPerScan so Major cannot starve Mid-Cap or Micro-Cap when ALL is active
+  let cappedEligible: AutomatedCandidateDescriptor[];
+  if (sc.profile === 'ALL') {
+    const pq = sc.profileQuotas ?? { major: 5, midCap: 7, microCap: 6 };
+    const picked = new Set<string>();
+    const selected: AutomatedCandidateDescriptor[] = [];
+    const pickFrom = (arr: AutomatedCandidateDescriptor[], quota: number) => {
+      let taken = 0;
+      for (const item of arr) {
+        if (taken >= quota || selected.length >= sc.maxAssetsPerScan) break;
+        if (picked.has(item.canonicalAssetId)) continue;
+        picked.add(item.canonicalAssetId);
+        selected.push(item);
+        taken += 1;
+      }
+    };
+    pickFrom(majorQueue, Math.max(pq.major, 1));
+    pickFrom(midCapQueue, Math.max(pq.midCap, 1));
+    pickFrom(microCapQueue, Math.max(pq.microCap, 1));
+    // Redistribute any remaining capacity round-robin across non-empty queues
+    let idx = 0;
+    while (selected.length < sc.maxAssetsPerScan) {
+      let progressed = false;
+      for (const q of [majorQueue, midCapQueue, microCapQueue]) {
+        if (idx < q.length && selected.length < sc.maxAssetsPerScan) {
+          const item = q[idx];
+          if (!picked.has(item.canonicalAssetId)) {
+            picked.add(item.canonicalAssetId);
+            selected.push(item);
+          }
+          progressed = true;
+        }
+      }
+      if (!progressed) break;
+      idx += 1;
+    }
+    cappedEligible = selected;
+  } else {
+    cappedEligible = allEligible.slice(0, sc.maxAssetsPerScan);
+  }
 
   const rejectedList = Array.from(rejectedMap.values())
     .sort((a, b) => {
@@ -529,7 +612,48 @@ export function buildAutomatedCandidateUniverse(
       if (aMajor !== bMajor) return aMajor ? -1 : 1;
       return b.verifiedExchangeCount - a.verifiedExchangeCount || (b.volume24hUsd ?? -1) - (a.volume24hUsd ?? -1);
     })
-    .slice(0, 80);
+    .slice(0, 120);
+
+  // Build top rejection reason summaries per profile for monitoring dashboard
+  const buildTopRejections = (key: ScannerProfileKey): string[] => {
+    const counts = new Map<string, number>();
+    for (const r of rejectedMap.values()) {
+      const matches =
+        key === 'MAJOR_COINS'
+          ? r.profiles.includes('MAJOR_COINS')
+          : key === 'MID_CAP'
+            ? r.profiles.includes('MID_CAP')
+            : r.profiles.includes('MICRO_CAP') || r.profiles.includes('SMALL_CAP_FUTURES');
+      if (!matches) continue;
+      for (const code of r.rejectionCodes ?? []) {
+        counts.set(code, (counts.get(code) ?? 0) + 1);
+      }
+      if ((r.rejectionCodes ?? []).length === 0 && r.rejectionReasons[0]) {
+        const short = r.rejectionReasons[0].slice(0, 60);
+        counts.set(short, (counts.get(short) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([k, v]) => `${k} (${v})`);
+  };
+
+  const profileTopRejections: Partial<Record<ScannerProfileKey, string[]>> = {
+    MAJOR_COINS: buildTopRejections('MAJOR_COINS'),
+    MID_CAP: buildTopRejections('MID_CAP'),
+    MICRO_CAP: buildTopRejections('MICRO_CAP'),
+  };
+
+  const profileDiscoveryErrors: Partial<Record<ScannerProfileKey, string[]>> = {
+    MAJOR_COINS: input.contractErrors
+      ? Object.entries(input.contractErrors)
+          .filter(([, e]) => Boolean(e))
+          .map(([ex, e]) => `${ex.toUpperCase()}: ${e}`)
+      : [],
+    MID_CAP: input.discoveryError ? [`CoinGecko: ${input.discoveryError}`] : [],
+    MICRO_CAP: input.discoveryError ? [`CoinGecko: ${input.discoveryError}`] : [],
+  };
 
   return {
     discoveryId,
@@ -558,6 +682,11 @@ export function buildAutomatedCandidateUniverse(
     },
     profileMidCap,
     profileMicroCap,
+    profileQueues,
+    profileQueueCounts,
+    profileDiscoveryErrors,
+    profileTopRejections,
+    coingeckoPagesFetched: input.coingeckoPagesFetched,
     unverifiedMcapCount: mcapIndex.unverifiedCount,
     tickerCollisionCount: mcapIndex.collisionCount,
     rejectionCodeCounts,
@@ -612,7 +741,7 @@ export async function runAutomatedCandidateDiscovery(
   };
 
   const sc = effectiveConfig.scanning;
-  const needCoinGeckoPages = sc.profile === 'MAJOR_COINS' ? 1 : 4;
+  const needCoinGeckoPages = sc.profile === 'MAJOR_COINS' ? 1 : (sc.coingeckoPages ?? 6);
 
   const [discoveryRes, contractBundle] = await Promise.all([
     fetchCoinGeckoDiscovery({ pages: needCoinGeckoPages, forceRefresh: Boolean(overrides?.forceRefresh) }),
@@ -627,6 +756,7 @@ export async function runAutomatedCandidateDiscovery(
     contractErrors: contractBundle.errors,
     minVolume24hQuoteUsd: overrides?.minVolume24hQuoteUsd,
     rankingWeights: overrides?.rankingWeights,
+    coingeckoPagesFetched: discoveryRes.pagesFetched ?? needCoinGeckoPages,
   });
 
   discoveryHistory.unshift(result);

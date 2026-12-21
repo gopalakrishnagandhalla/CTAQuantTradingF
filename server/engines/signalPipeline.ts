@@ -14,8 +14,15 @@ import type {
   PipelineCandidateOutcome,
   PipelineStageCheck,
   PrimaryTimeframe,
+  ProfileEvaluationQuotas,
+  ProfileQueueCounts,
+  ProfileQueues,
+  ProfileScanMetrics,
+  ProfileScanMetricsMap,
   RegimePolicyMode,
+  ScannerProfileKey,
   ScanProfileMode,
+  SkippedCandidateRecord,
 } from '../../src/types/market.ts';
 import {
   fetchCandlesForExchange,
@@ -89,7 +96,7 @@ export interface CandidatePipelineSnapshotInput {
 
 const pipelineHistory: AutomatedPipelineRunResult[] = [];
 const MAX_PIPELINE_HISTORY = 20;
-let profileBRotationCursor = 0;
+let rotationCursors: ProfileQueueCounts = { major: 0, midCap: 0, microCap: 0 };
 
 export function getLatestPipelineRun(): AutomatedPipelineRunResult | null {
   return pipelineHistory[0] ?? null;
@@ -99,9 +106,213 @@ export function getPipelineRunHistory(): AutomatedPipelineRunResult[] {
   return [...pipelineHistory];
 }
 
+export function getPipelineRotationCursors(): ProfileQueueCounts {
+  return { ...rotationCursors };
+}
+
 export function clearPipelineHistoryForTests(): void {
   pipelineHistory.length = 0;
-  profileBRotationCursor = 0;
+  rotationCursors = { major: 0, midCap: 0, microCap: 0 };
+}
+
+/**
+ * Pure deterministic fair 3-queue round-robin selector.
+ * Ensures:
+ *  - Separate Major, Mid-Cap, and Micro-Cap queues
+ *  - Zero duplicate assets across queues (Major > Mid-Cap > Micro-Cap precedence)
+ *  - No profile can starve another when maxEvaluations >= number of non-empty queues
+ *  - Unused slots from an empty/smaller queue are redistributed fairly round-robin
+ *  - Independent persistent cursors rotate waiting candidates across scan cycles
+ *  - Every unpicked candidate is explicitly recorded in skippedCandidates with reason
+ */
+export function selectFairThreeProfileQueue(params: {
+  queues: ProfileQueues;
+  maxEvaluations: number;
+  quotas?: Partial<ProfileEvaluationQuotas>;
+  cursors?: Partial<ProfileQueueCounts>;
+}): {
+  selected: Array<{ candidate: AutomatedCandidateDescriptor; profile: ScannerProfileKey }>;
+  nextCursors: ProfileQueueCounts;
+  skipped: SkippedCandidateRecord[];
+  queuesWaiting: ProfileQueueCounts;
+} {
+  const maxEval = Math.max(1, Math.floor(params.maxEvaluations));
+  const rawQuotas: ProfileEvaluationQuotas = {
+    major: Math.max(0, Math.floor(params.quotas?.major ?? 5)),
+    midCap: Math.max(0, Math.floor(params.quotas?.midCap ?? 7)),
+    microCap: Math.max(0, Math.floor(params.quotas?.microCap ?? 6)),
+  };
+  const startCursors: ProfileQueueCounts = {
+    major: Math.max(0, Math.floor(params.cursors?.major ?? 0)),
+    midCap: Math.max(0, Math.floor(params.cursors?.midCap ?? 0)),
+    microCap: Math.max(0, Math.floor(params.cursors?.microCap ?? 0)),
+  };
+
+  const skipped: SkippedCandidateRecord[] = [];
+  const seenAssets = new Set<string>();
+
+  const dedupeQueue = (
+    items: AutomatedCandidateDescriptor[],
+    profile: ScannerProfileKey
+  ): AutomatedCandidateDescriptor[] => {
+    const out: AutomatedCandidateDescriptor[] = [];
+    for (const item of items) {
+      if (seenAssets.has(item.canonicalAssetId)) {
+        skipped.push({
+          canonicalAssetId: item.canonicalAssetId,
+          profile,
+          reason: 'DEDUPED_ACROSS_PROFILES',
+          detail: `Already assigned to a higher-precedence profile queue in this cycle`,
+        });
+        continue;
+      }
+      seenAssets.add(item.canonicalAssetId);
+      out.push(item);
+    }
+    return out;
+  };
+
+  const cleanQueues: Record<ScannerProfileKey, AutomatedCandidateDescriptor[]> = {
+    MAJOR_COINS: dedupeQueue(params.queues.major, 'MAJOR_COINS'),
+    MID_CAP: dedupeQueue(params.queues.midCap, 'MID_CAP'),
+    MICRO_CAP: dedupeQueue(params.queues.microCap, 'MICRO_CAP'),
+  };
+
+  const keys: ScannerProfileKey[] = ['MAJOR_COINS', 'MID_CAP', 'MICRO_CAP'];
+  const quotaByKey: Record<ScannerProfileKey, number> = {
+    MAJOR_COINS: rawQuotas.major,
+    MID_CAP: rawQuotas.midCap,
+    MICRO_CAP: rawQuotas.microCap,
+  };
+  const cursorByKey: Record<ScannerProfileKey, number> = {
+    MAJOR_COINS: startCursors.major,
+    MID_CAP: startCursors.midCap,
+    MICRO_CAP: startCursors.microCap,
+  };
+
+  const nonEmptyKeys = keys.filter((k) => cleanQueues[k].length > 0);
+  const selectedByKey: Record<ScannerProfileKey, AutomatedCandidateDescriptor[]> = {
+    MAJOR_COINS: [],
+    MID_CAP: [],
+    MICRO_CAP: [],
+  };
+  const pickedSet = new Set<string>();
+
+  // Helper to pull next rotated item from a specific queue
+  const pullOne = (k: ScannerProfileKey): boolean => {
+    const q = cleanQueues[k];
+    if (selectedByKey[k].length >= q.length) return false;
+    const baseIdx = cursorByKey[k] % q.length;
+    for (let offset = 0; offset < q.length; offset += 1) {
+      const idx = (baseIdx + offset) % q.length;
+      const cand = q[idx];
+      if (!pickedSet.has(cand.canonicalAssetId)) {
+        pickedSet.add(cand.canonicalAssetId);
+        selectedByKey[k].push(cand);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Phase 1: Guarantee at least 1 slot to each non-empty queue (fairness floor)
+  let totalSelected = 0;
+  for (const k of nonEmptyKeys) {
+    if (totalSelected >= maxEval) break;
+    if (pullOne(k)) totalSelected += 1;
+  }
+
+  // Phase 2: Fill proportional per-profile quotas in round-robin order so no queue dominates
+  const totalQuota = nonEmptyKeys.reduce((acc, k) => acc + Math.max(quotaByKey[k], 1), 0);
+  const targetByKey: Record<ScannerProfileKey, number> = {
+    MAJOR_COINS: 0,
+    MID_CAP: 0,
+    MICRO_CAP: 0,
+  };
+  for (const k of nonEmptyKeys) {
+    const share = Math.max(1, Math.floor((maxEval * Math.max(quotaByKey[k], 1)) / Math.max(totalQuota, 1)));
+    targetByKey[k] = Math.min(cleanQueues[k].length, share);
+  }
+
+  let progressed = true;
+  while (totalSelected < maxEval && progressed) {
+    progressed = false;
+    for (const k of nonEmptyKeys) {
+      if (totalSelected >= maxEval) break;
+      if (selectedByKey[k].length < targetByKey[k] && pullOne(k)) {
+        totalSelected += 1;
+        progressed = true;
+      }
+    }
+  }
+
+  // Phase 3: Redistribute any remaining slots (e.g., empty/small queues) fairly round-robin
+  progressed = true;
+  while (totalSelected < maxEval && progressed) {
+    progressed = false;
+    for (const k of nonEmptyKeys) {
+      if (totalSelected >= maxEval) break;
+      if (pullOne(k)) {
+        totalSelected += 1;
+        progressed = true;
+      }
+    }
+  }
+
+  // Interleave final execution order round-robin across profiles (never all Major first)
+  const selected: Array<{ candidate: AutomatedCandidateDescriptor; profile: ScannerProfileKey }> = [];
+  const maxLen = Math.max(
+    selectedByKey.MAJOR_COINS.length,
+    selectedByKey.MID_CAP.length,
+    selectedByKey.MICRO_CAP.length
+  );
+  for (let i = 0; i < maxLen; i += 1) {
+    for (const k of keys) {
+      const c = selectedByKey[k][i];
+      if (c) selected.push({ candidate: c, profile: k });
+    }
+  }
+
+  // Advance independent cursors and record skipped waiting candidates
+  const nextCursors: ProfileQueueCounts = {
+    major:
+      cleanQueues.MAJOR_COINS.length > 0
+        ? (startCursors.major + selectedByKey.MAJOR_COINS.length) % cleanQueues.MAJOR_COINS.length
+        : 0,
+    midCap:
+      cleanQueues.MID_CAP.length > 0
+        ? (startCursors.midCap + selectedByKey.MID_CAP.length) % cleanQueues.MID_CAP.length
+        : 0,
+    microCap:
+      cleanQueues.MICRO_CAP.length > 0
+        ? (startCursors.microCap + selectedByKey.MICRO_CAP.length) % cleanQueues.MICRO_CAP.length
+        : 0,
+  };
+
+  for (const k of keys) {
+    const q = cleanQueues[k];
+    for (const cand of q) {
+      if (!pickedSet.has(cand.canonicalAssetId)) {
+        skipped.push({
+          canonicalAssetId: cand.canonicalAssetId,
+          profile: k,
+          reason: selectedByKey[k].length >= targetByKey[k] ? 'QUEUE_ROTATION_WAITING' : 'QUOTA_FULL',
+          detail: `Waiting in ${k} rotation queue (selected ${selectedByKey[k].length}/${q.length} this cycle; maxEval=${maxEval})`,
+        });
+      }
+    }
+  }
+
+  return {
+    selected,
+    nextCursors,
+    skipped,
+    queuesWaiting: {
+      major: Math.max(0, cleanQueues.MAJOR_COINS.length - selectedByKey.MAJOR_COINS.length),
+      midCap: Math.max(0, cleanQueues.MID_CAP.length - selectedByKey.MID_CAP.length),
+      microCap: Math.max(0, cleanQueues.MICRO_CAP.length - selectedByKey.MICRO_CAP.length),
+    },
+  };
 }
 
 /**
@@ -785,7 +996,7 @@ export async function runAutomatedSignalPipeline(
   const configHash = computeAutoSignalConfigHash(effectiveConfig);
   const pipelineRunId = `PIPE-${startedMs.toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
-  // Step 1: Automated Profile A & Profile B Discovery
+  // Step 1: Automated 3-Profile Discovery (full eligible queues returned without Major starving Mid/Micro)
   const discovery = await runAutomatedCandidateDiscovery({
     profile: effectiveConfig.scanning.profile,
     majorWatchlist: effectiveConfig.scanning.majorWatchlist,
@@ -806,27 +1017,43 @@ export async function runAutomatedSignalPipeline(
 
   const maxEval = Math.min(
     Math.max(overrides?.maxEvaluations ?? effectiveConfig.scanning.maxAssetsPerScan, 1),
-    Math.max(effectiveConfig.scanning.maxAssetsPerScan, overrides?.maxEvaluations ?? 12),
-    20
+    45
   );
 
-  // Always include Profile A majors first, then rotate smoothly through all eligible Profile B small-cap coins
-  const majorCandidates = discovery.eligibleCandidates.filter((c) => c.profiles.includes('MAJOR_COINS'));
-  const smallCapOnly = discovery.eligibleCandidates.filter((c) => !c.profiles.includes('MAJOR_COINS'));
-  const queue: AutomatedCandidateDescriptor[] = [...majorCandidates.slice(0, maxEval)];
-  const remainingSlots = Math.max(0, maxEval - queue.length);
+  // Build 3 independent queues (fallback gracefully if a discovery result lacks profileQueues)
+  const queues: ProfileQueues = discovery.profileQueues ?? {
+    major: discovery.eligibleCandidates.filter((c) => c.profiles.includes('MAJOR_COINS')),
+    midCap: discovery.eligibleCandidates.filter(
+      (c) => !c.profiles.includes('MAJOR_COINS') && c.profiles.includes('MID_CAP')
+    ),
+    microCap: discovery.eligibleCandidates.filter(
+      (c) =>
+        !c.profiles.includes('MAJOR_COINS') &&
+        !c.profiles.includes('MID_CAP') &&
+        (c.profiles.includes('MICRO_CAP') || c.profiles.includes('SMALL_CAP_FUTURES'))
+    ),
+  };
 
-  if (remainingSlots > 0 && smallCapOnly.length > 0) {
-    const startIdx = profileBRotationCursor % smallCapOnly.length;
-    const takeCount = Math.min(remainingSlots, smallCapOnly.length);
-    for (let i = 0; i < takeCount; i += 1) {
-      queue.push(smallCapOnly[(startIdx + i) % smallCapOnly.length]);
-    }
-    profileBRotationCursor = (startIdx + takeCount) % smallCapOnly.length;
-  }
+  const fairSelection = selectFairThreeProfileQueue({
+    queues,
+    maxEvaluations: maxEval,
+    quotas: effectiveConfig.scanning.profileQuotas,
+    cursors: rotationCursors,
+  });
+  rotationCursors = fairSelection.nextCursors;
+
+  const queue = fairSelection.selected;
+  const profileByAsset = new Map<string, ScannerProfileKey>(
+    queue.map((item) => [item.candidate.canonicalAssetId, item.profile])
+  );
 
   const evaluatedCandidates: AutomatedPipelineCandidateResult[] = [];
-  const CONCURRENCY = 3;
+  const profileErrorsMap: Record<ScannerProfileKey, string[]> = {
+    MAJOR_COINS: [...(discovery.profileDiscoveryErrors?.MAJOR_COINS ?? [])],
+    MID_CAP: [...(discovery.profileDiscoveryErrors?.MID_CAP ?? [])],
+    MICRO_CAP: [...(discovery.profileDiscoveryErrors?.MICRO_CAP ?? [])],
+  };
+  const CONCURRENCY = Math.min(Math.max(effectiveConfig.scanning.evaluationConcurrency ?? 3, 1), 6);
 
   const evaluateSingleCandidate = async (
     cand: AutomatedCandidateDescriptor
@@ -938,7 +1165,32 @@ export async function runAutomatedSignalPipeline(
 
   for (let i = 0; i < queue.length; i += CONCURRENCY) {
     const batch = queue.slice(i, i + CONCURRENCY);
-    const batchResults = await Promise.all(batch.map((cand) => evaluateSingleCandidate(cand)));
+    const batchResults = await Promise.all(
+      batch.map(async (item) => {
+        try {
+          return await evaluateSingleCandidate(item.candidate);
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : 'Unexpected evaluation error';
+          profileErrorsMap[item.profile].push(`${item.candidate.canonicalAssetId}: ${msg}`);
+          providerErrors.push(`${item.profile} ${item.candidate.canonicalAssetId}: ${msg}`);
+          // Fail closed via snapshot with primaryError so other profiles continue unaffected
+          return evaluateCandidatePipelineFromSnapshot({
+            candidate: item.candidate,
+            timeframe,
+            analysisExchange: choosePrimaryAnalysisExchange(item.candidate),
+            analysisSymbol:
+              item.candidate.exchangeSymbols[choosePrimaryAnalysisExchange(item.candidate)] ??
+              `${item.candidate.canonicalAssetId}USDT`,
+            lowerCandles: [],
+            primaryCandles: [],
+            higherCandles: [],
+            primaryError: msg,
+            venueSnapshots: [],
+            config: effectiveConfig,
+          });
+        }
+      })
+    );
     evaluatedCandidates.push(...batchResults);
   }
 
@@ -960,6 +1212,75 @@ export async function runAutomatedSignalPipeline(
   const rejectedCount = evaluatedCandidates.filter((c) => c.overallOutcome === 'REJECTED').length;
   const blockedCount = evaluatedCandidates.filter((c) => c.overallOutcome === 'BLOCKED').length;
 
+  const buildMetricsForProfile = (key: ScannerProfileKey): ProfileScanMetrics => {
+    const active =
+      key === 'MAJOR_COINS'
+        ? discovery.profileA.active
+        : key === 'MID_CAP'
+          ? Boolean(discovery.profileMidCap?.active)
+          : Boolean(discovery.profileMicroCap?.active) ||
+            (discovery.profile === 'SMALL_CAP_FUTURES' || discovery.profile === 'BOTH');
+    const cands = evaluatedCandidates.filter(
+      (c) => (profileByAsset.get(c.canonicalAssetId) ?? c.profiles[0]) === key
+    );
+    const skippedCount = fairSelection.skipped.filter((s) => s.profile === key).length;
+    const queueWaiting =
+      key === 'MAJOR_COINS'
+        ? fairSelection.queuesWaiting.major
+        : key === 'MID_CAP'
+          ? fairSelection.queuesWaiting.midCap
+          : fairSelection.queuesWaiting.microCap;
+    const discovered =
+      key === 'MAJOR_COINS'
+        ? discovery.profileA.requestedCount
+        : key === 'MID_CAP'
+          ? discovery.profileMidCap?.discoveredCount ?? 0
+          : discovery.profileMicroCap?.discoveredCount ?? discovery.profileB.discoveredCount;
+    const eligible =
+      key === 'MAJOR_COINS'
+        ? queues.major.length
+        : key === 'MID_CAP'
+          ? queues.midCap.length
+          : queues.microCap.length;
+    const rejectedDiscovery =
+      key === 'MAJOR_COINS'
+        ? discovery.profileA.rejectedCount
+        : key === 'MID_CAP'
+          ? discovery.profileMidCap?.rejectedCount ?? 0
+          : discovery.profileMicroCap?.rejectedCount ?? discovery.profileB.rejectedCount;
+
+    return {
+      profile: key,
+      active,
+      discovered,
+      eligible,
+      rejected: rejectedDiscovery,
+      queueWaiting,
+      evaluated: cands.length,
+      qualified: cands.filter((c) => c.overallOutcome === 'QUALIFIED_RESEARCH_CANDIDATE').length,
+      published: 0, // Backfilled immediately below after publication store write
+      failedValidations: cands.filter((c) => c.overallOutcome === 'REJECTED').length,
+      blocked: cands.filter((c) => c.overallOutcome === 'BLOCKED').length,
+      skipped: skippedCount,
+      topRejectionReasons: discovery.profileTopRejections?.[key] ?? [],
+      errors: profileErrorsMap[key],
+    };
+  };
+
+  const profileMetrics: ProfileScanMetricsMap = {
+    MAJOR_COINS: buildMetricsForProfile('MAJOR_COINS'),
+    MID_CAP: buildMetricsForProfile('MID_CAP'),
+    MICRO_CAP: buildMetricsForProfile('MICRO_CAP'),
+  };
+
+  const allThreeProfilesScanned =
+    profileMetrics.MAJOR_COINS.active &&
+    profileMetrics.MID_CAP.active &&
+    profileMetrics.MICRO_CAP.active &&
+    (queues.major.length === 0 || profileMetrics.MAJOR_COINS.evaluated > 0) &&
+    (queues.midCap.length === 0 || profileMetrics.MID_CAP.evaluated > 0) &&
+    (queues.microCap.length === 0 || profileMetrics.MICRO_CAP.evaluated > 0);
+
   const completedMs = Date.now();
   const result: AutomatedPipelineRunResult = {
     pipelineRunId,
@@ -973,6 +1294,14 @@ export async function runAutomatedSignalPipeline(
     durationMs: completedMs - startedMs,
     profileAEligible: discovery.profileA.eligibleCount,
     profileBEligible: discovery.profileB.eligibleCount,
+    profileMidCapEligible: queues.midCap.length,
+    profileMicroCapEligible: queues.microCap.length,
+    profileMetrics,
+    queuesWaiting: fairSelection.queuesWaiting,
+    skippedCandidates: fairSelection.skipped.slice(0, 120),
+    rotationCursors: { ...rotationCursors },
+    evaluationConcurrency: CONCURRENCY,
+    allThreeProfilesScanned,
     evaluatedCount: evaluatedCandidates.length,
     qualifiedCount,
     rejectedCount,
@@ -996,6 +1325,12 @@ export async function runAutomatedSignalPipeline(
     );
 
     if (result.publication.publishedSignals.length > 0) {
+      for (const pubSig of result.publication.publishedSignals) {
+        const key = profileByAsset.get(pubSig.canonicalAssetId);
+        if (key && profileMetrics[key]) {
+          profileMetrics[key].published += 1;
+        }
+      }
       await dispatchPublishedSignalAlerts(result.publication.publishedSignals, {
         config: effectiveConfig,
         nowMs: completedMs,

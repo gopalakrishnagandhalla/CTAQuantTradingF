@@ -12,10 +12,23 @@ export function usePWAInstall() {
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
-    try {
-      registerSW({ immediate: true });
-    } catch {
-      // Service worker registration skipped if blocked in restricted environment
+    if (import.meta.env.PROD) {
+      try {
+        registerSW({ immediate: true });
+      } catch {
+        // Service worker registration skipped if blocked in restricted environment
+      }
+    } else if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => {
+          for (const reg of regs) {
+            void reg.unregister();
+          }
+        })
+        .catch(() => {
+          // Ignore if service worker access is restricted in iframe/sandbox
+        });
     }
 
     const isStandalone =

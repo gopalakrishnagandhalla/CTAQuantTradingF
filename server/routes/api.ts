@@ -330,9 +330,10 @@ export function createApiRouter(): Router {
       scheduledJobs: (() => {
         const w = scanWorker.getStatus();
         return w.schedulerActive
-          ? `ACTIVE (${w.status}, interval=${w.intervalSec}s, cycles=${w.totalCyclesRun})`
+          ? `ACTIVE (${w.status}, interval=${w.intervalSec}s, profile=${w.threeProfileCoverage?.activeProfile ?? 'ALL'}, cycles=${w.totalCyclesRun})`
           : `PAUSED (Worker ${w.status}, manual trigger enabled)`;
       })(),
+      threeProfileCoverage: scanWorker.getStatus().threeProfileCoverage ?? null,
       telegramConfigured: isTelegramConfigured(),
       providers,
       lastScannerRun: lastScan
@@ -1362,7 +1363,7 @@ export function createApiRouter(): Router {
         : undefined;
     const maxAssetsPerScan =
       body.maxAssetsPerScan !== undefined
-        ? Math.round(parseBoundedNumber(body.maxAssetsPerScan, 12, 1, 30))
+        ? Math.round(parseBoundedNumber(body.maxAssetsPerScan, 18, 1, 60))
         : undefined;
 
     const selectedExchanges = Array.isArray(body.selectedExchanges)
@@ -1428,7 +1429,7 @@ export function createApiRouter(): Router {
 
     const maxEvaluations =
       body.maxEvaluations !== undefined
-        ? Math.round(parseBoundedNumber(body.maxEvaluations, 12, 1, 20))
+        ? Math.round(parseBoundedNumber(body.maxEvaluations, 18, 1, 45))
         : undefined;
 
     const regimePolicy =

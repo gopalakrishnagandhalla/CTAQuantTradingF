@@ -98,16 +98,58 @@ async function startServer(): Promise<void> {
   const httpServer = http.createServer(app);
 
   if (!IS_PROD) {
-    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const hmrEnabled = process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
         allowedHosts: true,
-        ws: { server: httpServer },
-        ...(hmrDisabled ? { hmr: false } : {}),
+        ...(hmrEnabled ? { ws: { server: httpServer } } : { hmr: false, ws: false }),
       },
       appType: 'spa',
     });
+
+    if (!hmrEnabled) {
+      app.use((req: Request, res: Response, next: NextFunction) => {
+        if (req.path === '/@vite-plugin-pwa/pwa-entry-point-loaded') {
+          res.status(200);
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end('export default function registerDevSW() {}\n');
+          return;
+        }
+        if (req.path === '/@vite/client') {
+          vite
+            .transformRequest('/@vite/client')
+            .then((result) => {
+              if (!result?.code) {
+                next();
+                return;
+              }
+              const safeCode = result.code
+                .replace(
+                  'ws.send(JSON.stringify(data));',
+                  'if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));'
+                )
+                .replace(
+                  'transport.connect(createHMRHandler(handleMessage));',
+                  '/* Vite HMR WebSocket disabled in proxied dev environment */'
+                )
+                .replace(
+                  'this.transport.send(payload).catch((err) => {',
+                  'Promise.resolve().catch((err) => {'
+                );
+              res.status(200);
+              res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-store');
+              res.end(safeCode);
+            })
+            .catch(() => next());
+          return;
+        }
+        next();
+      });
+    }
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -119,8 +161,14 @@ async function startServer(): Promise<void> {
     }
   }
 
-  // Initialize background scan worker (recovers stale locks and resumes scheduler if previously enabled)
-  scanWorker.initializeOnStartup();
+  // Initialize background scan worker (auto-starts 3-profile scanner on fresh boot or resumes prior running state)
+  const initialWorkerState = scanWorker.initializeOnStartup();
+  if (initialWorkerState.schedulerActive && process.env.DISABLE_AUTO_SCAN_CYCLE !== 'true') {
+    const bootCycleTimer = setTimeout(() => {
+      void scanWorker.runCycle('RECOVERY').catch(() => undefined);
+    }, 5_000);
+    bootCycleTimer.unref();
+  }
 
   const wsHub = attachRealtimeWsHub(httpServer, { autoStartMarketStreams: true, path: '/ws' });
 

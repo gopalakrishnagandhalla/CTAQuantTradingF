@@ -3,7 +3,10 @@ import fs from 'fs';
 import path from 'path';
 import type {
   AutoSignalConfig,
+  ProfileQueueCounts,
+  ProfileScanMetricsMap,
   ScanIntervalSec,
+  ThreeProfileCoverageStatus,
   WorkerCycleSummary,
   WorkerDeploymentLimitation,
   WorkerLifecycleStatus,
@@ -39,6 +42,7 @@ interface PersistedWorkerState {
   totalCyclesFailed: number;
   staleRecoveredCount: number;
   lastCycleAt: string | null;
+  lastSuccessfulScanAt?: string | null;
   recentCycles: WorkerCycleSummary[];
   updatedAt: string;
 }
@@ -50,6 +54,11 @@ export interface CycleExecutionResult {
   discoveryId?: string | null;
   profileAEligible?: number;
   profileBEligible?: number;
+  profileMidCapEligible?: number;
+  profileMicroCapEligible?: number;
+  profileMetrics?: ProfileScanMetricsMap;
+  queuesWaiting?: ProfileQueueCounts;
+  allThreeProfilesScanned?: boolean;
   pipelineRunId?: string | null;
   qualifiedCandidates?: number;
   errors: string[];
@@ -126,8 +135,8 @@ async function defaultPhaseECycleExecutor(context: {
   const errors: string[] = [];
   const notes: string[] = [];
 
-  // Phase E: Execute full end-to-end automated pipeline
-  // Discovery (Profile A + B) -> Data Quality -> Strategy (10 rules) -> MTF -> Preferred Venue -> Liquidity/Slippage -> Funding -> Risk -> 13-Check Verifier
+  // Phase E: Execute full end-to-end 3-profile automated pipeline (Major + Mid-Cap + Micro-Cap)
+  // Discovery (3 disjoint queues) -> Data Quality -> Strategy (10 rules) -> MTF -> Preferred Venue -> Liquidity/Slippage -> Funding -> Risk -> 13-Check Verifier
   const pipeline = await runAutomatedSignalPipeline({
     profile: config.scanning.profile,
     timeframe: config.scanning.primaryTimeframe,
@@ -137,7 +146,7 @@ async function defaultPhaseECycleExecutor(context: {
     minExchangeListings: config.scanning.minExchangeListings,
     maxAssetsPerScan: config.scanning.maxAssetsPerScan,
     selectedExchanges: config.scanning.selectedExchanges,
-    maxEvaluations: Math.min(config.scanning.maxAssetsPerScan, 16),
+    maxEvaluations: Math.min(config.scanning.maxAssetsPerScan, 45),
   });
 
   if (pipeline.providerErrors.length > 0) {
@@ -146,8 +155,13 @@ async function defaultPhaseECycleExecutor(context: {
 
   const preferredVenuesResolved = pipeline.candidates.filter((c) => c.preferredExchange !== null).length;
 
+  const pm = pipeline.profileMetrics;
+  const profileSummaryText = pm
+    ? `Major=${pm.MAJOR_COINS.evaluated}/${pm.MAJOR_COINS.eligible}(w:${pm.MAJOR_COINS.queueWaiting}), Mid=${pm.MID_CAP.evaluated}/${pm.MID_CAP.eligible}(w:${pm.MID_CAP.queueWaiting}), Micro=${pm.MICRO_CAP.evaluated}/${pm.MICRO_CAP.eligible}(w:${pm.MICRO_CAP.queueWaiting})`
+    : `Profile A=${pipeline.profileAEligible}, Profile B=${pipeline.profileBEligible}`;
+
   notes.push(
-    `Pipeline ${pipeline.pipelineRunId} (${pipeline.profile}, ${pipeline.timeframe}): evaluated ${pipeline.evaluatedCount} assets (Profile A=${pipeline.profileAEligible}, Profile B=${pipeline.profileBEligible}) -> ${pipeline.qualifiedCount} qualified, ${pipeline.rejectedCount} rejected, ${pipeline.blockedCount} blocked.`
+    `Pipeline ${pipeline.pipelineRunId} (${pipeline.profile}, ${pipeline.timeframe}): evaluated ${pipeline.evaluatedCount} assets [${profileSummaryText}] -> ${pipeline.qualifiedCount} qualified, ${pipeline.rejectedCount} rejected, ${pipeline.blockedCount} blocked.`
   );
 
   if (pipeline.qualifiedCount > 0) {
@@ -230,6 +244,11 @@ async function defaultPhaseECycleExecutor(context: {
     discoveryId: pipeline.discoveryId,
     profileAEligible: pipeline.profileAEligible,
     profileBEligible: pipeline.profileBEligible,
+    profileMidCapEligible: pipeline.profileMidCapEligible,
+    profileMicroCapEligible: pipeline.profileMicroCapEligible,
+    profileMetrics: pipeline.profileMetrics,
+    queuesWaiting: pipeline.queuesWaiting,
+    allThreeProfilesScanned: pipeline.allThreeProfilesScanned,
     pipelineRunId: pipeline.pipelineRunId,
     qualifiedCandidates: pipeline.qualifiedCount,
     errors,
@@ -244,6 +263,7 @@ export class BackgroundScanWorker {
   private startedAt: string | null = null;
   private lastHeartbeatAt: string = new Date().toISOString();
   private lastCycleAt: string | null = null;
+  private lastSuccessfulScanAt: string | null = null;
   private nextScheduledAt: string | null = null;
   private activeIntervalSec: ScanIntervalSec = 60;
   private totalCyclesRun = 0;
@@ -276,6 +296,7 @@ export class BackgroundScanWorker {
           ? Number(parsed.staleRecoveredCount)
           : 0,
         lastCycleAt: typeof parsed.lastCycleAt === 'string' ? parsed.lastCycleAt : null,
+        lastSuccessfulScanAt: typeof parsed.lastSuccessfulScanAt === 'string' ? parsed.lastSuccessfulScanAt : null,
         recentCycles: Array.isArray(parsed.recentCycles) ? parsed.recentCycles.slice(0, MAX_RECENT_CYCLES) : [],
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
       };
@@ -294,6 +315,7 @@ export class BackgroundScanWorker {
         totalCyclesFailed: this.totalCyclesFailed,
         staleRecoveredCount: this.staleRecoveredCount,
         lastCycleAt: this.lastCycleAt,
+        lastSuccessfulScanAt: this.lastSuccessfulScanAt,
         recentCycles: this.recentCycles.slice(0, MAX_RECENT_CYCLES),
         updatedAt: new Date().toISOString(),
       };
@@ -439,6 +461,7 @@ export class BackgroundScanWorker {
       this.totalCyclesFailed = persisted.totalCyclesFailed;
       this.staleRecoveredCount = persisted.staleRecoveredCount;
       this.lastCycleAt = persisted.lastCycleAt;
+      this.lastSuccessfulScanAt = persisted.lastSuccessfulScanAt ?? null;
       this.recentCycles = persisted.recentCycles;
     }
 
@@ -457,10 +480,19 @@ export class BackgroundScanWorker {
     const storedCfg = loadAutoSignalConfig();
     this.activeIntervalSec = storedCfg.config.scanning.intervalSec;
 
-    if (this.desiredRunning && storedCfg.config.scanning.enabled) {
-      this.recoveredOnStartup = true;
+    // Auto-start scheduler if:
+    //  (a) previously running (crash/restart recovery), OR
+    //  (b) fresh server boot with scanning.enabled=true and autoStartOnBoot !== false (unless operator explicitly stopped it)
+    const shouldAutoStartOnFreshBoot =
+      !persisted && storedCfg.config.scanning.enabled && storedCfg.config.scanning.autoStartOnBoot !== false;
+
+    if ((this.desiredRunning && storedCfg.config.scanning.enabled) || shouldAutoStartOnFreshBoot) {
+      this.desiredRunning = true;
+      this.recoveredOnStartup = Boolean(persisted?.desiredRunning);
       this.recoveryNotes.push(
-        `Startup recovery resumed background scheduler (interval=${storedCfg.config.scanning.intervalSec}s, profile=${storedCfg.config.scanning.profile}).`
+        shouldAutoStartOnFreshBoot
+          ? `Startup auto-started continuous 3-profile scanner (interval=${storedCfg.config.scanning.intervalSec}s, profile=${storedCfg.config.scanning.profile}).`
+          : `Startup recovery resumed background scheduler (interval=${storedCfg.config.scanning.intervalSec}s, profile=${storedCfg.config.scanning.profile}).`
       );
       this.startSchedulerLoop(storedCfg.config.scanning.intervalSec);
     } else {
@@ -656,6 +688,11 @@ export class BackgroundScanWorker {
         discoveryId: execResult.discoveryId ?? null,
         profileAEligible: execResult.profileAEligible,
         profileBEligible: execResult.profileBEligible,
+        profileMidCapEligible: execResult.profileMidCapEligible,
+        profileMicroCapEligible: execResult.profileMicroCapEligible,
+        profileMetrics: execResult.profileMetrics,
+        queuesWaiting: execResult.queuesWaiting,
+        allThreeProfilesScanned: execResult.allThreeProfilesScanned,
         pipelineRunId: execResult.pipelineRunId ?? null,
         qualifiedCandidates: execResult.qualifiedCandidates,
         errors: execResult.errors,
@@ -665,6 +702,9 @@ export class BackgroundScanWorker {
       };
 
       this.totalCyclesRun += 1;
+      if (execResult.status === 'SUCCESS' || execResult.status === 'PARTIAL') {
+        this.lastSuccessfulScanAt = summary.completedAt;
+      }
       if (execResult.status === 'FAILED') {
         this.totalCyclesFailed += 1;
         await dispatchSystemFailureAlert({
@@ -766,6 +806,23 @@ export class BackgroundScanWorker {
 
   public getStatus(): WorkerStatusSnapshot {
     const storedCfg = loadAutoSignalConfig();
+    const prof = storedCfg.config.scanning.profile;
+    const majorActive = prof === 'MAJOR_COINS' || prof === 'BOTH' || prof === 'ALL';
+    const midCapActive = prof === 'MID_CAP' || prof === 'ALL';
+    const microCapActive = prof === 'MICRO_CAP' || prof === 'ALL';
+    const latestWithMetrics = this.recentCycles.find((c) => Boolean(c.profileMetrics)) ?? null;
+    const threeProfileCoverage: ThreeProfileCoverageStatus = {
+      activeProfile: prof,
+      scanningEnabled: storedCfg.config.scanning.enabled,
+      allThreeProfilesActive: majorActive && midCapActive && microCapActive,
+      majorActive,
+      midCapActive,
+      microCapActive,
+      queuesWaiting: latestWithMetrics?.queuesWaiting ?? { major: 0, midCap: 0, microCap: 0 },
+      lastSuccessfulScanAt: this.lastSuccessfulScanAt,
+      lastProfileMetrics: latestWithMetrics?.profileMetrics ?? null,
+    };
+
     return {
       status: this.status,
       desiredRunning: this.desiredRunning,
@@ -776,6 +833,7 @@ export class BackgroundScanWorker {
       startedAt: this.startedAt,
       lastHeartbeatAt: this.lastHeartbeatAt,
       lastCycleAt: this.lastCycleAt,
+      lastSuccessfulScanAt: this.lastSuccessfulScanAt,
       nextScheduledAt: this.nextScheduledAt,
       totalCyclesRun: this.totalCyclesRun,
       totalCyclesSkippedLocked: this.totalCyclesSkippedLocked,
@@ -785,6 +843,7 @@ export class BackgroundScanWorker {
       lock: this.getLockInfo(),
       recentCycles: [...this.recentCycles],
       streamStatus: marketStreamManager.getStatus(),
+      threeProfileCoverage,
       deploymentLimitation: WORKER_DEPLOYMENT_LIMITATION,
       executionEnabled: false,
       signalApprovedDefault: false,
@@ -816,6 +875,7 @@ export class BackgroundScanWorker {
     this.desiredRunning = false;
     this.startedAt = null;
     this.lastCycleAt = null;
+    this.lastSuccessfulScanAt = null;
     this.nextScheduledAt = null;
     this.totalCyclesRun = 0;
     this.totalCyclesSkippedLocked = 0;

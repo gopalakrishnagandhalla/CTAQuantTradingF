@@ -43,16 +43,24 @@ export const ALL_SIGNAL_ALERT_EVENTS: SignalAlertEventType[] = [
 
 export const DEFAULT_AUTO_SIGNAL_CONFIG: AutoSignalConfig = {
   scanning: {
-    enabled: false,
+    enabled: true,
     intervalSec: 60,
     selectedExchanges: [...SUPPORTED_EXCHANGES],
-    profile: 'BOTH',
+    profile: 'ALL',
     majorWatchlist: ['BTC', 'ETH', 'XRP', 'SOL', 'BNB'],
     minMarketCapUsd: 1_000_000,
     maxMarketCapUsd: 50_000_000,
     minExchangeListings: 4,
     primaryTimeframe: '15m',
-    maxAssetsPerScan: 12,
+    maxAssetsPerScan: 18,
+    profileQuotas: {
+      major: 5,
+      midCap: 7,
+      microCap: 6,
+    },
+    evaluationConcurrency: 3,
+    coingeckoPages: 6,
+    autoStartOnBoot: true,
   },
   strategy: {
     emaFast: 20,
@@ -277,11 +285,49 @@ export function validateAutoSignalConfig(raw: unknown): {
   }
   if (sc.maxAssetsPerScan !== undefined) {
     const v = asFiniteNumber(sc.maxAssetsPerScan);
-    if (v === null || !Number.isInteger(v) || v < 1 || v > 30) {
-      errors.push('scanning.maxAssetsPerScan must be an integer between 1 and 30');
+    if (v === null || !Number.isInteger(v) || v < 1 || v > 60) {
+      errors.push('scanning.maxAssetsPerScan must be an integer between 1 and 60');
     } else {
       base.scanning.maxAssetsPerScan = v;
     }
+  }
+  if (sc.profileQuotas && typeof sc.profileQuotas === 'object') {
+    const pq = sc.profileQuotas as Record<string, unknown>;
+    const defaults = base.scanning.profileQuotas ?? { major: 5, midCap: 7, microCap: 6 };
+    const next = { ...defaults };
+    for (const key of ['major', 'midCap', 'microCap'] as const) {
+      if (pq[key] !== undefined) {
+        const v = asFiniteNumber(pq[key]);
+        if (v === null || !Number.isInteger(v) || v < 0 || v > 30) {
+          errors.push(`scanning.profileQuotas.${key} must be an integer between 0 and 30`);
+        } else {
+          next[key] = v;
+        }
+      }
+    }
+    if (next.major + next.midCap + next.microCap < 1) {
+      errors.push('scanning.profileQuotas sum must be at least 1');
+    }
+    base.scanning.profileQuotas = next;
+  }
+  if (sc.evaluationConcurrency !== undefined) {
+    const v = asFiniteNumber(sc.evaluationConcurrency);
+    if (v === null || !Number.isInteger(v) || v < 1 || v > 6) {
+      errors.push('scanning.evaluationConcurrency must be an integer between 1 and 6');
+    } else {
+      base.scanning.evaluationConcurrency = v;
+    }
+  }
+  if (sc.coingeckoPages !== undefined) {
+    const v = asFiniteNumber(sc.coingeckoPages);
+    if (v === null || !Number.isInteger(v) || v < 1 || v > 10) {
+      errors.push('scanning.coingeckoPages must be an integer between 1 and 10');
+    } else {
+      base.scanning.coingeckoPages = v;
+    }
+  }
+  if (sc.autoStartOnBoot !== undefined) {
+    base.scanning.autoStartOnBoot = Boolean(sc.autoStartOnBoot);
   }
 
   // 2. Strategy
@@ -721,8 +767,22 @@ export function saveAutoSignalConfig(raw: unknown): {
     return { ok: false, errors: ['Configuration payload must be a JSON object'] };
   }
 
+  const incomingScanning =
+    typeof incomingObj.scanning === 'object' && incomingObj.scanning
+      ? (incomingObj.scanning as Record<string, unknown>)
+      : {};
   const merged = {
-    scanning: { ...current.config.scanning, ...(typeof incomingObj.scanning === 'object' && incomingObj.scanning ? incomingObj.scanning : {}) },
+    scanning: {
+      ...current.config.scanning,
+      ...incomingScanning,
+      profileQuotas: {
+        ...(DEFAULT_AUTO_SIGNAL_CONFIG.scanning.profileQuotas ?? { major: 5, midCap: 7, microCap: 6 }),
+        ...(current.config.scanning.profileQuotas ?? {}),
+        ...(typeof incomingScanning.profileQuotas === 'object' && incomingScanning.profileQuotas
+          ? (incomingScanning.profileQuotas as Record<string, unknown>)
+          : {}),
+      },
+    },
     strategy: {
       ...current.config.strategy,
       ...(typeof incomingObj.strategy === 'object' && incomingObj.strategy ? incomingObj.strategy : {}),
