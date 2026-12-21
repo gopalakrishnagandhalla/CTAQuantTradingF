@@ -110,6 +110,37 @@ async function startServer(): Promise<void> {
 
     if (!hmrEnabled) {
       app.use((req: Request, res: Response, next: NextFunction) => {
+        if (req.path === '/sw.js') {
+          res.status(200);
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(
+            "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',(e)=>{e.waitUntil(caches.keys().then((ks)=>Promise.all(ks.map((k)=>caches.delete(k)))).then(()=>self.registration.unregister()));});\n"
+          );
+          return;
+        }
+        if (req.path === '/manifest.webmanifest') {
+          res.status(200);
+          res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(
+            JSON.stringify({
+              id: '/',
+              name: 'CTAQuantTrading Terminal',
+              short_name: 'CTAQuant',
+              start_url: '/',
+              scope: '/',
+              display: 'standalone',
+              theme_color: '#080E1A',
+              background_color: '#080E1A',
+              icons: [
+                { src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+                { src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+              ],
+            })
+          );
+          return;
+        }
         if (req.path === '/@vite-plugin-pwa/pwa-entry-point-loaded') {
           res.status(200);
           res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
