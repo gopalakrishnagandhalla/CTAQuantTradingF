@@ -1103,7 +1103,12 @@ export interface BacktestConfig {
   exchangeSymbol: string;
   timeframe: Timeframe;
   /** Optional evaluation logic selector (defaults to LEGACY_RESEARCH_SETUP for backward compatibility) */
-  evaluationMode?: 'LEGACY_RESEARCH_SETUP' | 'UNIFIED_LIVE_STRATEGY';
+  evaluationMode?: 'LEGACY_RESEARCH_SETUP' | 'UNIFIED_LIVE_STRATEGY' | 'COORDINATED_STRATEGIES';
+  /** Optional filter to backtest a single independent strategy in COORDINATED_STRATEGIES mode */
+  strategyFilter?: ModularStrategyId;
+  /** Optional flag to include Phase 2A cost-aware sizing in backtests (defaults to true) */
+  useCostAwareSizing?: boolean;
+  /** Optional market impact bps per $100k notional used in cost-aware sizing & fill simulation */
   dataSource?: 'PERSISTENT_STORE' | 'SYNC_AND_STORE';
   startTime?: number | null;
   endTime?: number | null;
@@ -1173,6 +1178,16 @@ export interface BacktestTradeRecord {
   maeR?: number | null;
   mfeR?: number | null;
   intrabarAmbiguous?: boolean;
+  /** Phase 3B attribution & explicit contract-unit fields */
+  strategyId?: ModularStrategyId | 'LEGACY_RESEARCH_SETUP' | 'UNIFIED_LIVE_STRATEGY';
+  alternativeStrategies?: ModularStrategyId[];
+  regimeAtEntry?: MarketRegimeType;
+  contractQty?: number;
+  baseUnitQty?: number;
+  contractMultiplier?: number;
+  quantityUnitLabel?: 'BASE_UNITS' | 'CONTRACTS';
+  estimatedStopRiskUsdt?: number;
+  sizingCostReserveUsdt?: number;
 }
 
 export interface BacktestMetrics {
@@ -1268,7 +1283,10 @@ export interface BacktestResult {
   trades: BacktestTradeRecord[];
   survivorshipBias?: SurvivorshipBiasReport;
   lookAheadChecksPassed?: boolean;
-  evaluationMode?: 'LEGACY_RESEARCH_SETUP' | 'UNIFIED_LIVE_STRATEGY';
+  evaluationMode?: 'LEGACY_RESEARCH_SETUP' | 'UNIFIED_LIVE_STRATEGY' | 'COORDINATED_STRATEGIES';
+  strategyFilter?: ModularStrategyId | null;
+  strategyFunnel?: StrategyDiagnosticFunnel;
+  selectedStrategyBreakdown?: Record<string, { trades: number; netPnlUsdt: number; winRatePct: number | null; expectancyR: number | null }>;
   dataCompleteness?: 'FULL_MULTI_SOURCE' | 'PARTIAL_HISTORICAL_OHLCV_ONLY';
   isSimulated?: true;
   evaluatedAt: string;
@@ -1972,6 +1990,7 @@ export interface AutomatedPipelineCandidateResult {
   correlation?: CorrelationFilterResult;
   btcDependency?: BtcDependencyResult;
   reversalIntelligence?: ReversalIntelligenceResult;
+  strategyCoordination?: StrategyCoordinationResult;
   verification: IndependentVerificationResult;
   evaluatedAt: string;
   signal_approved: false;
@@ -2075,6 +2094,14 @@ export interface PositionSizingPlan {
   resizedByCap?: boolean;
   resizeFactor?: number;
   blockingReasons?: string[];
+  /** Phase 3B explicit unambiguous quantity-unit fields (recommendedBaseQty preserved for backward compatibility) */
+  contractQty?: number;
+  baseUnitQty?: number;
+  quoteNotionalUsdt?: number;
+  quantityUnitLabel?: 'BASE_UNITS' | 'CONTRACTS';
+  fundingReserveBps?: number;
+  fundingReserveUsdt?: number;
+  estimatedHoldingHours?: number;
 }
 
 export interface PortfolioExposureSummary {
@@ -3042,24 +3069,143 @@ export interface SimulatedOrderResult {
 
 export type ModularStrategyId =
   | 'TREND_CONTINUATION'
+  | 'PULLBACK'
   | 'LIQUIDITY_SWEEP_REVERSAL'
   | 'BREAKOUT_RETEST'
   | 'MEAN_REVERSION';
 
+export type ModularStrategyFamily =
+  | 'CONTINUATION'
+  | 'PULLBACK'
+  | 'BREAKOUT'
+  | 'REVERSAL'
+  | 'MEAN_REVERSION';
+
+export type SnapshotDataCompleteness =
+  | 'FULL_MULTI_SOURCE'
+  | 'PARTIAL_OHLCV_PLUS_HTF'
+  | 'PARTIAL_OHLCV_ONLY'
+  | 'INCOMPLETE';
+
 export interface ModularStrategyEvaluation {
   strategyId: ModularStrategyId;
+  strategyFamily?: ModularStrategyFamily;
   label: string;
   triggered: boolean;
   direction: CandidateDirection | 'NONE';
   referenceEntry: number | null;
   stopLossReference: number | null;
   targetPrice: number | null;
+  targetCandidates?: number[];
   riskRewardRatio: number | null;
   reasons: string[];
   blockingReasons: string[];
+  passedConditions?: string[];
+  failedConditions?: string[];
+  blockedConditions?: string[];
   suitableRegimes: MarketRegimeType[];
+  regimeSuitable?: boolean;
+  evidenceTimestamps?: {
+    latestClosedBarTime: number | null;
+    htfClosedBarTime?: number | null;
+    ltfClosedBarTime?: number | null;
+  };
+  invalidationCondition?: string | null;
+  dataCompleteness?: SnapshotDataCompleteness;
+  rsiPolicy?: {
+    mode: 'NOT_REQUIRED' | 'PULLBACK_COUNTERTREND' | 'EXTREME_REVERSION' | 'EXHAUSTION_CONFIRM';
+    threshold?: string;
+    observedRsi?: number | null;
+  };
+  reversalStage?: 'NONE' | 'NO_REVERSAL' | 'UNCONFIRMED' | 'REVERSAL_WARNING' | 'REVERSAL_CONFIRMED' | 'REVERSAL_ENTRY_QUALIFIED';
+  explanation?: string;
   signal_approved: false;
   execution_enabled: false;
+}
+
+export interface StrategyCoordinationResult {
+  status: 'SELECTED' | 'AMBIGUOUS_CONFLICT' | 'UNCONFIRMED' | 'NO_VALID_SIGNAL';
+  selectedStrategyId: ModularStrategyId | null;
+  selectedEvaluation: ModularStrategyEvaluation | null;
+  candidateDirection: CandidateDirection | 'NONE';
+  alternativeEligibleStrategies: ModularStrategyId[];
+  selectionBasis:
+    | 'OOS_EXPECTANCY'
+    | 'DETERMINISTIC_PRIORITY_AND_RR'
+    | 'SINGLE_ELIGIBLE'
+    | 'CONFLICT_FAIL_CLOSED'
+    | 'NONE';
+  conflictingDirections: boolean;
+  duplicateSuppressed: boolean;
+  eventDedupeKey: string | null;
+  evaluations: ModularStrategyEvaluation[];
+  rationale: string[];
+  signal_approved: false;
+  execution_enabled: false;
+}
+
+export interface StrategyFunnelCounters {
+  candidatesEvaluated: number;
+  dataQualityEligible: number;
+  marketRegimeEligible: number;
+  strategySetupDetected: number;
+  entryConditionsPassed: number;
+  higherTimeframePassed: number;
+  liquidityPassed: number;
+  instrumentVerified: number;
+  portfolioExposurePassed: number;
+  costAwareSizingPassed: number;
+  independentVerificationPassed: number;
+  finalQualified: number;
+  firstBlockingCounts: Record<string, number>;
+  allFailedCounts: Record<string, number>;
+}
+
+export interface StrategyDiagnosticFunnel {
+  overall: StrategyFunnelCounters;
+  byStrategy: Record<string, StrategyFunnelCounters>;
+  byRegime: Record<string, { evaluated: number; triggered: number; qualified: number }>;
+  byTimeframe: Record<string, { evaluated: number; triggered: number; qualified: number }>;
+}
+
+export interface MarketSnapshot {
+  exchange: ExchangeId;
+  exchangeSymbol: string;
+  canonicalAssetId: string;
+  timeframe: Timeframe;
+  closedCandles: OhlcvCandle[];
+  lowerCandles?: OhlcvCandle[];
+  higherCandles?: OhlcvCandle[];
+  candles15m?: OhlcvCandle[];
+  candles1h?: OhlcvCandle[];
+  candles4h?: OhlcvCandle[];
+  funding?: {
+    fundingRate?: number | null;
+    fundingTimestamp?: number | null;
+    nextFundingTime?: number | null;
+    source?: string;
+  } | null;
+  orderBook?: {
+    bestBid?: number | null;
+    bestAsk?: number | null;
+    spreadBps?: number | null;
+    visibleDepthUsdt?: number | null;
+    estimatedSlippageBps?: number | null;
+    timestamp?: number | null;
+  } | null;
+  contract?: {
+    contractMultiplier?: number | null;
+    quantityStep?: number | null;
+    minOrderQty?: number | null;
+    maxOrderQty?: number | null;
+    minNotional?: number | null;
+    maxLeverage?: number | null;
+    verified?: boolean;
+    metadataVersion?: string;
+  } | null;
+  nowMs: number;
+  dataSource: 'LIVE_EXCHANGE' | 'HISTORICAL_ARCHIVE' | 'FROZEN_SNAPSHOT';
+  dataCompleteness?: SnapshotDataCompleteness;
 }
 
 export interface StrategyOosPerformanceRecord {

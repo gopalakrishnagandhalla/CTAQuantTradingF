@@ -975,4 +975,147 @@ export function inspectAutoSignalConfigConsistency(
   };
 }
 
+export interface ProfileActivationDescriptor {
+  profile: ScanProfileMode;
+  activatesMajor: boolean;
+  activatesMidCap: boolean;
+  activatesMicroCap: boolean;
+  activatesLegacySmallCap: boolean;
+  description: string;
+}
+
+export const SCAN_PROFILE_BEHAVIOR: Record<ScanProfileMode, ProfileActivationDescriptor> = {
+  ALL: {
+    profile: 'ALL',
+    activatesMajor: true,
+    activatesMidCap: true,
+    activatesMicroCap: true,
+    activatesLegacySmallCap: false,
+    description: 'Scans all three profiles (MAJOR_COINS, MID_CAP $50M–$500M, MICRO_CAP $1M–$50M) using profileQuotas.',
+  },
+  BOTH: {
+    profile: 'BOTH',
+    activatesMajor: true,
+    activatesMidCap: false,
+    activatesMicroCap: true,
+    activatesLegacySmallCap: true,
+    description: 'Legacy mode: scans MAJOR_COINS + SMALL_CAP_FUTURES/MICRO_CAP ONLY. MID_CAP ($50M–$500M) is NOT activated.',
+  },
+  MAJOR_COINS: {
+    profile: 'MAJOR_COINS',
+    activatesMajor: true,
+    activatesMidCap: false,
+    activatesMicroCap: false,
+    activatesLegacySmallCap: false,
+    description: 'Scans MAJOR_COINS watchlist only.',
+  },
+  MID_CAP: {
+    profile: 'MID_CAP',
+    activatesMajor: false,
+    activatesMidCap: true,
+    activatesMicroCap: false,
+    activatesLegacySmallCap: false,
+    description: 'Scans MID_CAP ($50M–$500M) only.',
+  },
+  MICRO_CAP: {
+    profile: 'MICRO_CAP',
+    activatesMajor: false,
+    activatesMidCap: false,
+    activatesMicroCap: true,
+    activatesLegacySmallCap: false,
+    description: 'Scans MICRO_CAP ($1M–$50M) only.',
+  },
+  SMALL_CAP_FUTURES: {
+    profile: 'SMALL_CAP_FUTURES',
+    activatesMajor: false,
+    activatesMidCap: false,
+    activatesMicroCap: true,
+    activatesLegacySmallCap: true,
+    description: 'Legacy mode: scans SMALL_CAP_FUTURES only.',
+  },
+};
+
+export interface ScannerConfigMigrationPreview {
+  current: {
+    profile: ScanProfileMode;
+    maxAssetsPerScan: number;
+    profileQuotas: { major: number; midCap: number; microCap: number };
+    quotaSum: number;
+    activatedProfiles: ProfileActivationDescriptor;
+  };
+  proposed: {
+    profile: ScanProfileMode;
+    maxAssetsPerScan: number;
+    profileQuotas: { major: number; midCap: number; microCap: number };
+    quotaSum: number;
+    activatedProfiles: ProfileActivationDescriptor;
+  };
+  changes: Array<{ field: string; oldValue: string | number; proposedValue: string | number; reason: string }>;
+  consistencyWarnings: string[];
+  migrationRecommended: boolean;
+  requiresUserConfirmation: true;
+  applied: false;
+  note: string;
+}
+
+/**
+ * Pure read-only migration preview for saved scanner configuration.
+ * NEVER modifies data/auto-signal-config.json on disk.
+ */
+export function buildScannerConfigMigrationPreview(
+  config?: AutoSignalConfig
+): ScannerConfigMigrationPreview {
+  const effective = config ?? loadAutoSignalConfig().config;
+  const pq = effective.scanning.profileQuotas ?? { major: 5, midCap: 7, microCap: 6 };
+  const quotaSum = pq.major + pq.midCap + pq.microCap;
+  const consistency = inspectAutoSignalConfigConsistency(effective);
+
+  const proposedProfile: ScanProfileMode =
+    effective.scanning.profile === 'BOTH' ? 'ALL' : effective.scanning.profile;
+  const proposedMaxAssets = Math.max(effective.scanning.maxAssetsPerScan, quotaSum);
+  const proposedQuotas = { ...pq };
+
+  const changes: ScannerConfigMigrationPreview['changes'] = [];
+  if (proposedProfile !== effective.scanning.profile) {
+    changes.push({
+      field: 'scanning.profile',
+      oldValue: effective.scanning.profile,
+      proposedValue: proposedProfile,
+      reason: 'BOTH leaves MID_CAP ($50M–$500M) inactive; ALL activates MAJOR_COINS, MID_CAP, and MICRO_CAP together.',
+    });
+  }
+  if (proposedMaxAssets !== effective.scanning.maxAssetsPerScan) {
+    changes.push({
+      field: 'scanning.maxAssetsPerScan',
+      oldValue: effective.scanning.maxAssetsPerScan,
+      proposedValue: proposedMaxAssets,
+      reason: `profileQuotas sum (${quotaSum}) exceeds maxAssetsPerScan (${effective.scanning.maxAssetsPerScan}).`,
+    });
+  }
+
+  return {
+    current: {
+      profile: effective.scanning.profile,
+      maxAssetsPerScan: effective.scanning.maxAssetsPerScan,
+      profileQuotas: { ...pq },
+      quotaSum,
+      activatedProfiles: SCAN_PROFILE_BEHAVIOR[effective.scanning.profile],
+    },
+    proposed: {
+      profile: proposedProfile,
+      maxAssetsPerScan: proposedMaxAssets,
+      profileQuotas: proposedQuotas,
+      quotaSum: proposedQuotas.major + proposedQuotas.midCap + proposedQuotas.microCap,
+      activatedProfiles: SCAN_PROFILE_BEHAVIOR[proposedProfile],
+    },
+    changes,
+    consistencyWarnings: consistency.warnings,
+    migrationRecommended: changes.length > 0,
+    requiresUserConfirmation: true,
+    applied: false,
+    note: 'Read-only preview only. Saved runtime configuration (data/auto-signal-config.json) has NOT been modified.',
+  };
+}
+
+
 

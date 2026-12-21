@@ -339,6 +339,9 @@ export function computePositionSizing(params: {
   feeBpsPerSide?: number | null;
   spreadBps?: number | null;
   slippageBps?: number | null;
+  /** Optional expected funding reserve in bps (separate from realized funding; defaults to 0 so actual funding is never double-counted) */
+  fundingReserveBps?: number | null;
+  estimatedHoldingHours?: number | null;
   maintenanceMarginRate?: number;
   minLiquidationBufferPct?: number;
   contract?: {
@@ -373,9 +376,21 @@ export function computePositionSizing(params: {
   const feeBpsPerSide: number | null = feeValid ? (params.feeBpsPerSide as number) : null;
   const spreadBps: number | null = spreadValid ? (params.spreadBps as number) : null;
   const slippageBps: number | null = slippageValid ? (params.slippageBps as number) : null;
+  const fundingReserveBps =
+    typeof params.fundingReserveBps === 'number' &&
+    Number.isFinite(params.fundingReserveBps) &&
+    params.fundingReserveBps >= 0
+      ? params.fundingReserveBps
+      : 0;
+  const estimatedHoldingHours =
+    typeof params.estimatedHoldingHours === 'number' &&
+    Number.isFinite(params.estimatedHoldingHours) &&
+    params.estimatedHoldingHours >= 0
+      ? params.estimatedHoldingHours
+      : undefined;
   const roundTripCostBps: number | null =
     feeBpsPerSide !== null && spreadBps !== null && slippageBps !== null
-      ? feeBpsPerSide * 2 + spreadBps + slippageBps * 2
+      ? feeBpsPerSide * 2 + spreadBps + slippageBps * 2 + fundingReserveBps
       : null;
 
   const maintenanceMarginRate = Math.max(
@@ -492,6 +507,13 @@ export function computePositionSizing(params: {
       resizedByCap: false,
       resizeFactor: 0,
       blockingReasons: inputBlockingReasons,
+      contractQty: 0,
+      baseUnitQty: 0,
+      quoteNotionalUsdt: 0,
+      quantityUnitLabel: contractMultiplier !== 1 ? 'CONTRACTS' : 'BASE_UNITS',
+      fundingReserveBps,
+      fundingReserveUsdt: 0,
+      estimatedHoldingHours,
     };
   }
 
@@ -673,6 +695,13 @@ export function computePositionSizing(params: {
     resizeFactor:
       initialPositionUsdt > 0 ? Number(Math.min(1, recommendedPositionUsdt / initialPositionUsdt).toFixed(4)) : 1,
     blockingReasons,
+    contractQty: recommendedBaseQty,
+    baseUnitQty: Number((recommendedBaseQty * contractMultiplier).toFixed(8)),
+    quoteNotionalUsdt: Number(recommendedPositionUsdt.toFixed(2)),
+    quantityUnitLabel: contractMultiplier !== 1 ? 'CONTRACTS' : 'BASE_UNITS',
+    fundingReserveBps,
+    fundingReserveUsdt: Number(((recommendedPositionUsdt * fundingReserveBps) / 10_000).toFixed(2)),
+    estimatedHoldingHours,
   };
 }
 

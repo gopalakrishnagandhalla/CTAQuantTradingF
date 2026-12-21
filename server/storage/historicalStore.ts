@@ -261,3 +261,373 @@ export function getHistoricalStorageStats(): {
     lastSyncedAt: list[0]?.lastSyncedAt ?? null,
   };
 }
+
+/* ============================================================
+ * PHASE 3B — DURABLE MULTI-ARCHIVE HISTORICAL STORAGE
+ * Separate timestamped datasets under data/historical/:
+ *   - funding/     (historical 8h funding rates)
+ *   - spreads/     (historical top-of-book spread observations)
+ *   - orderbooks/  (forward-only L2 snapshots with retention policy)
+ *   - metadata/    (versioned instrument/contract metadata)
+ *   - quality/     (retrieval quality, gaps, failures, backfill logs)
+ * ============================================================ */
+
+export type HistoricalArchiveCategory = 'funding' | 'spreads' | 'orderbooks' | 'metadata' | 'quality';
+
+export interface HistoricalFundingObservation {
+  observationTimestamp: number;
+  receivedTimestamp: number;
+  fundingRate: number;
+  fundingRateBpsPer8h: number;
+  source: string;
+  contractMetadataVersion: string;
+}
+
+export interface HistoricalSpreadObservation {
+  observationTimestamp: number;
+  receivedTimestamp: number;
+  bestBid: number;
+  bestAsk: number;
+  spreadBps: number;
+  midPrice: number;
+  source: string;
+  contractMetadataVersion: string;
+}
+
+export interface HistoricalOrderBookSnapshot {
+  observationTimestamp: number;
+  receivedTimestamp: number;
+  bids: Array<[number, number]>;
+  asks: Array<[number, number]>;
+  bestBid: number;
+  bestAsk: number;
+  spreadBps: number;
+  source: string;
+  contractMetadataVersion: string;
+}
+
+export interface HistoricalContractMetadataEntry {
+  metadataVersion: string;
+  observationTimestamp: number;
+  receivedTimestamp: number;
+  contractMultiplier: number;
+  quantityStep: number | null;
+  minOrderQty: number | null;
+  maxOrderQty: number | null;
+  tickSize: number | null;
+  minNotional: number | null;
+  status: string;
+  source: string;
+}
+
+export interface HistoricalRetrievalQualityEntry {
+  exchange: ExchangeId;
+  exchangeSymbol: string;
+  canonicalAssetId: string;
+  observationType: 'OHLCV' | 'FUNDING' | 'SPREAD' | 'ORDER_BOOK' | 'METADATA';
+  timeframe?: Timeframe;
+  observationTimestamp: number;
+  receivedTimestamp: number;
+  source: string;
+  status: 'OK' | 'PARTIAL_WITH_GAPS' | 'FAILED' | 'UNSUPPORTED_BACKFILL';
+  recordsAdded: number;
+  gapsDetected: number;
+  error: string | null;
+  contractMetadataVersion: string;
+}
+
+export interface OrderBookRetentionPolicy {
+  maxSnapshots: number;
+  maxAgeMs?: number;
+}
+
+function resolveArchivePath(
+  category: HistoricalArchiveCategory,
+  exchange: ExchangeId,
+  exchangeSymbol: string
+): string {
+  const sym = exchangeSymbol.toUpperCase().trim();
+  if (!VALID_EXCHANGES.has(exchange) || !VALID_SYMBOL_RE.test(sym)) {
+    throw new Error(`Invalid archive identifier for ${category}`);
+  }
+  const catDir = path.resolve(getHistoricalBaseDir(), category);
+  ensureDirExists(catDir);
+  const resolved = path.resolve(catDir, `${exchange}_${sym}.json`);
+  if (!resolved.startsWith(catDir + path.sep)) {
+    throw new Error(`Invalid archive path for ${category}`);
+  }
+  return resolved;
+}
+
+function readJsonOrNull<T>(filePath: string): T | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function appendFundingObservations(params: {
+  exchange: ExchangeId;
+  exchangeSymbol: string;
+  canonicalAssetId: string;
+  observations: HistoricalFundingObservation[];
+  source: string;
+}): { totalCount: number; addedCount: number; filePath: string } {
+  const sym = params.exchangeSymbol.toUpperCase().trim();
+  const filePath = resolveArchivePath('funding', params.exchange, sym);
+  const existing = readJsonOrNull<{
+    exchange: ExchangeId;
+    exchangeSymbol: string;
+    canonicalAssetId: string;
+    source: string;
+    dataCompleteness: string;
+    observations: HistoricalFundingObservation[];
+  }>(filePath);
+
+  const byTs = new Map<number, HistoricalFundingObservation>();
+  for (const o of existing?.observations ?? []) {
+    if (Number.isFinite(o.observationTimestamp) && Number.isFinite(o.fundingRate)) {
+      byTs.set(o.observationTimestamp, o);
+    }
+  }
+  const prev = byTs.size;
+  for (const o of params.observations) {
+    if (Number.isFinite(o.observationTimestamp) && Number.isFinite(o.fundingRate)) {
+      byTs.set(o.observationTimestamp, o);
+    }
+  }
+  const merged = Array.from(byTs.values()).sort((a, b) => a.observationTimestamp - b.observationTimestamp);
+  atomicWriteJson(filePath, {
+    exchange: params.exchange,
+    exchangeSymbol: sym,
+    canonicalAssetId: params.canonicalAssetId,
+    observationType: 'FUNDING',
+    source: params.source,
+    dataCompleteness: merged.length > 0 ? 'ARCHIVED_OBSERVATIONS' : 'EMPTY',
+    updatedAt: new Date().toISOString(),
+    observations: merged,
+  });
+  return { totalCount: merged.length, addedCount: Math.max(0, merged.length - prev), filePath };
+}
+
+export function loadFundingObservations(
+  exchange: ExchangeId,
+  exchangeSymbol: string
+): HistoricalFundingObservation[] {
+  const filePath = resolveArchivePath('funding', exchange, exchangeSymbol);
+  const existing = readJsonOrNull<{ observations?: HistoricalFundingObservation[] }>(filePath);
+  return Array.isArray(existing?.observations) ? existing.observations : [];
+}
+
+export function appendSpreadObservations(params: {
+  exchange: ExchangeId;
+  exchangeSymbol: string;
+  canonicalAssetId: string;
+  observations: HistoricalSpreadObservation[];
+  source: string;
+  maxObservations?: number;
+}): { totalCount: number; addedCount: number } {
+  const sym = params.exchangeSymbol.toUpperCase().trim();
+  const filePath = resolveArchivePath('spreads', params.exchange, sym);
+  const maxObs = Math.max(1, params.maxObservations ?? 5000);
+  const existing = readJsonOrNull<{ observations?: HistoricalSpreadObservation[] }>(filePath);
+
+  const byTs = new Map<number, HistoricalSpreadObservation>();
+  for (const o of existing?.observations ?? []) {
+    if (Number.isFinite(o.observationTimestamp) && Number.isFinite(o.spreadBps)) {
+      byTs.set(o.observationTimestamp, o);
+    }
+  }
+  const prev = byTs.size;
+  for (const o of params.observations) {
+    if (Number.isFinite(o.observationTimestamp) && Number.isFinite(o.spreadBps) && o.spreadBps >= 0) {
+      byTs.set(o.observationTimestamp, o);
+    }
+  }
+  const sorted = Array.from(byTs.values()).sort((a, b) => a.observationTimestamp - b.observationTimestamp);
+  const retained = sorted.length > maxObs ? sorted.slice(sorted.length - maxObs) : sorted;
+  atomicWriteJson(filePath, {
+    exchange: params.exchange,
+    exchangeSymbol: sym,
+    canonicalAssetId: params.canonicalAssetId,
+    observationType: 'SPREAD',
+    source: params.source,
+    retentionPolicy: { maxObservations: maxObs },
+    dataCompleteness: retained.length > 0 ? 'FORWARD_RECORDED' : 'EMPTY',
+    updatedAt: new Date().toISOString(),
+    observations: retained,
+  });
+  return { totalCount: retained.length, addedCount: Math.max(0, byTs.size - prev) };
+}
+
+export function appendOrderBookSnapshot(params: {
+  exchange: ExchangeId;
+  exchangeSymbol: string;
+  canonicalAssetId: string;
+  snapshot: HistoricalOrderBookSnapshot;
+  maxSnapshots?: number;
+  maxAgeMs?: number;
+  nowMs?: number;
+}): { totalCount: number; prunedCount: number } {
+  const sym = params.exchangeSymbol.toUpperCase().trim();
+  const filePath = resolveArchivePath('orderbooks', params.exchange, sym);
+  const maxSnapshots = Math.max(1, params.maxSnapshots ?? 500);
+  const nowMs = params.nowMs ?? Date.now();
+  const existing = readJsonOrNull<{ snapshots?: HistoricalOrderBookSnapshot[] }>(filePath);
+
+  const byTs = new Map<number, HistoricalOrderBookSnapshot>();
+  for (const s of existing?.snapshots ?? []) {
+    if (Number.isFinite(s.observationTimestamp)) byTs.set(s.observationTimestamp, s);
+  }
+  byTs.set(params.snapshot.observationTimestamp, params.snapshot);
+
+  let sorted = Array.from(byTs.values()).sort((a, b) => a.observationTimestamp - b.observationTimestamp);
+  const prePruneCount = sorted.length;
+  if (params.maxAgeMs && params.maxAgeMs > 0) {
+    const cutoff = nowMs - params.maxAgeMs;
+    sorted = sorted.filter((s) => s.observationTimestamp >= cutoff);
+  }
+  if (sorted.length > maxSnapshots) {
+    sorted = sorted.slice(sorted.length - maxSnapshots);
+  }
+  const prunedCount = Math.max(0, prePruneCount - sorted.length);
+
+  atomicWriteJson(filePath, {
+    exchange: params.exchange,
+    exchangeSymbol: sym,
+    canonicalAssetId: params.canonicalAssetId,
+    observationType: 'ORDER_BOOK',
+    retentionPolicy: { maxSnapshots, maxAgeMs: params.maxAgeMs ?? null },
+    backfillLimitation:
+      'Forward-only snapshots; historical L2 order books cannot be reconstructed from past dates via REST.',
+    updatedAt: new Date(nowMs).toISOString(),
+    snapshots: sorted,
+  });
+  return { totalCount: sorted.length, prunedCount };
+}
+
+export function loadOrderBookSnapshots(
+  exchange: ExchangeId,
+  exchangeSymbol: string
+): HistoricalOrderBookSnapshot[] {
+  const filePath = resolveArchivePath('orderbooks', exchange, exchangeSymbol);
+  const existing = readJsonOrNull<{ snapshots?: HistoricalOrderBookSnapshot[] }>(filePath);
+  return Array.isArray(existing?.snapshots) ? existing.snapshots : [];
+}
+
+export function saveContractMetadataVersion(params: {
+  exchange: ExchangeId;
+  exchangeSymbol: string;
+  canonicalAssetId: string;
+  contractMultiplier: number;
+  quantityStep: number | null;
+  minOrderQty: number | null;
+  maxOrderQty: number | null;
+  tickSize: number | null;
+  minNotional: number | null;
+  status: string;
+  source: string;
+  observationTimestamp?: number;
+}): HistoricalContractMetadataEntry {
+  const sym = params.exchangeSymbol.toUpperCase().trim();
+  const filePath = resolveArchivePath('metadata', params.exchange, sym);
+  const existing = readJsonOrNull<{ versions?: HistoricalContractMetadataEntry[] }>(filePath);
+  const versions = Array.isArray(existing?.versions) ? [...existing.versions] : [];
+  const last = versions[versions.length - 1];
+
+  const unchanged =
+    last &&
+    last.contractMultiplier === params.contractMultiplier &&
+    last.quantityStep === params.quantityStep &&
+    last.minOrderQty === params.minOrderQty &&
+    last.maxOrderQty === params.maxOrderQty &&
+    last.tickSize === params.tickSize &&
+    last.minNotional === params.minNotional &&
+    last.status === params.status;
+
+  if (unchanged) {
+    return last;
+  }
+
+  const nextEntry: HistoricalContractMetadataEntry = {
+    metadataVersion: `v${versions.length + 1}`,
+    observationTimestamp: params.observationTimestamp ?? Date.now(),
+    receivedTimestamp: Date.now(),
+    contractMultiplier: params.contractMultiplier,
+    quantityStep: params.quantityStep,
+    minOrderQty: params.minOrderQty,
+    maxOrderQty: params.maxOrderQty,
+    tickSize: params.tickSize,
+    minNotional: params.minNotional,
+    status: params.status,
+    source: params.source,
+  };
+  versions.push(nextEntry);
+  atomicWriteJson(filePath, {
+    exchange: params.exchange,
+    exchangeSymbol: sym,
+    canonicalAssetId: params.canonicalAssetId,
+    observationType: 'METADATA',
+    latestVersion: nextEntry.metadataVersion,
+    updatedAt: new Date().toISOString(),
+    versions,
+  });
+  return nextEntry;
+}
+
+export function loadContractMetadataVersions(
+  exchange: ExchangeId,
+  exchangeSymbol: string
+): HistoricalContractMetadataEntry[] {
+  const filePath = resolveArchivePath('metadata', exchange, exchangeSymbol);
+  const existing = readJsonOrNull<{ versions?: HistoricalContractMetadataEntry[] }>(filePath);
+  return Array.isArray(existing?.versions) ? existing.versions : [];
+}
+
+export function appendRetrievalQualityRecord(
+  entry: HistoricalRetrievalQualityEntry,
+  maxRecords = 500
+): void {
+  const filePath = resolveArchivePath('quality', entry.exchange, entry.exchangeSymbol);
+  const existing = readJsonOrNull<{ records?: HistoricalRetrievalQualityEntry[] }>(filePath);
+  const records = Array.isArray(existing?.records) ? [...existing.records] : [];
+  records.push(entry);
+  const retained = records.length > maxRecords ? records.slice(records.length - maxRecords) : records;
+  atomicWriteJson(filePath, {
+    exchange: entry.exchange,
+    exchangeSymbol: entry.exchangeSymbol.toUpperCase(),
+    canonicalAssetId: entry.canonicalAssetId,
+    observationType: 'QUALITY',
+    updatedAt: new Date().toISOString(),
+    records: retained,
+  });
+}
+
+export function listAllHistoricalArchivesSummary(): {
+  ohlcvDatasets: number;
+  fundingFiles: number;
+  spreadFiles: number;
+  orderBookFiles: number;
+  metadataFiles: number;
+  qualityFiles: number;
+  orderBookBackfillNote: string;
+} {
+  const countCategory = (cat: HistoricalArchiveCategory): number => {
+    const dir = path.resolve(getHistoricalBaseDir(), cat);
+    if (!fs.existsSync(dir)) return 0;
+    return fs.readdirSync(dir).filter((f) => f.endsWith('.json')).length;
+  };
+  return {
+    ohlcvDatasets: listHistoricalDatasets().length,
+    fundingFiles: countCategory('funding'),
+    spreadFiles: countCategory('spreads'),
+    orderBookFiles: countCategory('orderbooks'),
+    metadataFiles: countCategory('metadata'),
+    qualityFiles: countCategory('quality'),
+    orderBookBackfillNote:
+      'Historical L2 order-book archives are forward-only; REST APIs do not support retroactive L2 backfill.',
+  };
+}
+

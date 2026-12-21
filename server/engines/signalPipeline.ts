@@ -72,6 +72,7 @@ import {
 } from './riskGeometryEngine.ts';
 import { buildResearchSetup } from './riskSetup.ts';
 import { detectEarlySetupLayer, evaluateSignalStrategy } from './signalStrategy.ts';
+import { coordinateStrategies } from './strategies/strategyCoordinator.ts';
 import {
   dispatchPublishedSignalAlerts,
   dispatchSystemFailureAlert,
@@ -618,6 +619,30 @@ export function evaluateCandidatePipelineFromSnapshot(
       })
     : undefined;
 
+  const strategyCoordination = coordinateStrategies({
+    assetId: input.candidate.canonicalAssetId,
+    timeframe: input.timeframe,
+    closedCandles: validClosedCandles,
+    technical,
+    structure,
+    marketRegime,
+    liquidityIntelligence,
+    reversalIntelligence,
+    mtf,
+    minRiskReward: rk.minRiskReward,
+    minAdx: config.strategy.minAdx,
+    minRelativeVolume: config.strategy.minRelativeVolume,
+    requireEmaSlope: config.strategy.requireEmaSlope,
+    rsiLongMaxExclusive: config.strategy.rsiLongMaxExclusive,
+    rsiShortMinExclusive: config.strategy.rsiShortMinExclusive,
+    dataCompleteness:
+      mtf && selectedFunding && liquidity.spreadBps !== null && chosenSnap?.contract
+        ? 'FULL_MULTI_SOURCE'
+        : mtf
+          ? 'PARTIAL_OHLCV_PLUS_HTF'
+          : 'PARTIAL_OHLCV_ONLY',
+  });
+
   const riskPlan = buildMultiTargetRiskPlan({
     direction: resolvedDirection,
     technical,
@@ -1004,6 +1029,7 @@ export function evaluateCandidatePipelineFromSnapshot(
     correlation,
     btcDependency,
     reversalIntelligence,
+    strategyCoordination,
     verification,
     evaluatedAt,
     signal_approved: false,

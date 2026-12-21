@@ -63,13 +63,13 @@ export async function runFullInstrumentAnalysis(params: {
     if (tf === params.timeframe || tf === stack.lower || tf === stack.higher) {
       return Promise.resolve(null);
     }
-    return fetchCandlesForExchange(params.exchange, params.exchangeSymbol, tf, 160);
+    return fetchCandlesForExchange(params.exchange, params.exchangeSymbol, tf, 240);
   };
 
   const [bundle, lowerRes, higherRes, extra15m, extra1h, extra4h] = await Promise.all([
     fetchMarketDataBundle(params.exchange, params.exchangeSymbol, params.timeframe, 240),
-    fetchCandlesForExchange(params.exchange, params.exchangeSymbol, stack.lower, 160),
-    fetchCandlesForExchange(params.exchange, params.exchangeSymbol, stack.higher, 160),
+    fetchCandlesForExchange(params.exchange, params.exchangeSymbol, stack.lower, 240),
+    fetchCandlesForExchange(params.exchange, params.exchangeSymbol, stack.higher, 240),
     fetchRegimeExtra('15m'),
     fetchRegimeExtra('1h'),
     fetchRegimeExtra('4h'),

@@ -109,6 +109,7 @@ import { issueWsTicket } from '../realtime/wsHub.ts';
 import { getCorruptStorageWarnings } from '../storage/fileMutex.ts';
 import {
   ALL_SIGNAL_ALERT_EVENTS,
+  buildScannerConfigMigrationPreview,
   hasCustomSavedAutoSignalConfig,
   inspectAutoSignalConfigConsistency,
   loadAutoSignalConfig,
@@ -131,6 +132,7 @@ import { scanWorker } from '../worker/scanWorker.ts';
 import {
   deleteHistoricalDataset,
   getHistoricalStorageStats,
+  listAllHistoricalArchivesSummary,
   listHistoricalDatasets,
   loadHistoricalDataset,
   saveHistoricalCandles,
@@ -2523,6 +2525,16 @@ export function createApiRouter(): Router {
       return;
     }
     res.json(selectMetaStrategy(body));
+  });
+
+  // Phase 3B: strictly read-only scanner configuration migration preview (never mutates saved config)
+  router.get('/config/migration-preview', (_req: Request, res: Response) => {
+    res.json(buildScannerConfigMigrationPreview());
+  });
+
+  // Phase 3B: read-only summary across OHLCV, funding, spread, order-book, metadata, and quality archives
+  router.get('/historical/archives', (_req: Request, res: Response) => {
+    res.json(listAllHistoricalArchivesSummary());
   });
 
   return router;

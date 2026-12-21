@@ -4,7 +4,11 @@ import {
   type BacktestMetrics,
   type BacktestResult,
   type BacktestTradeRecord,
+  type MarketRegimeType,
+  type ModularStrategyId,
   type OhlcvCandle,
+  type StrategyDiagnosticFunnel,
+  type StrategyFunnelCounters,
   type SurvivorshipBiasReport,
   type WalkForwardWindowResult,
 } from '../../src/types/market.ts';
@@ -15,9 +19,11 @@ import { validateMarketDataQuality } from './dataQuality.ts';
 import { runTechnicalAnalysis } from './indicators.ts';
 import { evaluateMarketRegime } from './marketRegime.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
+import { computePositionSizing } from './riskGeometryEngine.ts';
 import { buildResearchSetup } from './riskSetup.ts';
 import { evaluateSignalStrategy } from './signalStrategy.ts';
 import { analyzeMarketStructure } from './structure.ts';
+import { evaluateMarketSnapshot } from './unifiedEvaluator.ts';
 
 const BACKTEST_DISCLAIMER =
   'SIMULATED HISTORICAL BACKTEST ONLY — NOT LIVE TRADING PERFORMANCE. Evaluation uses completed closed candles strictly without look-ahead bias (signal evaluated on [0..i], entry filled on bar i+1 open with configured spread, fees, slippage, 8h funding deductions, partial target exits, and conservative intrabar stop-before-target resolution). Missing historical bars are never fabricated. Survivorship bias may persist when testing currently active contracts.';
@@ -179,6 +185,72 @@ interface CausalSimResult {
   endingEquity: number;
   gapThroughStopCount: number;
   rejectedConstraintTrades: number;
+  strategyFunnel: StrategyDiagnosticFunnel;
+}
+
+function createEmptyFunnelCounters(): StrategyFunnelCounters {
+  return {
+    candidatesEvaluated: 0,
+    dataQualityEligible: 0,
+    marketRegimeEligible: 0,
+    strategySetupDetected: 0,
+    entryConditionsPassed: 0,
+    higherTimeframePassed: 0,
+    liquidityPassed: 0,
+    instrumentVerified: 0,
+    portfolioExposurePassed: 0,
+    costAwareSizingPassed: 0,
+    independentVerificationPassed: 0,
+    finalQualified: 0,
+    firstBlockingCounts: {},
+    allFailedCounts: {},
+  };
+}
+
+function createEmptyDiagnosticFunnel(): StrategyDiagnosticFunnel {
+  return {
+    overall: createEmptyFunnelCounters(),
+    byStrategy: {},
+    byRegime: {},
+    byTimeframe: {},
+  };
+}
+
+function bumpCounter(map: Record<string, number>, key: string): void {
+  const normalized = key.slice(0, 120);
+  map[normalized] = (map[normalized] ?? 0) + 1;
+}
+
+function ensureStrategyBucket(funnel: StrategyDiagnosticFunnel, key: string): StrategyFunnelCounters {
+  if (!funnel.byStrategy[key]) {
+    funnel.byStrategy[key] = createEmptyFunnelCounters();
+  }
+  return funnel.byStrategy[key];
+}
+
+function summarizeStrategyBreakdown(
+  trades: BacktestTradeRecord[]
+): Record<string, { trades: number; netPnlUsdt: number; winRatePct: number | null; expectancyR: number | null }> {
+  const grouped = new Map<string, BacktestTradeRecord[]>();
+  for (const t of trades) {
+    const key = t.strategyId ?? 'LEGACY_RESEARCH_SETUP';
+    const arr = grouped.get(key) ?? [];
+    arr.push(t);
+    grouped.set(key, arr);
+  }
+  const out: Record<string, { trades: number; netPnlUsdt: number; winRatePct: number | null; expectancyR: number | null }> = {};
+  for (const [k, list] of grouped.entries()) {
+    const wins = list.filter((x) => x.netPnlUsdt > 0).length;
+    const netPnlUsdt = Number(list.reduce((s, x) => s + x.netPnlUsdt, 0).toFixed(2));
+    const rVals = list.map((x) => x.rMultiple).filter((r): r is number => r !== null && Number.isFinite(r));
+    out[k] = {
+      trades: list.length,
+      netPnlUsdt,
+      winRatePct: list.length > 0 ? Number(((wins / list.length) * 100).toFixed(2)) : null,
+      expectancyR: rVals.length > 0 ? Number((rVals.reduce((a, b) => a + b, 0) / rVals.length).toFixed(4)) : null,
+    };
+  }
+  return out;
 }
 
 function lookupFundingBpsPer8h(
@@ -279,105 +351,240 @@ function simulateCausalRange(params: {
 
   let i = safeStart;
   const evaluationMode = config.evaluationMode ?? 'LEGACY_RESEARCH_SETUP';
+  const useCostAwareSizing = config.useCostAwareSizing !== false;
   const stack = MTF_STACKS[config.timeframe as keyof typeof MTF_STACKS];
+  const funnel = createEmptyDiagnosticFunnel();
+  const tfBucket = (funnel.byTimeframe[config.timeframe] ??= { evaluated: 0, triggered: 0, qualified: 0 });
+  const recentEventKeys = new Set<string>();
 
   while (i < safeEnd - 1) {
     // Strictly causal slice [0..i] — future bars > i are never passed in
     const historySlice = candles.slice(0, i + 1);
     const currentCloseTime = historySlice[historySlice.length - 1].closeTime;
-    const tech = runTechnicalAnalysis(historySlice);
-    const struct = analyzeMarketStructure(historySlice);
-    const setup = buildResearchSetup({
-      technical: tech,
-      structure: struct,
-      riskRewardReference: riskRewardRatio,
-    });
+    funnel.overall.candidatesEvaluated += 1;
+    funnel.overall.dataQualityEligible += 1;
+    tfBucket.evaluated += 1;
 
-    if (
-      !setup.exists ||
-      !setup.validGeometry ||
-      setup.stopLossReference === null ||
-      setup.targetReference === null ||
-      setup.direction === 'NONE'
-    ) {
-      i += 1;
-      continue;
-    }
+    let selectedDirection: 'LONG' | 'SHORT' | null = null;
+    let selectedStopPrice: number | null = null;
+    let selectedTargetPrice: number | null = null;
+    let selectedStrategyId: BacktestTradeRecord['strategyId'] = evaluationMode === 'UNIFIED_LIVE_STRATEGY' ? 'UNIFIED_LIVE_STRATEGY' : 'LEGACY_RESEARCH_SETUP';
+    let alternativeStrategies: ModularStrategyId[] = [];
+    let regimeAtEntry: MarketRegimeType | undefined = undefined;
 
-    if (evaluationMode === 'UNIFIED_LIVE_STRATEGY') {
-      const regime = evaluateMarketRegime({
-        closedCandles: historySlice,
-        technical: tech,
-        structure: struct,
-        timeframe: config.timeframe,
-        nowMs: currentCloseTime,
-        enforceFreshness: false,
-      });
-
-      if (!regime.directionalSuitable || !regime.allowedDirections.includes(setup.direction)) {
-        i += 1;
-        continue;
-      }
-
-      // Strictly causal HTF/LTF slices if provided: only bars already closed by currentCloseTime
+    if (evaluationMode === 'COORDINATED_STRATEGIES') {
       const causalLower = params.meta?.lowerCandles
         ? params.meta.lowerCandles.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
         : [];
       const causalHigher = params.meta?.higherCandles
         ? params.meta.higherCandles.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
         : [];
-
-      const mtf =
-        stack && causalHigher.length > 0
-          ? evaluateMtfConfirmation({
-              primaryTimeframe: config.timeframe as '5m' | '15m' | '1h' | '4h' | '1d',
-              candidateDirection: setup.direction,
-              lowerCandles: causalLower,
-              primaryCandles: historySlice,
-              higherCandles: causalHigher,
-              nowMs: currentCloseTime,
-            })
-          : null;
-
-      const confluence = evaluateConfluence(
-        tech,
-        struct,
-        setup.direction,
+      const snapEval = evaluateMarketSnapshot(
         {
-          longMaxExclusive: DEFAULT_AUTO_SIGNAL_CONFIG.strategy.rsiLongMaxExclusive,
-          shortMinExclusive: DEFAULT_AUTO_SIGNAL_CONFIG.strategy.rsiShortMinExclusive,
+          exchange: config.exchange,
+          exchangeSymbol: config.exchangeSymbol,
+          canonicalAssetId: config.exchangeSymbol,
+          timeframe: config.timeframe,
+          closedCandles: historySlice,
+          lowerCandles: causalLower,
+          higherCandles: causalHigher,
+          contract: constraints
+            ? {
+                contractMultiplier: constraints.contractMultiplier,
+                quantityStep: constraints.lotSize,
+                minOrderQty: constraints.minQty,
+                minNotional: constraints.minNotional,
+                maxLeverage: constraints.maxLeverage,
+                verified: true,
+              }
+            : null,
+          nowMs: currentCloseTime,
+          dataSource: 'HISTORICAL_ARCHIVE',
         },
-        historySlice
+        {
+          config: DEFAULT_AUTO_SIGNAL_CONFIG,
+          enabledStrategies: config.strategyFilter ? [config.strategyFilter] : undefined,
+          recentEventKeys,
+          enforceFreshness: false,
+          minClosedCandles: 60,
+          minRiskReward: riskRewardRatio,
+        }
       );
 
-      const strategyEval = evaluateSignalStrategy({
-        closedCandles: historySlice,
-        technical: tech,
-        structure: struct,
-        mtf,
-        confluence,
-        marketRegime: regime,
-        config: DEFAULT_AUTO_SIGNAL_CONFIG,
-        nowMs: currentCloseTime,
-      });
+      const regKey = snapEval.marketRegime?.regime ?? 'UNKNOWN';
+      regimeAtEntry = snapEval.marketRegime?.regime;
+      const regBucket = (funnel.byRegime[regKey] ??= { evaluated: 0, triggered: 0, qualified: 0 });
+      regBucket.evaluated += 1;
 
+      for (const ev of snapEval.strategyCoordination.evaluations) {
+        const sb = ensureStrategyBucket(funnel, ev.strategyId);
+        sb.candidatesEvaluated += 1;
+        sb.dataQualityEligible += 1;
+        if (ev.regimeSuitable !== false) sb.marketRegimeEligible += 1;
+        if (ev.triggered) {
+          sb.strategySetupDetected += 1;
+          sb.entryConditionsPassed += 1;
+          if (snapEval.mtf?.status === 'ALIGNED') sb.higherTimeframePassed += 1;
+        } else {
+          const first = ev.blockedConditions?.[0] ?? ev.failedConditions?.[0] ?? ev.blockingReasons[0];
+          if (first) bumpCounter(sb.firstBlockingCounts, first);
+          for (const r of [...(ev.blockedConditions ?? []), ...(ev.failedConditions ?? [])]) {
+            bumpCounter(sb.allFailedCounts, r);
+          }
+        }
+      }
+
+      if (snapEval.strategyCoordination.status !== 'SELECTED' || !snapEval.strategyCoordination.selectedEvaluation) {
+        const firstReason = snapEval.strategyCoordination.rationale[0] ?? 'No strategy selected';
+        bumpCounter(funnel.overall.firstBlockingCounts, firstReason);
+        i += 1;
+        continue;
+      }
+
+      const sel = snapEval.strategyCoordination.selectedEvaluation;
       if (
-        strategyEval.status !== 'PASS' ||
-        strategyEval.candidateDirection !== setup.direction ||
-        strategyEval.confluenceStatus !== 'PASS'
+        sel.stopLossReference === null ||
+        sel.targetPrice === null ||
+        (sel.direction !== 'LONG' && sel.direction !== 'SHORT')
       ) {
         i += 1;
         continue;
       }
+
+      funnel.overall.marketRegimeEligible += 1;
+      funnel.overall.strategySetupDetected += 1;
+      funnel.overall.entryConditionsPassed += 1;
+      if (snapEval.mtf?.status === 'ALIGNED') funnel.overall.higherTimeframePassed += 1;
+      regBucket.triggered += 1;
+      tfBucket.triggered += 1;
+
+      if (snapEval.strategyCoordination.eventDedupeKey) {
+        recentEventKeys.add(snapEval.strategyCoordination.eventDedupeKey);
+      }
+
+      selectedDirection = sel.direction;
+      selectedStopPrice = sel.stopLossReference;
+      selectedTargetPrice = sel.targetPrice;
+      selectedStrategyId = sel.strategyId;
+      alternativeStrategies = snapEval.strategyCoordination.alternativeEligibleStrategies;
+    } else {
+      const tech = runTechnicalAnalysis(historySlice);
+      const struct = analyzeMarketStructure(historySlice);
+      const setup = buildResearchSetup({
+        technical: tech,
+        structure: struct,
+        riskRewardReference: riskRewardRatio,
+      });
+
+      if (
+        !setup.exists ||
+        !setup.validGeometry ||
+        setup.stopLossReference === null ||
+        setup.targetReference === null ||
+        setup.direction === 'NONE'
+      ) {
+        bumpCounter(funnel.overall.firstBlockingCounts, 'setup_invalid_or_none');
+        i += 1;
+        continue;
+      }
+      funnel.overall.strategySetupDetected += 1;
+
+      if (evaluationMode === 'UNIFIED_LIVE_STRATEGY') {
+        const regime = evaluateMarketRegime({
+          closedCandles: historySlice,
+          technical: tech,
+          structure: struct,
+          timeframe: config.timeframe,
+          nowMs: currentCloseTime,
+          enforceFreshness: false,
+        });
+        regimeAtEntry = regime.regime;
+        const regBucket = (funnel.byRegime[regime.regime] ??= { evaluated: 0, triggered: 0, qualified: 0 });
+        regBucket.evaluated += 1;
+
+        if (!regime.directionalSuitable || !regime.allowedDirections.includes(setup.direction)) {
+          bumpCounter(funnel.overall.firstBlockingCounts, `regime_blocked:${regime.regime}`);
+          i += 1;
+          continue;
+        }
+        funnel.overall.marketRegimeEligible += 1;
+
+        // Strictly causal HTF/LTF slices if provided: only bars already closed by currentCloseTime
+        const causalLower = params.meta?.lowerCandles
+          ? params.meta.lowerCandles.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
+          : [];
+        const causalHigher = params.meta?.higherCandles
+          ? params.meta.higherCandles.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
+          : [];
+
+        const mtf =
+          stack && causalHigher.length > 0
+            ? evaluateMtfConfirmation({
+                primaryTimeframe: config.timeframe as '5m' | '15m' | '1h' | '4h' | '1d',
+                candidateDirection: setup.direction,
+                lowerCandles: causalLower,
+                primaryCandles: historySlice,
+                higherCandles: causalHigher,
+                nowMs: currentCloseTime,
+              })
+            : null;
+        if (mtf?.status === 'ALIGNED') funnel.overall.higherTimeframePassed += 1;
+
+        const confluence = evaluateConfluence(
+          tech,
+          struct,
+          setup.direction,
+          {
+            longMaxExclusive: DEFAULT_AUTO_SIGNAL_CONFIG.strategy.rsiLongMaxExclusive,
+            shortMinExclusive: DEFAULT_AUTO_SIGNAL_CONFIG.strategy.rsiShortMinExclusive,
+          },
+          historySlice
+        );
+
+        const strategyEval = evaluateSignalStrategy({
+          closedCandles: historySlice,
+          technical: tech,
+          structure: struct,
+          mtf,
+          confluence,
+          marketRegime: regime,
+          config: DEFAULT_AUTO_SIGNAL_CONFIG,
+          nowMs: currentCloseTime,
+        });
+
+        if (
+          strategyEval.status !== 'PASS' ||
+          strategyEval.candidateDirection !== setup.direction ||
+          strategyEval.confluenceStatus !== 'PASS'
+        ) {
+          const first = strategyEval.rejectionReasons[0] ?? strategyEval.blockingReasons[0] ?? 'strategy_rejected';
+          bumpCounter(funnel.overall.firstBlockingCounts, first);
+          for (const r of strategyEval.rejectionReasons) bumpCounter(funnel.overall.allFailedCounts, r);
+          i += 1;
+          continue;
+        }
+        funnel.overall.entryConditionsPassed += 1;
+        regBucket.triggered += 1;
+        tfBucket.triggered += 1;
+      } else {
+        funnel.overall.entryConditionsPassed += 1;
+        tfBucket.triggered += 1;
+      }
+
+      selectedDirection = setup.direction;
+      selectedStopPrice = setup.stopLossReference;
+      selectedTargetPrice = setup.targetReference;
     }
 
-    const direction = setup.direction;
+    const direction = selectedDirection;
+    const stopPrice = selectedStopPrice;
+    const targetPrice = selectedTargetPrice;
     const entryBar = candles[i + 1];
     const rawEntry = entryBar.open;
 
     // Entry fill on bar i+1 open adjusted for adverse half-spread + slippage + market impact
     const entryBarHalfSpread = computeEffectiveHalfSpreadRatio(baseHalfSpreadRatio, entryBar, volatilitySpreadScale);
-    const provisionalRiskPerUnit = Math.abs(rawEntry - setup.stopLossReference);
+    const provisionalRiskPerUnit = Math.abs(rawEntry - stopPrice);
     const provisionalRiskCap = Math.max(0, equity) * (config.riskPerTradePct / 100);
     const provisionalNotional = provisionalRiskPerUnit > 0 ? (provisionalRiskCap / provisionalRiskPerUnit) * rawEntry : 0;
     const impactRatio = (marketImpactBpsPer100k * (provisionalNotional / 100_000)) / 10_000;
@@ -388,31 +595,74 @@ function simulateCausalRange(params: {
         ? rawEntry * (1 + entryBarHalfSpread + entrySlippageRatio)
         : rawEntry * (1 - entryBarHalfSpread - entrySlippageRatio);
 
-    const stopPrice = setup.stopLossReference;
-    const targetPrice = setup.targetReference;
-
     const validAfterGap =
       (direction === 'LONG' && stopPrice < fillEntry && targetPrice > fillEntry) ||
       (direction === 'SHORT' && stopPrice > fillEntry && targetPrice < fillEntry);
 
     if (!validAfterGap) {
+      bumpCounter(funnel.overall.firstBlockingCounts, 'entry_gap_invalidated_stop_or_target');
       i += 1;
       continue;
     }
 
     const riskPerUnit = Math.abs(fillEntry - stopPrice);
     const riskCapital = Math.max(0, equity) * (config.riskPerTradePct / 100);
-    let baseQuantity = riskPerUnit > 0 ? riskCapital / (riskPerUnit * contractMultiplier) : 0;
-    if (constraints?.maxLeverage && constraints.maxLeverage > 0) {
-      const maxLevNotional = Math.max(0, equity) * constraints.maxLeverage;
-      const maxLevQty = fillEntry > 0 ? maxLevNotional / (fillEntry * contractMultiplier) : 0;
-      if (baseQuantity > maxLevQty) {
-        baseQuantity = maxLevQty;
+    let baseQuantity = 0; // stores contract count when contractMultiplier !== 1 (named baseQuantity for legacy trade record compatibility)
+    let estimatedStopRiskUsdt = riskCapital;
+    let sizingCostReserveUsdt = 0;
+
+    if (useCostAwareSizing) {
+      // Phase 2A cost-aware sizing: reserves round-trip fees + spread + slippage + market impact.
+      // Funding is intentionally excluded here (fundingReserveBps=0) because realized funding is
+      // charged interval-by-interval during holding bars below — zero double-counting!
+      const effectiveSpreadBps = entryBarHalfSpread * 2 * 10_000;
+      const effectivePerSideSlippageBps = entrySlippageRatio * 10_000;
+      const sizing = computePositionSizing({
+        entryPrice: rawEntry,
+        stopLossPrice: stopPrice,
+        direction,
+        accountCapitalUsdt: Math.max(0, equity),
+        riskPerTradePct: config.riskPerTradePct,
+        maxPortfolioExposurePct: Math.max(config.riskPerTradePct, 100),
+        maxConcurrentSignals: 5,
+        maxLeverage: constraints?.maxLeverage ?? 5,
+        feeBpsPerSide: config.feeBpsPerSide,
+        spreadBps: effectiveSpreadBps,
+        slippageBps: effectivePerSideSlippageBps,
+        fundingReserveBps: 0,
+        contract: {
+          contractMultiplier,
+          quantityStep: constraints?.lotSize ?? null,
+          minOrderQty: constraints?.minQty ?? null,
+          minNotional: constraints?.minNotional ?? null,
+        },
+        autoResizeToCaps: true,
+      });
+
+      if (sizing.sizingStatus !== 'PASS' || (sizing.contractQty ?? sizing.recommendedBaseQty) <= 0) {
+        rejectedConstraintTrades += 1;
+        bumpCounter(funnel.overall.firstBlockingCounts, sizing.blockingReasons?.[0] ?? 'cost_aware_sizing_failed');
+        i += 1;
+        continue;
+      }
+      baseQuantity = sizing.contractQty ?? sizing.recommendedBaseQty;
+      estimatedStopRiskUsdt = sizing.totalEstimatedStopRiskUsdt ?? riskCapital;
+      sizingCostReserveUsdt = sizing.estimatedExecutionCostUsdt ?? 0;
+      funnel.overall.costAwareSizingPassed += 1;
+    } else {
+      baseQuantity = riskPerUnit > 0 ? riskCapital / (riskPerUnit * contractMultiplier) : 0;
+      if (constraints?.maxLeverage && constraints.maxLeverage > 0) {
+        const maxLevNotional = Math.max(0, equity) * constraints.maxLeverage;
+        const maxLevQty = fillEntry > 0 ? maxLevNotional / (fillEntry * contractMultiplier) : 0;
+        if (baseQuantity > maxLevQty) {
+          baseQuantity = maxLevQty;
+        }
+      }
+      if (constraints?.lotSize && constraints.lotSize > 0) {
+        baseQuantity = floorToLotSize(baseQuantity, constraints.lotSize);
       }
     }
-    if (constraints?.lotSize && constraints.lotSize > 0) {
-      baseQuantity = floorToLotSize(baseQuantity, constraints.lotSize);
-    }
+
     const notionalEntryUsdt = baseQuantity * fillEntry * contractMultiplier;
 
     if (
@@ -422,8 +672,23 @@ function simulateCausalRange(params: {
       (constraints?.minNotional !== undefined && notionalEntryUsdt < constraints.minNotional)
     ) {
       rejectedConstraintTrades += 1;
+      bumpCounter(funnel.overall.firstBlockingCounts, 'exchange_contract_constraint_rejected');
       i += 1;
       continue;
+    }
+
+    funnel.overall.portfolioExposurePassed += 1;
+    funnel.overall.finalQualified += 1;
+    tfBucket.qualified += 1;
+    if (regimeAtEntry) {
+      const rb = (funnel.byRegime[regimeAtEntry] ??= { evaluated: 0, triggered: 0, qualified: 0 });
+      rb.qualified += 1;
+    }
+    if (evaluationMode === 'COORDINATED_STRATEGIES') {
+      const sb = ensureStrategyBucket(funnel, selectedStrategyId);
+      sb.costAwareSizingPassed += 1;
+      sb.portfolioExposurePassed += 1;
+      sb.finalQualified += 1;
     }
 
     const t1Rr = riskRewardRatio >= 2 ? 1.0 : round4(riskRewardRatio * 0.45);
@@ -631,6 +896,15 @@ function simulateCausalRange(params: {
       maeR,
       mfeR,
       intrabarAmbiguous,
+      strategyId: selectedStrategyId,
+      alternativeStrategies,
+      regimeAtEntry,
+      contractQty: baseQuantity,
+      baseUnitQty: Number((baseQuantity * contractMultiplier).toFixed(8)),
+      contractMultiplier,
+      quantityUnitLabel: contractMultiplier !== 1 ? 'CONTRACTS' : 'BASE_UNITS',
+      estimatedStopRiskUsdt: Number(estimatedStopRiskUsdt.toFixed(2)),
+      sizingCostReserveUsdt: Number(sizingCostReserveUsdt.toFixed(2)),
     });
 
     equityCurve.push({
@@ -648,6 +922,7 @@ function simulateCausalRange(params: {
     endingEquity: equity,
     gapThroughStopCount,
     rejectedConstraintTrades,
+    strategyFunnel: funnel,
   };
 }
 
@@ -1007,6 +1282,9 @@ export function runHistoricalBacktest(
     survivorshipBias,
     lookAheadChecksPassed: true,
     evaluationMode,
+    strategyFilter: config.strategyFilter ?? null,
+    strategyFunnel: fullSim.strategyFunnel,
+    selectedStrategyBreakdown: summarizeStrategyBreakdown(primaryTrades),
     dataCompleteness,
     isSimulated: true,
     evaluatedAt,
