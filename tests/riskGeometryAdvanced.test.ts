@@ -75,6 +75,9 @@ test('Phase 5 Advanced Risk Engine: computes structural SL/T1-T2-T3, ATR stop bu
       maxConcurrentSignals: 4,
       requireStructuralTargets: false,
     },
+    feeBpsPerSide: 5,
+    spreadBps: 2,
+    slippageBps: 3,
     nowMs,
   });
 
@@ -85,7 +88,8 @@ test('Phase 5 Advanced Risk Engine: computes structural SL/T1-T2-T3, ATR stop bu
   assert.equal(plan.targets.length, 3);
   assert.ok(plan.targets[0].price < plan.targets[1].price && plan.targets[1].price < plan.targets[2].price);
   assert.ok(plan.positionSizing !== null && plan.positionSizing !== undefined);
-  assert.equal(plan.positionSizing.riskAmountUsdt, 100);
+  assert.ok(plan.positionSizing.riskAmountUsdt <= 100 && plan.positionSizing.riskAmountUsdt >= 99.9);
+  assert.equal(plan.positionSizing.costInputsComplete, true);
   assert.ok(plan.positionSizing.recommendedBaseQty > 0);
   assert.equal(plan.positionSizing.withinExposureCap, true);
 });

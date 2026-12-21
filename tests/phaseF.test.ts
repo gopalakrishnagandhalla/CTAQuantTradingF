@@ -287,6 +287,9 @@ test('Phase F Risk Engine: valid LONG plan constructs ordered Entry Zone, SL, an
       maxStopDistancePct: 5.0,
       signalExpiryMinutes: 240,
     },
+    feeBpsPerSide: 5,
+    spreadBps: 2,
+    slippageBps: 3,
     nowMs,
   });
 
@@ -334,6 +337,9 @@ test('Phase F Risk Engine: valid SHORT plan enforces strict descending target or
       maxStopDistancePct: 5.0,
       signalExpiryMinutes: 180,
     },
+    feeBpsPerSide: 5,
+    spreadBps: 2,
+    slippageBps: 3,
     nowMs,
   });
 
@@ -366,6 +372,9 @@ test('Phase F Risk Engine: fails closed on chased entry deviation, excessive sto
     structure,
     currentMarketPrice: technical.latestClose * 1.018, // 1.8% away
     riskConfig: { maxEntryDeviationPct: 0.75, maxStopDistancePct: 5.0, minRiskReward: 3 },
+    feeBpsPerSide: 5,
+    spreadBps: 2,
+    slippageBps: 3,
     nowMs,
   });
   assert.equal(chased.status, 'FAIL');
@@ -379,6 +388,9 @@ test('Phase F Risk Engine: fails closed on chased entry deviation, excessive sto
     structure,
     currentMarketPrice: technical.latestClose,
     riskConfig: { maxEntryDeviationPct: 0.75, maxStopDistancePct: 0.5, minRiskReward: 3 },
+    feeBpsPerSide: 5,
+    spreadBps: 2,
+    slippageBps: 3,
     nowMs,
   });
   assert.equal(wideStop.status, 'FAIL');
@@ -409,6 +421,9 @@ test('Phase F Risk Engine: fails closed on chased entry deviation, excessive sto
     technical,
     structure,
     currentMarketPrice: technical.latestClose,
+    feeBpsPerSide: 5,
+    spreadBps: 2,
+    slippageBps: 3,
     nowMs,
   });
   assert.equal(goodPlan.status, 'PASS');

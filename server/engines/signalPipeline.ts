@@ -58,7 +58,11 @@ import {
 } from './marketRegime.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
 import { buildCanonicalInstrumentMapping } from './normalization.ts';
-import { buildMultiTargetRiskPlan } from './riskGeometryEngine.ts';
+import {
+  buildMultiTargetRiskPlan,
+  DEFAULT_TAKER_FEE_BPS_PER_SIDE,
+  derivePerSideSlippageFromMidQuote,
+} from './riskGeometryEngine.ts';
 import { buildResearchSetup } from './riskSetup.ts';
 import { detectEarlySetupLayer, evaluateSignalStrategy } from './signalStrategy.ts';
 import {
@@ -572,6 +576,11 @@ export function evaluateCandidatePipelineFromSnapshot(
     currentMarketPrice: liquidity.midPrice,
     riskConfig: rk,
     activeSignals,
+    candidateAssetId: input.candidate.canonicalAssetId,
+    feeBpsPerSide: DEFAULT_TAKER_FEE_BPS_PER_SIDE,
+    spreadBps: liquidity.spreadBps,
+    slippageBps: derivePerSideSlippageFromMidQuote(liquidity.spreadBps, liquidity.estimatedSlippageBps),
+    contract: chosenSnap?.contract ?? null,
     nowMs,
   });
 

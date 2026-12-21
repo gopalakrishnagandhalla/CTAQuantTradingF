@@ -2052,6 +2052,14 @@ export interface PositionSizingPlan {
   requiredMarginUsdt?: number;
   maxLeverage?: number;
   estimatedExecutionCostUsdt?: number;
+  estimatedPriceLossUsdt?: number;
+  totalEstimatedStopRiskUsdt?: number;
+  sizingStatus?: 'PASS' | 'FAIL' | 'BLOCKED';
+  costInputsComplete?: boolean;
+  feeBpsPerSide?: number | null;
+  spreadBps?: number | null;
+  slippageBps?: number | null;
+  roundTripCostBps?: number | null;
   estimatedLiquidationPrice?: number | null;
   liquidationBufferPct?: number | null;
   liquidationBufferOk?: boolean;

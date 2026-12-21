@@ -22,6 +22,39 @@ import {
   validateRiskGeometryAndReward,
 } from './riskSetup.ts';
 
+/**
+ * Documented repository-wide taker fee assumption (5 bps per side) reused from
+ * executionSimulator.ts, researchStore.ts, and api.ts. Not an exchange-API fee query.
+ */
+export const DEFAULT_TAKER_FEE_BPS_PER_SIDE = 5;
+
+/**
+ * Converts order-book slippage-vs-mid (as returned by evaluateLiquidityAndSlippage)
+ * into per-side market impact beyond the top-of-book quote so spread is never double-counted.
+ *
+ * liquidity.spreadBps = (bestAsk - bestBid) / mid * 10_000 (full round-trip spread)
+ * liquidity.estimatedSlippageBps = |vwap - mid| / mid * 10_000 (includes half-spread on entry)
+ * => per-side depth impact beyond best bid/ask = max(0, estimatedSlippageBps - spreadBps / 2)
+ */
+export function derivePerSideSlippageFromMidQuote(
+  spreadBps: number | null | undefined,
+  slippageVsMidBps: number | null | undefined
+): number | null {
+  if (
+    spreadBps === null ||
+    spreadBps === undefined ||
+    !Number.isFinite(spreadBps) ||
+    spreadBps < 0 ||
+    slippageVsMidBps === null ||
+    slippageVsMidBps === undefined ||
+    !Number.isFinite(slippageVsMidBps) ||
+    slippageVsMidBps < 0
+  ) {
+    return null;
+  }
+  return Math.max(0, slippageVsMidBps - spreadBps / 2);
+}
+
 export interface MultiTargetRiskPlanInput {
   direction: CandidateDirection;
   technical: TechnicalAnalysisResult | null;
@@ -32,6 +65,26 @@ export interface MultiTargetRiskPlanInput {
   currentMarketPrice?: number | null;
   riskConfig?: Partial<AutoSignalRiskConfig>;
   activeSignals?: PublishedResearchSignal[];
+  candidateAssetId?: string;
+  /** Per-side fee in bps (round-trip = feeBpsPerSide * 2). Missing/null fails closed. */
+  feeBpsPerSide?: number | null;
+  /** Full bid-ask spread in bps (= round-trip spread cost). Missing/null fails closed. */
+  spreadBps?: number | null;
+  /** Per-side slippage beyond top-of-book in bps (round-trip = slippageBps * 2). Missing/null fails closed. */
+  slippageBps?: number | null;
+  maxLeverage?: number;
+  availableMarginUsdt?: number;
+  maxGrossNotionalPct?: number;
+  maintenanceMarginRate?: number;
+  minLiquidationBufferPct?: number;
+  contract?: {
+    contractMultiplier?: number | null;
+    quantityStep?: number | null;
+    minOrderQty?: number | null;
+    maxOrderQty?: number | null;
+    minNotional?: number | null;
+  } | null;
+  autoResizeToCaps?: boolean;
   nowMs?: number;
 }
 
@@ -283,9 +336,9 @@ export function computePositionSizing(params: {
   maxGrossNotionalPct?: number;
   maxLeverage?: number;
   availableMarginUsdt?: number;
-  feeBpsPerSide?: number;
-  spreadBps?: number;
-  slippageBps?: number;
+  feeBpsPerSide?: number | null;
+  spreadBps?: number | null;
+  slippageBps?: number | null;
   maintenanceMarginRate?: number;
   minLiquidationBufferPct?: number;
   contract?: {
@@ -304,15 +357,27 @@ export function computePositionSizing(params: {
   const riskPerTradePct = params.riskPerTradePct ?? def.riskPerTradePct ?? 1.0;
   const maxPortfolioExposurePct = params.maxPortfolioExposurePct ?? def.maxPortfolioExposurePct ?? 5.0;
   const maxConcurrentSignals = params.maxConcurrentSignals ?? def.maxConcurrentSignals ?? 5;
-  const maxLeverage =
-    Number.isFinite(params.maxLeverage) && (params.maxLeverage ?? 0) > 0 ? (params.maxLeverage as number) : 5;
-  const availableMarginUsdt =
-    Number.isFinite(params.availableMarginUsdt) && (params.availableMarginUsdt ?? 0) >= 0
-      ? (params.availableMarginUsdt as number)
-      : accountCapitalUsdt;
-  const feeBpsPerSide = Math.max(0, Number.isFinite(params.feeBpsPerSide) ? (params.feeBpsPerSide as number) : 5);
-  const spreadBps = Math.max(0, Number.isFinite(params.spreadBps) ? (params.spreadBps as number) : 2);
-  const slippageBps = Math.max(0, Number.isFinite(params.slippageBps) ? (params.slippageBps as number) : 3);
+  const rawMaxLeverage = params.maxLeverage;
+  const maxLeverage = rawMaxLeverage === undefined ? 5 : rawMaxLeverage;
+  const rawAvailableMargin = params.availableMarginUsdt;
+  const availableMarginUsdt = rawAvailableMargin === undefined ? accountCapitalUsdt : rawAvailableMargin;
+
+  const isValidCostBps = (v: number | null | undefined): v is number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0;
+
+  const feeValid = isValidCostBps(params.feeBpsPerSide);
+  const spreadValid = isValidCostBps(params.spreadBps);
+  const slippageValid = isValidCostBps(params.slippageBps);
+  const costInputsComplete = feeValid && spreadValid && slippageValid;
+
+  const feeBpsPerSide: number | null = feeValid ? (params.feeBpsPerSide as number) : null;
+  const spreadBps: number | null = spreadValid ? (params.spreadBps as number) : null;
+  const slippageBps: number | null = slippageValid ? (params.slippageBps as number) : null;
+  const roundTripCostBps: number | null =
+    feeBpsPerSide !== null && spreadBps !== null && slippageBps !== null
+      ? feeBpsPerSide * 2 + spreadBps + slippageBps * 2
+      : null;
+
   const maintenanceMarginRate = Math.max(
     0.004,
     Math.min(0.1, Number.isFinite(params.maintenanceMarginRate) ? (params.maintenanceMarginRate as number) : 0.005)
@@ -329,25 +394,58 @@ export function computePositionSizing(params: {
       : 1;
   const qtyStep = params.contract?.quantityStep ?? null;
 
-  const blockingReasons: string[] = [];
+  const inputBlockingReasons: string[] = [];
   if (!Number.isFinite(params.entryPrice) || params.entryPrice <= 0) {
-    blockingReasons.push('entryPrice must be a finite positive number');
+    inputBlockingReasons.push('entryPrice must be a finite positive number');
   }
   if (!Number.isFinite(params.stopLossPrice) || params.stopLossPrice <= 0) {
-    blockingReasons.push('stopLossPrice must be a finite positive number');
+    inputBlockingReasons.push('stopLossPrice must be a finite positive number');
   }
   if (
     Number.isFinite(params.entryPrice) &&
     Number.isFinite(params.stopLossPrice) &&
     Math.abs(params.entryPrice - params.stopLossPrice) <= 0
   ) {
-    blockingReasons.push('stopLossPrice must differ from entryPrice');
+    inputBlockingReasons.push('stopLossPrice must differ from entryPrice');
+  }
+  if (
+    Number.isFinite(params.entryPrice) &&
+    Number.isFinite(params.stopLossPrice) &&
+    params.entryPrice > 0 &&
+    params.stopLossPrice > 0
+  ) {
+    if (params.direction === 'LONG' && params.stopLossPrice >= params.entryPrice) {
+      inputBlockingReasons.push('LONG stopLossPrice must be strictly below entryPrice');
+    } else if (params.direction === 'SHORT' && params.stopLossPrice <= params.entryPrice) {
+      inputBlockingReasons.push('SHORT stopLossPrice must be strictly above entryPrice');
+    }
   }
   if (!Number.isFinite(accountCapitalUsdt) || accountCapitalUsdt <= 0) {
-    blockingReasons.push('accountCapitalUsdt must be a finite positive number');
+    inputBlockingReasons.push('accountCapitalUsdt must be a finite positive number');
   }
   if (!Number.isFinite(riskPerTradePct) || riskPerTradePct <= 0 || riskPerTradePct > 10) {
-    blockingReasons.push('riskPerTradePct must be between 0% and 10%');
+    inputBlockingReasons.push('riskPerTradePct must be between 0% and 10%');
+  }
+  if (!Number.isFinite(maxLeverage) || maxLeverage <= 0) {
+    inputBlockingReasons.push('maxLeverage must be a finite positive number');
+  }
+  if (!Number.isFinite(availableMarginUsdt) || availableMarginUsdt < 0) {
+    inputBlockingReasons.push('availableMarginUsdt must be a finite non-negative number');
+  }
+  if (!feeValid) {
+    inputBlockingReasons.push(
+      'Missing or invalid execution cost input: feeBpsPerSide must be a finite non-negative number'
+    );
+  }
+  if (!spreadValid) {
+    inputBlockingReasons.push(
+      'Missing or invalid execution cost input: spreadBps (round-trip) must be a finite non-negative number'
+    );
+  }
+  if (!slippageValid) {
+    inputBlockingReasons.push(
+      'Missing or invalid execution cost input: slippageBps (per-side beyond top-of-book) must be a finite non-negative number'
+    );
   }
 
   const exposure = evaluatePortfolioExposure({
@@ -361,7 +459,7 @@ export function computePositionSizing(params: {
     candidateDirection: params.direction,
   });
 
-  if (blockingReasons.length > 0) {
+  if (inputBlockingReasons.length > 0 || roundTripCostBps === null) {
     return {
       accountCapitalUsdt: Number.isFinite(accountCapitalUsdt) ? Number(accountCapitalUsdt.toFixed(2)) : 0,
       riskPerTradePct: Number.isFinite(riskPerTradePct) ? Number(riskPerTradePct.toFixed(3)) : 0,
@@ -376,8 +474,16 @@ export function computePositionSizing(params: {
       maxConcurrentSignals,
       availableMarginUsdt: Number.isFinite(availableMarginUsdt) ? Number(availableMarginUsdt.toFixed(2)) : 0,
       requiredMarginUsdt: 0,
-      maxLeverage,
+      maxLeverage: Number.isFinite(maxLeverage) ? maxLeverage : 0,
       estimatedExecutionCostUsdt: 0,
+      estimatedPriceLossUsdt: 0,
+      totalEstimatedStopRiskUsdt: 0,
+      sizingStatus: 'BLOCKED',
+      costInputsComplete,
+      feeBpsPerSide,
+      spreadBps,
+      slippageBps,
+      roundTripCostBps,
       estimatedLiquidationPrice: null,
       liquidationBufferPct: null,
       liquidationBufferOk: false,
@@ -385,17 +491,13 @@ export function computePositionSizing(params: {
       roundedQtyStep: qtyStep,
       resizedByCap: false,
       resizeFactor: 0,
-      blockingReasons,
+      blockingReasons: inputBlockingReasons,
     };
   }
 
+  const blockingReasons: string[] = [];
   const priceRiskFraction = Math.abs(params.entryPrice - params.stopLossPrice) / params.entryPrice;
-  // Round-trip cost fraction applied strictly as an additional per-unit loss budget item (when caller supplies explicit costs)
-  const hasExplicitCostInputs =
-    params.feeBpsPerSide !== undefined || params.spreadBps !== undefined || params.slippageBps !== undefined;
-  const roundTripCostFraction = hasExplicitCostInputs
-    ? (feeBpsPerSide * 2 + spreadBps + slippageBps * 2) / 10_000
-    : 0;
+  const roundTripCostFraction = roundTripCostBps / 10_000;
   const effectiveRiskFraction = priceRiskFraction + roundTripCostFraction;
 
   const targetRiskAmountUsdt = accountCapitalUsdt * (riskPerTradePct / 100);
@@ -403,6 +505,13 @@ export function computePositionSizing(params: {
 
   let resizedByCap = false;
   const initialPositionUsdt = rawPositionUsdt;
+
+  // Enforce concurrent signal cap up front so it cannot be bypassed by sizing math
+  if (exposure.activeSignalsCount >= maxConcurrentSignals) {
+    blockingReasons.push(
+      `Concurrent active signals (${exposure.activeSignalsCount}) reached maximum portfolio limit (${maxConcurrentSignals})`
+    );
+  }
 
   // Cap by maxLeverage and availableMarginUsdt
   const maxNotionalByLeverage = accountCapitalUsdt * maxLeverage;
@@ -420,9 +529,10 @@ export function computePositionSizing(params: {
     }
   }
 
-  // Optional resize for portfolio risk cap when autoResizeToCaps=true
+  // Optional resize for portfolio/cluster risk cap when autoResizeToCaps=true
   if (
     params.autoResizeToCaps &&
+    exposure.activeSignalsCount < maxConcurrentSignals &&
     exposure.recommendedResizeFactor !== undefined &&
     exposure.recommendedResizeFactor < 1
   ) {
@@ -430,12 +540,12 @@ export function computePositionSizing(params: {
     resizedByCap = true;
   }
 
-  // Convert to base quantity accounting for contract multiplier & step rounding
+  // Convert to base quantity accounting for contract multiplier & floor step rounding so risk never exceeds budget
   let recommendedBaseQty = rawPositionUsdt / (params.entryPrice * contractMultiplier);
   if (qtyStep && qtyStep > 0) {
     recommendedBaseQty = roundDownToStep(recommendedBaseQty, qtyStep);
   } else {
-    recommendedBaseQty = Number(recommendedBaseQty.toFixed(6));
+    recommendedBaseQty = roundDownToStep(recommendedBaseQty, 1e-6);
   }
 
   if (params.contract?.maxOrderQty && recommendedBaseQty > params.contract.maxOrderQty) {
@@ -450,6 +560,9 @@ export function computePositionSizing(params: {
   }
 
   const recommendedPositionUsdt = recommendedBaseQty * params.entryPrice * contractMultiplier;
+  if (recommendedBaseQty <= 0 || recommendedPositionUsdt <= 0) {
+    blockingReasons.push('Sized position quantity rounded to zero or portfolio budget is exhausted');
+  }
   if (params.contract?.minOrderQty && recommendedBaseQty < params.contract.minOrderQty) {
     blockingReasons.push(
       `Rounded quantity (${recommendedBaseQty}) is below exchange minOrderQty (${params.contract.minOrderQty})`
@@ -497,22 +610,39 @@ export function computePositionSizing(params: {
     }
   }
 
-  const estimatedExecutionCostUsdt = recommendedPositionUsdt * ((feeBpsPerSide * 2 + spreadBps + slippageBps * 2) / 10_000);
+  const estimatedPriceLossUsdt = recommendedPositionUsdt * priceRiskFraction;
+  const estimatedExecutionCostUsdt = recommendedPositionUsdt * roundTripCostFraction;
+  const totalEstimatedStopRiskUsdt = estimatedPriceLossUsdt + estimatedExecutionCostUsdt;
+
+  if (totalEstimatedStopRiskUsdt > targetRiskAmountUsdt + 1e-6) {
+    blockingReasons.push(
+      `Estimated total stop-loss loss ($${totalEstimatedStopRiskUsdt.toFixed(2)}) exceeds risk budget ($${targetRiskAmountUsdt.toFixed(2)})`
+    );
+  }
+
   const effectiveRiskPct =
-    initialPositionUsdt > 0 ? riskPerTradePct * (recommendedPositionUsdt / initialPositionUsdt) : riskPerTradePct;
+    accountCapitalUsdt > 0 ? (totalEstimatedStopRiskUsdt / accountCapitalUsdt) * 100 : 0;
   const portfolioExposureAfterPct = Number(
-    (exposure.currentRiskExposurePct + (resizedByCap ? effectiveRiskPct : riskPerTradePct)).toFixed(3)
+    (exposure.currentRiskExposurePct + effectiveRiskPct).toFixed(3)
   );
+  if (portfolioExposureAfterPct > maxPortfolioExposurePct + 1e-6) {
+    blockingReasons.push(
+      `Portfolio risk exposure after trade (${portfolioExposureAfterPct.toFixed(3)}%) exceeds max (${maxPortfolioExposurePct.toFixed(2)}%)`
+    );
+  }
+
   const withinExposureCap =
     exposure.activeSignalsCount < maxConcurrentSignals &&
     portfolioExposureAfterPct <= maxPortfolioExposurePct + 1e-6 &&
     effectiveLeverage <= maxLeverage + 1e-6 &&
+    totalEstimatedStopRiskUsdt <= targetRiskAmountUsdt + 1e-6 &&
+    recommendedBaseQty > 0 &&
     blockingReasons.length === 0;
 
   return {
     accountCapitalUsdt: Number(accountCapitalUsdt.toFixed(2)),
     riskPerTradePct: Number(riskPerTradePct.toFixed(3)),
-    riskAmountUsdt: Number((resizedByCap ? recommendedPositionUsdt * effectiveRiskFraction : targetRiskAmountUsdt).toFixed(2)),
+    riskAmountUsdt: Number(totalEstimatedStopRiskUsdt.toFixed(2)),
     recommendedPositionUsdt: Number(recommendedPositionUsdt.toFixed(2)),
     recommendedBaseQty,
     effectiveLeverage: Number(effectiveLeverage.toFixed(3)),
@@ -525,6 +655,14 @@ export function computePositionSizing(params: {
     requiredMarginUsdt: Number(requiredMarginUsdt.toFixed(2)),
     maxLeverage,
     estimatedExecutionCostUsdt: Number(estimatedExecutionCostUsdt.toFixed(2)),
+    estimatedPriceLossUsdt: Number(estimatedPriceLossUsdt.toFixed(2)),
+    totalEstimatedStopRiskUsdt: Number(totalEstimatedStopRiskUsdt.toFixed(2)),
+    sizingStatus: withinExposureCap ? 'PASS' : 'FAIL',
+    costInputsComplete: true,
+    feeBpsPerSide,
+    spreadBps,
+    slippageBps,
+    roundTripCostBps: Number(roundTripCostBps.toFixed(4)),
     estimatedLiquidationPrice:
       estimatedLiquidationPrice !== null ? Number(estimatedLiquidationPrice.toFixed(6)) : null,
     liquidationBufferPct,
@@ -1255,14 +1393,26 @@ export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): Multi
     });
   }
 
-  // Compute Portfolio Exposure & Position Sizing
+  // Compute Portfolio Exposure & Cost-Aware Position Sizing (forward all available cost, cap, and contract inputs)
   const positionSizing = computePositionSizing({
     entryPrice: referenceEntry,
     stopLossPrice: stopLossReference,
+    direction,
     accountCapitalUsdt: cfg.accountCapitalUsdt,
     riskPerTradePct: cfg.riskPerTradePct,
     maxPortfolioExposurePct: cfg.maxPortfolioExposurePct,
     maxConcurrentSignals: cfg.maxConcurrentSignals,
+    maxGrossNotionalPct: input.maxGrossNotionalPct,
+    maxLeverage: input.maxLeverage,
+    availableMarginUsdt: input.availableMarginUsdt,
+    feeBpsPerSide: input.feeBpsPerSide,
+    spreadBps: input.spreadBps,
+    slippageBps: input.slippageBps,
+    maintenanceMarginRate: input.maintenanceMarginRate,
+    minLiquidationBufferPct: input.minLiquidationBufferPct,
+    contract: input.contract,
+    autoResizeToCaps: input.autoResizeToCaps,
+    candidateAssetId: input.candidateAssetId,
     activeSignals: input.activeSignals,
   });
 
@@ -1412,19 +1562,44 @@ export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): Multi
     }
   );
 
+  const sizingBlockedByInputs =
+    positionSizing.sizingStatus === 'BLOCKED' || positionSizing.costInputsComplete === false;
   const portfolioCapExceeded = !positionSizing.withinExposureCap;
   const valid = validation.valid && !portfolioCapExceeded;
-  const finalStatus: CheckStatus = portfolioCapExceeded && validation.overallStatus === 'PASS' ? 'FAIL' : validation.overallStatus;
+  const finalStatus: CheckStatus =
+    validation.overallStatus === 'FAIL'
+      ? 'FAIL'
+      : sizingBlockedByInputs
+        ? 'BLOCKED'
+        : portfolioCapExceeded && validation.overallStatus === 'PASS'
+          ? 'FAIL'
+          : validation.overallStatus;
   const stopDistancePrice = Number(riskDistance.toFixed(8));
   const stopDistancePct = validation.recomputedStopDistancePct;
   const stopDistanceAtr = Number((riskDistance / atr).toFixed(3));
   const expiresAt = new Date(nowMs + cfg.signalExpiryMinutes * 60_000).toISOString();
 
+  const sizingReasons = positionSizing.blockingReasons ?? [];
   const rejectionReasons = [...(finalStatus === 'FAIL' ? validation.reasons : [])];
-  if (portfolioCapExceeded) {
-    rejectionReasons.push(
-      `Portfolio risk exposure limit reached (${positionSizing.portfolioExposureAfterPct}% > ${positionSizing.maxPortfolioExposurePct}% or ${positionSizing.activeSignalsCount}/${positionSizing.maxConcurrentSignals} signals).`
-    );
+  const blockingReasons = [...(finalStatus === 'BLOCKED' ? validation.reasons : [])];
+  if (sizingBlockedByInputs) {
+    const reasons =
+      sizingReasons.length > 0
+        ? sizingReasons
+        : ['Position sizing incomplete: missing or invalid execution cost inputs.'];
+    if (finalStatus === 'BLOCKED') {
+      blockingReasons.push(...reasons);
+    } else {
+      rejectionReasons.push(...reasons);
+    }
+  } else if (portfolioCapExceeded) {
+    if (sizingReasons.length > 0) {
+      rejectionReasons.push(...sizingReasons);
+    } else {
+      rejectionReasons.push(
+        `Portfolio risk exposure limit reached (${positionSizing.portfolioExposureAfterPct}% > ${positionSizing.maxPortfolioExposurePct}% or ${positionSizing.activeSignalsCount}/${positionSizing.maxConcurrentSignals} signals).`
+      );
+    }
   }
 
   const rationale: string[] = valid
@@ -1432,7 +1607,7 @@ export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): Multi
         `${direction} reference entry ${referenceEntry} inside bounded zone [${entryZoneLow} – ${entryZoneHigh}] (deviation ${validation.recomputedEntryDeviationPct?.toFixed(3)}% <= ${cfg.maxEntryDeviationPct}%).`,
         `Liquidity-aware invalidation (${invalidationRef}) + ${atrBufferMult} ATR buffer -> SL ${stopLossReference} (${stopDistancePct?.toFixed(2)}% / ${stopDistanceAtr.toFixed(2)} ATR <= ${cfg.maxStopDistancePct}%).`,
         `Structural 3-target ladder: T1=${targets[0].price} (${targets[0].rrMultiple.toFixed(2)}R), T2=${targets[1].price} (${targets[1].rrMultiple.toFixed(2)}R), T3=${targets[2].price} (${targets[2].rrMultiple.toFixed(2)}R >= 1:${reqRr}).`,
-        `Position sizing: risk ${positionSizing.riskPerTradePct}% ($${positionSizing.riskAmountUsdt}) -> notional $${positionSizing.recommendedPositionUsdt} (${positionSizing.effectiveLeverage.toFixed(2)}x cap).`,
+        `Position sizing: budget ${positionSizing.riskPerTradePct}%, est. total stop loss $${positionSizing.totalEstimatedStopRiskUsdt ?? positionSizing.riskAmountUsdt} (incl. $${positionSizing.estimatedExecutionCostUsdt ?? 0} RT cost) -> notional $${positionSizing.recommendedPositionUsdt} (${positionSizing.effectiveLeverage.toFixed(2)}x lev).`,
       ]
     : [];
 
@@ -1478,7 +1653,7 @@ export function buildMultiTargetRiskPlan(input: MultiTargetRiskPlanInput): Multi
     rationale,
     invalidationConditions,
     rejectionReasons: finalStatus === 'FAIL' ? rejectionReasons : [],
-    blockingReasons: finalStatus === 'BLOCKED' ? validation.reasons : [],
+    blockingReasons: finalStatus === 'BLOCKED' ? blockingReasons : [],
     evaluatedAt,
     signal_approved: false,
     execution_enabled: false,

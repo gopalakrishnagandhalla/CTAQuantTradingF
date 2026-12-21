@@ -48,7 +48,11 @@ import {
 } from '../engines/candidateDiscovery.ts';
 import { evaluateEntryPrecision } from '../engines/entryPrecision.ts';
 import { evaluateMarketRegime } from '../engines/marketRegime.ts';
-import { buildMultiTargetRiskPlan } from '../engines/riskGeometryEngine.ts';
+import {
+  buildMultiTargetRiskPlan,
+  DEFAULT_TAKER_FEE_BPS_PER_SIDE,
+  derivePerSideSlippageFromMidQuote,
+} from '../engines/riskGeometryEngine.ts';
 import {
   getLatestLifecycleMonitorRun,
   getLifecycleMonitorHistory,
@@ -1553,6 +1557,14 @@ export function createApiRouter(): Router {
         currentMarketPrice: report.liquidity.midPrice,
         riskConfig: riskOverrides,
         activeSignals: listPublishedSignals({ activeOnly: true, limit: 50 }).signals,
+        candidateAssetId: report.canonicalAssetId ?? undefined,
+        feeBpsPerSide: DEFAULT_TAKER_FEE_BPS_PER_SIDE,
+        spreadBps: report.liquidity.spreadBps,
+        slippageBps: derivePerSideSlippageFromMidQuote(
+          report.liquidity.spreadBps,
+          report.liquidity.estimatedSlippageBps
+        ),
+        contract: report.marketData.contract ?? null,
       });
 
       const entryPrecision =

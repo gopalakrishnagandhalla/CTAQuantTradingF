@@ -190,6 +190,9 @@ test('Phase 2B Risk Engine: validates finite inputs, enforces leverage/margin/li
     riskPerTradePct: 2.0,
     maxLeverage: 2,
     availableMarginUsdt: 8_000,
+    feeBpsPerSide: 5,
+    spreadBps: 2,
+    slippageBps: 3,
     autoResizeToCaps: true,
     contract: { contractMultiplier: 1, quantityStep: 0.1, minOrderQty: 0.1, minNotional: 10 },
   });

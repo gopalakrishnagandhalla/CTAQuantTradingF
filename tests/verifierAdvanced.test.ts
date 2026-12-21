@@ -216,6 +216,9 @@ test('Phase 6 Independent Verifier: recomputes indicators, contract identity, re
       maxStopDistancePct: 12.0,
       requireStructuralTargets: false,
     },
+    feeBpsPerSide: 5,
+    spreadBps: 2,
+    slippageBps: 3,
     nowMs,
   });
 
