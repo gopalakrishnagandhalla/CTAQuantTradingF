@@ -5,8 +5,10 @@ import type {
   AutomatedPipelineRunResult,
   AutoSignalConfig,
   BestVenueSelectionResult,
+  BtcDependencyResult,
   CandidateDirection,
   CheckStatus,
+  CorrelationFilterResult,
   ExchangeId,
   FundingSnapshot,
   OhlcvCandle,
@@ -20,10 +22,12 @@ import type {
   ProfileScanMetrics,
   ProfileScanMetricsMap,
   RegimePolicyMode,
+  ReversalIntelligenceResult,
   ScannerProfileKey,
   ScanProfileMode,
   SkippedCandidateRecord,
 } from '../../src/types/market.ts';
+import { TIMEFRAME_MS } from '../../src/types/market.ts';
 import {
   fetchCandlesForExchange,
   fetchVenueExecutionSnapshot,
@@ -41,6 +45,7 @@ import {
 } from '../storage/signalPublicationStore.ts';
 import { runAutomatedCandidateDiscovery, type DiscoveryRunOverrides } from './candidateDiscovery.ts';
 import { evaluateConfluence } from './confluence.ts';
+import { evaluatePortfolioCorrelation } from './correlationFilter.ts';
 import { validateMarketDataQuality } from './dataQuality.ts';
 import { evaluateEntryPrecision } from './entryPrecision.ts';
 import { evaluateFundingConfirmation } from './funding.ts';
@@ -51,11 +56,13 @@ import {
   smcConfigToLiquidityIntelConfig,
 } from './liquidity.ts';
 import {
+  computeBtcDependency,
   evaluateHierarchicalMarketRegime,
   evaluateMarketRegime,
   isDirectionAllowedInHierarchicalRegime,
   isDirectionAllowedInRegime,
 } from './marketRegime.ts';
+import { evaluateReversalIntelligence } from './reversalIntelligence.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
 import { buildCanonicalInstrumentMapping } from './normalization.ts';
 import {
@@ -94,6 +101,8 @@ export interface CandidatePipelineSnapshotInput {
   error4h?: string | null;
   regimePolicy?: RegimePolicyMode;
   venueSnapshots: VenueSnapshotInput[];
+  activeAssetCandles?: Map<string, OhlcvCandle[]>;
+  btcCandles?: OhlcvCandle[];
   config?: AutoSignalConfig;
   nowMs?: number;
 }
@@ -449,7 +458,13 @@ export function evaluateCandidatePipelineFromSnapshot(
     longMaxExclusive: config.strategy.rsiLongMaxExclusive,
     shortMinExclusive: config.strategy.rsiShortMinExclusive,
   };
-  const initialConfluence = evaluateConfluence(technical, structure, initialDirectionHint, rsiThresholds);
+  const initialConfluence = evaluateConfluence(
+    technical,
+    structure,
+    initialDirectionHint,
+    rsiThresholds,
+    validClosedCandles
+  );
 
   // Stage 3: Phase B 10-Condition Explainable Strategy Evaluation (blocked if unsuitable market regime)
   const strategyEvaluation = evaluateSignalStrategy({
@@ -510,7 +525,7 @@ export function evaluateCandidatePipelineFromSnapshot(
   const confluence =
     resolvedDirection === initialDirectionHint
       ? initialConfluence
-      : evaluateConfluence(technical, structure, resolvedDirection, rsiThresholds);
+      : evaluateConfluence(technical, structure, resolvedDirection, rsiThresholds, validClosedCandles);
 
   // Stage 4: Phase C Multi-Exchange Preferred Venue Selection (runs whenever direction is LONG or SHORT)
   let bestVenue: BestVenueSelectionResult | null = null;
@@ -567,6 +582,42 @@ export function evaluateCandidatePipelineFromSnapshot(
   });
 
   const activeSignals = listPublishedSignals({ activeOnly: true, nowMs }).signals;
+  const correlation: CorrelationFilterResult | undefined =
+    resolvedDirection === 'LONG' || resolvedDirection === 'SHORT'
+      ? evaluatePortfolioCorrelation({
+          candidateAsset: input.candidate.canonicalAssetId,
+          candidateDirection: resolvedDirection,
+          candidateCandles: validClosedCandles,
+          activeSignals,
+          activeAssetCandles: input.activeAssetCandles ?? new Map<string, OhlcvCandle[]>(),
+          maxStaleMs: TIMEFRAME_MS[input.timeframe] * 3,
+          nowMs,
+        })
+      : undefined;
+
+  const btcDependency: BtcDependencyResult | undefined =
+    input.btcCandles && input.btcCandles.length > 0
+      ? computeBtcDependency({
+          assetId: input.candidate.canonicalAssetId,
+          assetCandles: validClosedCandles,
+          btcCandles: input.btcCandles,
+          candidateDirection: resolvedDirection,
+          timeframe: input.timeframe,
+          nowMs,
+        })
+      : undefined;
+
+  const reversalIntelligence: ReversalIntelligenceResult | undefined = dataQuality.passed
+    ? evaluateReversalIntelligence({
+        closedCandles: validClosedCandles,
+        technical,
+        structure,
+        timeframe: input.timeframe,
+        candidateDirection: resolvedDirection !== 'NONE' ? resolvedDirection : undefined,
+        nowMs,
+      })
+    : undefined;
+
   const riskPlan = buildMultiTargetRiskPlan({
     direction: resolvedDirection,
     technical,
@@ -833,6 +884,11 @@ export function evaluateCandidatePipelineFromSnapshot(
   if (resolvedDirection !== 'NONE' && liquidityIntelligence.zoneValidation.status === 'FAIL') {
     rejectionReasons.push(...liquidityIntelligence.zoneValidation.notes);
   }
+  if (correlation && correlation.status === 'BLOCKED') {
+    blockingReasons.push(...correlation.reasons);
+  } else if (correlation && correlation.status === 'FAIL') {
+    rejectionReasons.push(...correlation.reasons);
+  }
   if (verification.overallStatus === 'BLOCKED') blockingReasons.push(...verification.rejectionReasons);
   if (verification.overallStatus === 'FAIL') rejectionReasons.push(...verification.rejectionReasons);
 
@@ -854,6 +910,7 @@ export function evaluateCandidatePipelineFromSnapshot(
     !earlySetup.failedBreakoutDetected &&
     !earlySetup.failedRetestDetected &&
     (!mtfLiquidity || mtfLiquidity.status !== 'FAIL') &&
+    (!correlation || correlation.allowed) &&
     confluenceCheckStatus === 'PASS' &&
     mtf.checkStatus === 'PASS' &&
     venueSelectionStatus === 'PASS' &&
@@ -863,6 +920,7 @@ export function evaluateCandidatePipelineFromSnapshot(
     funding.status === 'PASS' &&
     effectiveSetupStatus === 'PASS' &&
     riskPlan.status === 'PASS' &&
+    verification.instrumentIdentityVerified === true &&
     verification.overallStatus === 'PASS';
 
   let overallOutcome: PipelineCandidateOutcome = 'REJECTED';
@@ -879,6 +937,7 @@ export function evaluateCandidatePipelineFromSnapshot(
         funding.status === 'BLOCKED' ||
         entryPrecision.status === 'BLOCKED' ||
         riskPlan.status === 'BLOCKED' ||
+        correlation?.status === 'BLOCKED' ||
         verification.overallStatus === 'BLOCKED'))
   ) {
     overallOutcome = 'BLOCKED';
@@ -942,6 +1001,9 @@ export function evaluateCandidatePipelineFromSnapshot(
     earlySetup,
     bestVenue,
     riskPlan,
+    correlation,
+    btcDependency,
+    reversalIntelligence,
     verification,
     evaluatedAt,
     signal_approved: false,
@@ -1064,6 +1126,49 @@ export async function runAutomatedSignalPipeline(
   };
   const CONCURRENCY = Math.min(Math.max(effectiveConfig.scanning.evaluationConcurrency ?? 3, 1), 6);
 
+  // Fetch BTC benchmark candles & active published-signal candles once per run for BTC dependency & correlation checks
+  const sharedActiveAssetCandles = new Map<string, OhlcvCandle[]>();
+  const activeForCorr = listPublishedSignals({ activeOnly: true, nowMs: startedMs }).signals;
+  const uniqueActiveAssets = Array.from(
+    new Map(activeForCorr.map((s) => [s.canonicalAssetId.toUpperCase(), s])).values()
+  ).slice(0, 10);
+
+  let sharedBtcCandles: OhlcvCandle[] = [];
+  const btcMapping = mapByCanonical.get('BTC');
+  const btcEx: ExchangeId =
+    btcMapping?.exchanges.okx
+      ? 'okx'
+      : btcMapping?.exchanges.bitget
+        ? 'bitget'
+        : btcMapping?.exchanges.bybit
+          ? 'bybit'
+          : 'binance';
+  const btcSym = btcMapping?.exchanges[btcEx]?.exchangeSymbol ?? 'BTCUSDT';
+  try {
+    const btcRes = await fetchCandlesForExchange(btcEx, btcSym, timeframe, 120);
+    if (btcRes.candles.length > 0) {
+      sharedBtcCandles = btcRes.candles;
+      sharedActiveAssetCandles.set('BTC', btcRes.candles);
+    }
+  } catch {
+    // Non-fatal: BTC dependency & correlation fall back gracefully to UNAVAILABLE/fail-safe cap
+  }
+
+  await Promise.all(
+    uniqueActiveAssets.map(async (sig) => {
+      const asset = sig.canonicalAssetId.toUpperCase();
+      if (sharedActiveAssetCandles.has(asset)) return;
+      try {
+        const res = await fetchCandlesForExchange(sig.preferredExchange, sig.preferredSymbol, timeframe, 80);
+        if (res.candles.length > 0) {
+          sharedActiveAssetCandles.set(asset, res.candles);
+        }
+      } catch {
+        // Leave absent so correlationFilter tracks MISSING_CANDLES honestly
+      }
+    })
+  );
+
   const evaluateSingleCandidate = async (
     cand: AutomatedCandidateDescriptor
   ): Promise<AutomatedPipelineCandidateResult> => {
@@ -1096,16 +1201,16 @@ export async function runAutomatedSignalPipeline(
 
     const mapping = mapByCanonical.get(cand.canonicalAssetId) ?? null;
 
-    // Fetch lower & higher MTF OHLCV stacks plus any missing 15m/1h/4h regime TFs cleanly (without duplicating fetches)
+    // Fetch lower & higher MTF OHLCV stacks plus any missing 15m/1h/4h regime TFs cleanly (240 bars for EMA200 support)
     const fetchIfNeeded = (tf: '15m' | '1h' | '4h') => {
       if (tf === timeframe) return Promise.resolve(primaryRes);
       if (tf === stack.lower || tf === stack.higher) return Promise.resolve(null);
-      return fetchCandlesForExchange(analysisExchange, analysisSymbol, tf, 160);
+      return fetchCandlesForExchange(analysisExchange, analysisSymbol, tf, 240);
     };
 
     const [lowerRes, higherRes, extra15mRes, extra1hRes, extra4hRes] = await Promise.all([
-      fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.lower, 160),
-      fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.higher, 160),
+      fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.lower, 240),
+      fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.higher, 240),
       fetchIfNeeded('15m'),
       fetchIfNeeded('1h'),
       fetchIfNeeded('4h'),
@@ -1168,6 +1273,8 @@ export async function runAutomatedSignalPipeline(
       error4h: res4h.error,
       regimePolicy: effectiveConfig.strategy.regimePolicy,
       venueSnapshots,
+      activeAssetCandles: sharedActiveAssetCandles,
+      btcCandles: sharedBtcCandles,
       config: effectiveConfig,
     });
   };

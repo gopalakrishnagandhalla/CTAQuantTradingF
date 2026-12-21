@@ -1,0 +1,1144 @@
+# CTAQuantTradingF — PHASE 2 COMPLETE ENGINEERING UPGRADE
+## Master Repository Audit + Implementation + Integration + Validation
+
+You are acting as a senior quantitative trading systems architect, crypto market microstructure researcher, TypeScript engineer, risk-management specialist, and QA engineer.
+
+Your task is to perform a complete engineering upgrade of the existing repository:
+
+GitHub: https://github.com/gopalakrishnagandhalla/CTAQuantTradingF
+
+The objective is to transform the existing application into a reliable, multi-exchange crypto market intelligence, research, signal-generation, risk-management, backtesting, and paper-trading platform.
+
+This is NOT a request to rebuild the application from scratch.
+
+You must understand the existing architecture, preserve working functionality, repair integration gaps, implement missing capabilities, and validate the complete system.
+
+---
+
+# SECTION 1 — NON-NEGOTIABLE SAFETY RULES
+
+These rules apply throughout the entire task.
+
+1. Keep `signal_approved: false`.
+2. Keep `execution_enabled: false`.
+3. Do not activate real exchange order execution.
+4. Do not place real trades.
+5. Never request, print, expose, or store private exchange API keys or secrets.
+6. Do not increase leverage or risk limits to make signals pass.
+7. Do not weaken validation simply to increase signal frequency.
+8. Do not manufacture market data, order-book depth, exchange fees, funding rates, or historical candles.
+9. Do not use future candles or lookahead information in backtesting.
+10. Do not delete user data, paper-trade history, historical signals, configuration files, or research records.
+11. Do not overwrite existing user changes.
+12. Do not silently change saved runtime configuration.
+13. Never claim that the system is production-ready or profitable based only on successful compilation or a small sample of signals.
+
+The application must remain a research and paper-trading system.
+
+# SECTION 2 — FIRST: FULL REPOSITORY AUDIT
+
+Before modifying any source code, inspect the complete existing repository.
+
+Inspect at least:
+
+- `server/engines/`
+- `server/routes/`
+- `server/storage/`
+- `server/realtime/`
+- `src/components/`
+- `src/pages/`
+- `src/types/`
+- `tests/`
+- `package.json`
+- Existing configuration and data schemas
+- Existing exchange adapters
+- Existing market-data services
+- Existing WebSocket infrastructure
+
+Pay particular attention to the existing engines:
+
+- `signalPipeline.ts`
+- `marketRegime.ts`
+- `riskGeometryEngine.ts`
+- `signalStrategy.ts`
+- `entryPrecision.ts`
+- `liquidity.ts`
+- `confluence.ts`
+- `verifier.ts`
+- `candidateDiscovery.ts`
+- `correlationFilter.ts`
+- `backtest.ts`
+- `executionSimulator.ts`
+- `signalPerformanceEngine.ts`
+- `signalAuditEngine.ts`
+- `signalLifecycleMonitor.ts`
+- `indicators.ts`
+
+Also inspect the current implementations of:
+
+- `AutomatedSignalCenterPage.tsx`
+- `CandlestickChart.tsx`
+- `TradingViewChart.tsx`
+- `SignalReplayDrawer.tsx`
+- Paper trading pages
+- Performance dashboards
+
+### Audit requirements
+
+Identify:
+
+1. Existing features that are already correct.
+2. Existing features that are incomplete.
+3. Existing features that are disconnected from the live pipeline.
+4. Duplicated calculations and contradictory conditions.
+5. Missing data validation and fail-open behavior.
+6. Missing integration between live research signals and backtesting.
+7. Incorrect units, cost calculations, or quantity conversion.
+8. Missing automated tests.
+9. Runtime configuration inconsistencies.
+10. Performance and reliability bottlenecks.
+
+Create a complete audit inventory before editing.
+
+Do not waste time rebuilding existing modules that already work.
+
+# SECTION 3 — PRESERVE THE PHASE 2A STEP 1 FIX
+
+The existing Cost-Aware Risk Sizing implementation must be treated as a protected baseline.
+
+Inspect the current implementation in:
+
+- `server/engines/riskGeometryEngine.ts`
+- `server/engines/signalPipeline.ts`
+- `server/routes/api.ts`
+- `src/types/market.ts`
+- `tests/costAwareRiskSizing.test.ts`
+
+Preserve these capabilities:
+
+- LONG and SHORT directional stop validation.
+- Explicit fee, spread, and slippage inputs.
+- Fail-closed behavior for missing or invalid cost inputs.
+- Round-trip cost calculation.
+- Quantity floor rounding.
+- Post-rounding total stop-risk calculation.
+- Leverage and margin constraints.
+- Portfolio exposure constraints.
+- Cost-aware risk reporting.
+
+Verify the current implementation rather than blindly trusting previous reports.
+
+Important:
+
+`DEFAULT_TAKER_FEE_BPS_PER_SIDE = 5` is a repository convention, not necessarily the actual fee for every exchange account.
+
+Keep assumptions transparent. Support exchange/account-specific fee configuration where reliable information is available. Never invent account-specific fees.
+
+Do not reintroduce the previous zero-cost sizing problem.
+
+# SECTION 4 — PORTFOLIO RISK, CORRELATION AND CONCENTRATION ENGINE
+
+This is a critical upgrade.
+
+Inspect the existing `correlationFilter.ts` and determine whether it is actually used by the live signal pipeline.
+
+### Required capabilities
+
+Implement a reliable portfolio-level risk engine that evaluates:
+
+- Pairwise asset-return correlation.
+- Rolling correlation across relevant timeframes.
+- Same-direction exposure.
+- Opposite-direction exposure.
+- BTC dependency.
+- ETH dependency.
+- Sector or narrative concentration where classifications are verified.
+- Small-cap and micro-cap concentration.
+- Total portfolio stop-loss risk.
+- Total gross notional exposure.
+- Maximum concurrent positions.
+
+### Correlation calculation
+
+Use aligned historical returns, not raw price-level correlation.
+
+Use a documented minimum sample size and a configurable rolling lookback.
+
+Account for:
+
+- Missing observations.
+- Different exchange timestamps.
+- Different candle intervals.
+- Stale market data.
+- Insufficient overlapping returns.
+
+Never interpret insufficient data as proof that two assets are uncorrelated.
+
+### Fail-safe behavior
+
+If correlation data is unavailable:
+
+- Do not automatically treat the candidate as independent.
+- Apply a conservative fallback concentration limit.
+- Explicitly mark correlation status as unavailable.
+- Avoid approving a portfolio that exceeds the configured common-exposure limit.
+
+### Configuration
+
+Provide configurable settings for:
+
+- Maximum correlated positions.
+- Maximum cluster risk.
+- Maximum same-direction small-cap exposure.
+- Maximum portfolio risk.
+- Maximum gross notional.
+- Maximum concurrent signals.
+
+Preserve existing configuration values unless a change is justified and documented.
+
+Do not assume that seven same-direction positions are statistically correlated without calculating their actual returns.
+
+# SECTION 5 — MARKET REGIME AND BTC MARKET DEPENDENCY
+
+Improve the existing market-regime architecture.
+
+Evaluate:
+
+- BTC trend.
+- BTC volatility.
+- BTC market structure.
+- BTC directional strength.
+- ETH market behavior.
+- Altcoin market breadth.
+- Total market risk conditions where data is available.
+- Individual asset regime.
+- Higher-timeframe confirmation.
+
+Support regime categories such as:
+
+- Strong bullish trend.
+- Weak bullish trend.
+- Strong bearish trend.
+- Weak bearish trend.
+- Sideways/ranging market.
+- Volatility expansion.
+- Volatility compression.
+- Transition regime.
+- Uncertain/unclassified regime.
+
+### BTC dependency
+
+For altcoin research signals, estimate whether the asset is behaving independently or is strongly influenced by BTC.
+
+Use verified historical return data.
+
+Do not apply one hardcoded BTC correlation assumption to every asset and timeframe.
+
+### Higher-timeframe data
+
+Inspect the current EMA200 and higher-timeframe calculations.
+
+If an indicator requires 200 candles, make sure sufficient valid historical candles are fetched.
+
+Do not treat missing EMA200, EMA slope, or higher-timeframe confirmation as a successful bullish or bearish condition.
+
+Missing data must remain explicitly unavailable or blocked according to the strategy's requirements.
+
+# SECTION 6 — SIGNAL ENGINE CORRECTNESS
+
+Audit and repair the existing signal-generation stack.
+
+### A. Directional volume confluence
+
+Inspect `confluence.ts`.
+
+Correct any logic where relative volume is automatically assigned the candidate's direction.
+
+Directional volume must be supported by actual candle or trade-flow evidence, as available.
+
+High volume alone does not prove bullish or bearish direction.
+
+A volume event must not simultaneously count as bullish and bearish confirmation unless the evidence genuinely supports a neutral or mixed classification.
+
+### B. EMA and indicator availability
+
+Inspect:
+
+- EMA20
+- EMA50
+- EMA200
+- EMA slope
+- RSI
+- MACD
+- ADX
+- DI
+- ATR
+- Bollinger Bands
+- Relative volume
+
+Missing indicators must not silently pass strategy filters.
+
+### C. Strategy consistency
+
+Review the existing pullback, trend-continuation, breakout, retest, and mean-reversion conditions.
+
+Check for contradictory combinations of:
+
+- RSI thresholds.
+- EMA alignment.
+- MACD alignment.
+- ADX requirements.
+- Market-regime conditions.
+- Entry confirmation.
+
+Do not blindly loosen RSI, ADX, or other thresholds to generate more signals.
+
+Evaluate each strategy independently before combining them.
+
+A strategy must have a clearly documented entry thesis, invalidation condition, and exit model.
+
+### D. Duplicate evidence
+
+Audit duplicate breakout/retest logic and failed-breakout counting.
+
+The same market event must not be counted as multiple independent confirmations.
+
+# SECTION 7 — THREE-STAGE REVERSAL INTELLIGENCE ENGINE
+
+Develop an explainable reversal-detection system.
+
+The system must distinguish early reversal warnings from confirmed reversals and executable research entries.
+
+### Stage 1: Early reversal warning
+
+Evaluate:
+
+- Trend weakening.
+- Momentum divergence.
+- Abnormal volume.
+- Liquidity sweeps.
+- Failed breakouts.
+- Volatility changes.
+- Price rejection around important levels.
+- BTC regime changes.
+
+Output:
+
+`REVERSAL_WARNING`
+
+This is an observation, not a confirmed trade signal.
+
+### Stage 2: Reversal confirmation
+
+Evaluate:
+
+- CHOCH.
+- BOS.
+- Swing structure changes.
+- Candle close confirmation.
+- EMA and momentum changes.
+- Relevant higher-timeframe agreement.
+- Liquidity reclaim or rejection.
+- Follow-through after the initial event.
+
+Output:
+
+`REVERSAL_CONFIRMED`
+
+Do not confirm a reversal from one wick or one indicator alone.
+
+### Stage 3: Entry confirmation
+
+Evaluate:
+
+- Retest.
+- Entry zone.
+- Stop-loss placement.
+- Risk-reward.
+- Spread.
+- Order-book liquidity.
+- Slippage.
+- Portfolio exposure.
+- Market regime compatibility.
+
+Output:
+
+`REVERSAL_ENTRY_QUALIFIED`
+
+Only this stage may enter the existing research-signal qualification process.
+
+### Reversal requirements
+
+- Use closed candles for confirmation.
+- Avoid lookahead bias.
+- Maintain separate LONG and SHORT logic.
+- Support multiple timeframes.
+- Record reasons for every transition.
+- Track false reversal warnings.
+- Record invalidation and expiry.
+- Include replayable historical evidence.
+
+Do not force every market into a reversal classification. Provide `NO_REVERSAL` and `UNCONFIRMED` states.
+
+# SECTION 8 — INSTRUMENT, CONTRACT AND EXCHANGE VALIDATION
+
+Audit the contract normalization and execution-simulation architecture.
+
+Inspect:
+
+- `normalization.ts`
+- Exchange adapters
+- `executionSimulator.ts`
+- Quantity conversion logic
+- `contractMultiplier`
+- `quantityStep`
+- `minOrderQty`
+- `maxOrderQty`
+- `minNotional`
+
+Explicitly distinguish:
+
+- Base quantity.
+- Exchange contract quantity.
+- Contract multiplier.
+- Normalized notional.
+- Exchange-specific quantity units.
+
+Do not multiply contract multipliers twice.
+
+Do not remove existing multipliers without proving the correct unit semantics.
+
+Create exchange-specific regression fixtures for the exchanges currently supported, including OKX contract-value cases.
+
+Validate:
+
+- Correct symbol mapping.
+- Instrument identity.
+- Contract metadata freshness.
+- Minimum quantity.
+- Maximum quantity.
+- Quantity precision.
+- Minimum notional.
+- Correct base-to-contract conversion.
+
+Missing instrument verification must never default to verified.
+
+Correct the existing fail-open `instrumentVerified` behavior.
+
+If instrument identity is uncertain, block signal qualification.
+
+# SECTION 9 — LIQUIDITY AND EXECUTION MODEL
+
+Improve the existing liquidity and venue-selection engines.
+
+Evaluate:
+
+- Spread.
+- Visible order-book depth.
+- Book freshness.
+- VWAP.
+- Slippage.
+- Funding.
+- Market impact.
+- Quantity normalization.
+- Venue quality.
+
+### Important requirements
+
+1. Use real available exchange data.
+2. Handle unavailable data explicitly.
+3. Never claim hidden stop-order visibility.
+4. Do not confuse spread with slippage.
+5. Prevent cost double-counting.
+6. Test long and short execution separately.
+7. Use a configurable and documented probe notional.
+
+Where practical, evaluate liquidity using a notional close to the proposed position size rather than an arbitrary small probe.
+
+If full-size book depth cannot be established, show that limitation.
+
+Review the current liquidity code for:
+
+- Dead conditions.
+- Always-PASS checks.
+- Sweep confirmation based on incomplete future information.
+- Historical/live behavioral differences.
+- Duplicate event counting.
+
+# SECTION 10 — CONFIGURATION AND SCANNER CORRECTNESS
+
+Review:
+
+- `signalConfigStore.ts`
+- `candidateDiscovery.ts`
+- Runtime configuration files.
+- Persisted configuration migrations.
+- Scanner profile selection.
+- Asset quotas.
+- `maxAssetsPerScan`.
+- Exchange selection.
+
+Resolve any discrepancy between:
+
+- Tracked default configuration.
+- Saved runtime configuration.
+- Active scanner configuration.
+- Actual candidate quotas.
+
+A profile should behave according to its documented meaning.
+
+Validate quota totals against `maxAssetsPerScan`.
+
+A deliberately configured quota of zero must remain zero. Do not silently replace it with one.
+
+Do not silently migrate the current saved runtime configuration.
+
+Produce a configuration consistency report and use an explicit, backward-compatible migration if needed.
+
+Also inspect:
+
+- Timeframe conversion for `1d`.
+- Missing or unsupported timeframe handling.
+- MID_CAP and MICRO_CAP performance categorization.
+- Strategy and structural-target configuration drift.
+- Volatility thresholds versus their configuration values.
+
+# SECTION 11 — UNIFIED QUANT BACKTESTING ENGINE
+
+This is one of the highest-priority architectural upgrades.
+
+The existing backtester must evaluate the same strategy and qualification logic used by the live research pipeline.
+
+Do not maintain one set of conditions for live signals and an unrelated set for backtesting.
+
+### Required architecture
+
+Separate reusable, deterministic market-analysis functions from:
+
+- API routes.
+- Live network requests.
+- Persistent storage side effects.
+- UI components.
+- Exchange execution.
+
+Build a reusable research evaluation pipeline that accepts historical market snapshots and produces the same decision outputs as the live pipeline.
+
+Where exact live snapshots are unavailable historically, identify the missing data and label the test as incomplete rather than fabricating it.
+
+### Backtesting features
+
+Support:
+
+- Multiple exchanges where historical data exists.
+- Multiple assets.
+- Multiple strategies.
+- Multiple timeframes.
+- Different market regimes.
+- Long and short positions.
+- Entry confirmation.
+- Stop-loss.
+- Multiple take-profit targets.
+- Partial exits.
+- Trailing-stop rules where supported.
+- Signal expiry.
+- Cooldown.
+- Portfolio exposure.
+- Correlation limits.
+- Execution-cost modelling.
+
+### Realistic execution
+
+Include:
+
+- Entry fees.
+- Exit fees.
+- Spread.
+- Slippage.
+- Funding.
+- Quantity constraints.
+- Contract multiplier.
+- Exchange-specific trading rules when known.
+- Stop-loss gap-through.
+- Conservative same-candle SL/TP ambiguity handling.
+
+Do not assume a stop is filled at its exact stop price if the historical candle gaps beyond it.
+
+Do not count both SL and TP as successful when the candle sequence cannot establish which occurred first. Use conservative resolution or finer-grained data.
+
+### Performance metrics
+
+Calculate:
+
+- Total trades.
+- Wins.
+- Losses.
+- Win rate.
+- Average win.
+- Average loss.
+- Profit factor.
+- Net PnL.
+- Net expectancy.
+- Average R.
+- Maximum drawdown.
+- Consecutive losses.
+- Sharpe ratio where statistically meaningful.
+- Sortino ratio where statistically meaningful.
+- MFE.
+- MAE.
+- Average holding time.
+- Fees.
+- Funding.
+- Slippage.
+- Performance by regime.
+- Performance by strategy.
+- Performance by asset category.
+- Performance by timeframe.
+
+Use net performance after costs.
+
+Do not rank a strategy from one or two trades.
+
+Display sample sizes and confidence limitations.
+
+### Validation methodology
+
+Implement:
+
+- In-sample evaluation.
+- Out-of-sample evaluation.
+- Walk-forward testing.
+- Parameter sensitivity analysis.
+- Regime-separated evaluation.
+- Benchmark comparison.
+
+Prevent lookahead and data leakage.
+
+Do not optimize parameters on the final test period.
+
+# SECTION 12 — SIGNAL LIFECYCLE AND PERFORMANCE ATTRIBUTION
+
+Improve the existing signal lifecycle and stop-loss analysis engines.
+
+Each signal should have:
+
+- Unique identity.
+- Strategy identifier.
+- Entry timestamp.
+- Entry reference price.
+- Stop-loss.
+- Targets.
+- Relevant market regime.
+- Relevant liquidity snapshot.
+- Cost assumptions.
+- Instrument verification state.
+- Entry confirmation reason.
+- Invalidation conditions.
+- Lifecycle transitions.
+
+Record:
+
+- Target reached.
+- Stop-loss observed.
+- Expired.
+- Invalidated.
+- Unresolved.
+- Cancelled.
+
+Avoid assuming a historical stop fill equals the theoretical stop price.
+
+Performance analysis must include:
+
+- Gross PnL.
+- Net PnL.
+- Net R.
+- Fees.
+- Spread.
+- Slippage.
+- Funding.
+- Gap-through impact.
+
+### Statistical integrity
+
+- Do not rank results based on tiny samples.
+- Define a minimum sample requirement.
+- Show `INSUFFICIENT_SAMPLE` where appropriate.
+- Preserve raw observations.
+- Separate observed facts from inferred failure causes.
+
+Previously observed groups of seven same-direction small-cap SHORT signals must not be treated as enough evidence to establish universal strategy failure.
+
+# SECTION 13 — REAL-TIME MARKET MONITORING AND DATA RELIABILITY
+
+Improve the existing multi-exchange data infrastructure.
+
+Inspect current WebSocket and REST integrations for the supported venues.
+
+The goal is timely market monitoring, not uncontrolled API polling.
+
+### Architecture
+
+Use:
+
+- WebSockets for appropriate real-time ticker and market monitoring.
+- REST for historical candles, snapshots, recovery, and fallback.
+- Controlled scheduling for complete asset scans.
+- Per-exchange request limits.
+- Retry and backoff.
+- Reconnection handling.
+- Data freshness validation.
+- Duplicate request prevention.
+- Provider health monitoring.
+
+Do not scan the entire market every second.
+
+A full-universe scan may use a configurable interval, while subscribed high-priority market data can be monitored continuously.
+
+### Reliability requirements
+
+Handle:
+
+- WebSocket disconnects.
+- Stale candles.
+- Missing order books.
+- API rate limits.
+- Partial responses.
+- Exchange maintenance.
+- Invalid symbols.
+- Network timeout.
+- Duplicate events.
+- Server restart.
+- Storage failure.
+
+A market-data failure must not create a fabricated valid signal.
+
+Make data source and observation timestamps available to the research engine.
+
+Use durable storage for important signal and research records. Do not assume ephemeral application storage is permanent.
+
+# SECTION 14 — REAL-TIME PAPER PNL AND DASHBOARD
+
+Extend the existing frontend. Do not rebuild working charts.
+
+Improve the Automated Signal Center and existing dashboard components.
+
+### A. Market overview
+
+Display:
+
+- BTC regime.
+- ETH regime.
+- Market breadth where data is available.
+- Volatility state.
+- Active exchange data health.
+- Last successful scan.
+- Current scanner configuration.
+
+### B. Signal dashboard
+
+Display:
+
+- Asset.
+- Exchange.
+- Direction.
+- Strategy.
+- Timeframe.
+- Regime.
+- Entry.
+- Stop-loss.
+- Targets.
+- Risk-reward.
+- Estimated costs.
+- Signal age.
+- Signal lifecycle status.
+- Qualification reasons.
+- Rejection reasons.
+
+### C. Portfolio risk
+
+Display:
+
+- Total active research exposure.
+- Total estimated stop risk.
+- Directional exposure.
+- Correlated cluster exposure.
+- Sector concentration where verified.
+- Concurrent active signals.
+- Remaining risk allowance.
+
+Do not confuse notional exposure with maximum stop-loss risk.
+
+### D. Paper trading
+
+Display:
+
+- Open paper positions.
+- Realized PnL.
+- Unrealized PnL.
+- Net PnL.
+- Fees.
+- Funding.
+- Slippage.
+- Average R.
+- Win rate.
+- Drawdown.
+
+Only use verified market prices for live unrealized PnL.
+
+Show unavailable values as unavailable, never as zero or fabricated prices.
+
+### E. Charts
+
+Extend existing chart components with:
+
+- Candlesticks.
+- EMA20/50/200.
+- VWAP where available.
+- Entry markers.
+- Stop-loss.
+- Targets.
+- CHOCH/BOS.
+- Liquidity sweep markers.
+- Breakout and retest markers.
+- Reversal warning and confirmation events.
+- Historical signal replay.
+
+All plotted events must reference real recorded timestamps and prices.
+
+### F. Explainability
+
+For every qualified or rejected candidate, display:
+
+- What passed.
+- What failed.
+- What is missing.
+- Why the direction was selected.
+- Why the entry was accepted or rejected.
+- Why the stop-loss was selected.
+- Which execution costs were estimated.
+- Why the final signal was approved or blocked by the research engine.
+
+# SECTION 15 — SOFTWARE QUALITY AND ARCHITECTURE
+
+Improve the code without unnecessarily changing existing architecture.
+
+Requirements:
+
+- Type-safe interfaces.
+- Reusable pure functions.
+- Clear separation of concerns.
+- Centralized configuration.
+- Explicit units for prices, percentages, basis points and quantities.
+- Consistent error handling.
+- Structured logs.
+- No silent fallbacks for critical risk inputs.
+- No duplicated calculations.
+- No hidden mutation of shared state.
+- No unnecessary dependency additions.
+- Backward-compatible data migrations.
+
+Correct known correctness issues, including where verified:
+
+- `1d` timeframe conversion.
+- Missing EMA200 fail-open behavior.
+- Missing EMA slope fail-open behavior.
+- Missing instrument identity defaulting to verified.
+- Always-PASS or dead liquidity checks.
+- Zero quota being forced to one.
+- Unsupported asset-category performance classification.
+- Inadequate sample-size handling.
+- Incorrect risk/execution-cost assumptions.
+- Contract quantity unit ambiguity.
+- Runtime configuration drift.
+
+For any finding that is not confirmed in the current workspace, investigate it before making changes. Do not implement speculative fixes.
+
+# SECTION 16 — IMPLEMENTATION ORDER
+
+Implement the complete upgrade through the following internal stages.
+
+Do not ask the user to approve each stage separately.
+
+### Stage A — Baseline and existing safety
+
+- Inspect current code.
+- Preserve existing working behavior.
+- Verify Phase 2A Step 1.
+- Create a change inventory.
+- Establish test baseline.
+
+### Stage B — Critical correctness
+
+- Risk and exposure correctness.
+- Cost model consistency.
+- Correlation integration.
+- Directional volume correction.
+- EMA and higher-timeframe availability.
+- Instrument identity.
+- Contract quantity units.
+- Configuration and quota validation.
+- Liquidity correctness.
+
+### Stage C — Intelligence
+
+- BTC dependency and market regimes.
+- Strategy consistency.
+- Reversal detection.
+- Signal lifecycle improvements.
+
+### Stage D — Unified research
+
+- Live/backtest shared evaluation logic.
+- Realistic execution costs.
+- Portfolio-level simulation.
+- Performance attribution.
+- Walk-forward and out-of-sample validation.
+
+### Stage E — Dashboard and monitoring
+
+- Market overview.
+- Signal explainability.
+- Risk dashboard.
+- Paper PnL.
+- Charts and replay.
+- WebSocket/REST reliability.
+
+### Stage F — Complete integration
+
+- Run all tests.
+- Fix integration errors.
+- Validate API/UI contracts.
+- Validate runtime configuration.
+- Validate safety locks.
+- Produce final engineering report.
+
+You must continue through all stages in the current task, unless a genuine external dependency or missing historical dataset prevents a specific feature from being completed.
+
+If blocked, complete all independent work and report the exact limitation.
+
+# SECTION 17 — TESTING REQUIREMENTS
+
+Create tests for every meaningful change.
+
+At minimum, cover:
+
+### Risk and portfolio
+
+- LONG and SHORT sizing.
+- Cost-aware risk.
+- Missing costs.
+- Quantity floor rounding.
+- Portfolio caps.
+- Concurrent position caps.
+- Correlation calculations.
+- Insufficient correlation data.
+- Same-direction concentration.
+- Missing active-signal metadata.
+
+### Indicators and regime
+
+- Missing EMA200.
+- Missing EMA slope.
+- Insufficient candle history.
+- Regime transitions.
+- BTC dependency.
+- Higher-timeframe data gaps.
+
+### Signal generation
+
+- Directional volume.
+- Reversal warning.
+- Reversal confirmation.
+- Retest confirmation.
+- Failed breakout.
+- Missing market data.
+- Duplicate event prevention.
+
+### Instruments and execution
+
+- Base quantity.
+- Contract quantity.
+- Contract multiplier.
+- OKX contract-value fixtures.
+- Quantity step.
+- Minimum quantity.
+- Minimum notional.
+- Spread and slippage conversion.
+
+### Backtesting
+
+- No lookahead.
+- No future-candle leakage.
+- Fees and funding.
+- Stop gap-through.
+- Intrabar SL/TP ambiguity.
+- Partial take-profit.
+- Net PnL and R.
+- Out-of-sample separation.
+- Portfolio risk caps.
+
+### Lifecycle and UI
+
+- Signal status transitions.
+- Unresolved outcomes.
+- Missing market prices.
+- PnL updates.
+- Chart timestamps.
+- Historical replay.
+
+Run the entire existing test suite, not only selected test files.
+
+Run:
+
+`npm test`
+
+`npm run lint`
+
+`npm run build`
+
+If additional test scripts exist, run the relevant ones too.
+
+Do not claim test success unless the actual command completed successfully.
+
+When a test fails, determine whether the failure is pre-existing or caused by the changes.
+
+Do not remove or weaken a test just to obtain a passing result.
+
+# SECTION 18 — ACCEPTANCE CRITERIA
+
+The upgrade is complete only when:
+
+1. Existing application features remain functional.
+2. Cost-aware sizing is preserved and independently tested.
+3. Missing critical risk data fails safely.
+4. Portfolio concentration controls are connected to live research qualification.
+5. Correlation uncertainty is not treated as independence.
+6. Directional volume confluence uses genuine evidence.
+7. Missing EMA/HTF values do not silently pass.
+8. Instrument verification is fail-closed.
+9. Quantity units and contract multipliers are explicit.
+10. Runtime configuration is internally consistent.
+11. The backtester shares the live research decision logic.
+12. Net performance includes execution costs.
+13. Reversal detection has distinct warning, confirmation and entry stages.
+14. Signal outcomes are recorded with sufficient evidence.
+15. Dashboard metrics use verified data.
+16. Data-source failures cannot produce fabricated signals.
+17. No lookahead bias is present in backtesting.
+18. All existing and new tests pass, or remaining failures are explicitly documented.
+19. Lint and production build pass.
+20. Live trading remains disabled.
+
+A signal-generation system must not be judged successful merely because it produces more signals.
+
+The goal is reliable, measurable, explainable research signals with controlled risk.
+
+# SECTION 19 — FINAL ENGINEERING REPORT
+
+At the end, produce a detailed report with the following headings:
+
+## 1. Repository baseline
+- Current workspace identity.
+- Git branch and commit, if available.
+- Whether the workspace matches the intended GitHub repository state.
+- Initial test status.
+
+## 2. Audit findings
+- Confirmed bugs.
+- Integration gaps.
+- Missing capabilities.
+- Issues that could not be verified.
+
+## 3. Implementation summary
+- Each module completed.
+- Existing code preserved.
+- New architecture introduced.
+- Removed or replaced logic, with justification.
+
+## 4. Files changed
+For every file:
+- Path.
+- Reason for change.
+- Important changes.
+
+## 5. Risk and correlation validation
+- Risk calculation.
+- Cost model.
+- Correlation methodology.
+- Portfolio caps.
+- Missing-data behavior.
+
+## 6. Market and signal validation
+- Regime engine.
+- BTC dependency.
+- Volume logic.
+- Reversal stages.
+- Entry/SL/TP validation.
+
+## 7. Backtesting validation
+- Strategies evaluated.
+- Historical datasets used.
+- Number of trades.
+- Out-of-sample methodology.
+- Net performance.
+- Data limitations.
+
+Do not fabricate any backtesting results.
+
+## 8. Reliability and dashboard
+- WebSocket and REST status.
+- Scanner behavior.
+- Data freshness.
+- PnL correctness.
+- UI changes.
+
+## 9. Test results
+Include exact results for:
+- Focused tests.
+- Full `npm test`.
+- `npm run lint`.
+- `npm run build`.
+
+## 10. Outstanding issues
+List unresolved issues, missing data, and external dependencies.
+
+## 11. Safety confirmation
+Explicitly confirm that:
+- `signal_approved: false` remains in force.
+- `execution_enabled: false` remains in force.
+- No live exchange orders were submitted.
+- No private exchange keys were requested or exposed.
+
+## 12. Final system assessment
+Provide separate assessments for:
+
+- Code correctness.
+- Risk-management completeness.
+- Market-data reliability.
+- Signal-generation validation.
+- Backtest reliability.
+- Paper-trading readiness.
+- Live-trading readiness.
+
+Do not give a live-trading-ready rating without a separate, independently validated authorization and execution-security review.
+
+---
+
+# FINAL INSTRUCTION
+
+Work on the existing repository and complete the full Phase 2 engineering upgrade.
+
+Use the smallest safe changes that achieve the requirements.
+
+Do not replace working code merely for stylistic reasons.
+
+Do not optimize parameters to fit the seven historical stop-loss examples or any other small sample.
+
+Do not increase signal frequency at the cost of signal quality.
+
+Do not skip difficult integration work.
+
+Do not hide incomplete modules behind successful compilation.
+
+Implement, test, integrate, and document the actual changes.
+
+The final deliverable must be a working, validated repository state, not merely a proposal or an audit document.

@@ -110,6 +110,7 @@ import { getCorruptStorageWarnings } from '../storage/fileMutex.ts';
 import {
   ALL_SIGNAL_ALERT_EVENTS,
   hasCustomSavedAutoSignalConfig,
+  inspectAutoSignalConfigConsistency,
   loadAutoSignalConfig,
   resetAutoSignalConfig,
   restoreAutoSignalConfigFromCloud,
@@ -1029,7 +1030,11 @@ export function createApiRouter(): Router {
 
   // 13. Automated Research Signal Engine — Phase B Configuration & Strategy Evaluation
   router.get('/signals/config', (_req: Request, res: Response) => {
-    res.json(loadAutoSignalConfig());
+    const stored = loadAutoSignalConfig();
+    res.json({
+      ...stored,
+      configConsistency: inspectAutoSignalConfigConsistency(stored.config),
+    });
   });
 
   router.put('/signals/config', sensitiveControlLimiter, requireAdmin, (req: Request, res: Response) => {
@@ -1998,7 +2003,12 @@ export function createApiRouter(): Router {
   });
 
   // 21. Phase J Segregated Automated Research Signal Performance Tracking
-  const VALID_PERFORMANCE_PROFILES = new Set<string>(['MAJOR_COINS', 'SMALL_CAP_FUTURES']);
+  const VALID_PERFORMANCE_PROFILES = new Set<string>([
+    'MAJOR_COINS',
+    'MID_CAP',
+    'MICRO_CAP',
+    'SMALL_CAP_FUTURES',
+  ]);
 
   router.get('/signals/performance', (req: Request, res: Response) => {
     const rawProfile =
@@ -2006,7 +2016,7 @@ export function createApiRouter(): Router {
         ? req.query.profile.trim().toUpperCase()
         : undefined;
     if (rawProfile && !VALID_PERFORMANCE_PROFILES.has(rawProfile)) {
-      res.status(400).json({ error: 'profile must be MAJOR_COINS or SMALL_CAP_FUTURES' });
+      res.status(400).json({ error: 'profile must be MAJOR_COINS, MID_CAP, MICRO_CAP, or SMALL_CAP_FUTURES' });
       return;
     }
 
@@ -2090,7 +2100,7 @@ export function createApiRouter(): Router {
         ? req.query.profile.trim().toUpperCase()
         : undefined;
     if (rawProfile && !VALID_PERFORMANCE_PROFILES.has(rawProfile)) {
-      res.status(400).json({ error: 'profile must be MAJOR_COINS or SMALL_CAP_FUTURES' });
+      res.status(400).json({ error: 'profile must be MAJOR_COINS, MID_CAP, MICRO_CAP, or SMALL_CAP_FUTURES' });
       return;
     }
 
@@ -2175,7 +2185,7 @@ export function createApiRouter(): Router {
         ? req.query.profile.trim().toUpperCase()
         : undefined;
     if (rawProfile && !VALID_PERFORMANCE_PROFILES.has(rawProfile)) {
-      res.status(400).json({ error: 'profile must be MAJOR_COINS or SMALL_CAP_FUTURES' });
+      res.status(400).json({ error: 'profile must be MAJOR_COINS, MID_CAP, MICRO_CAP, or SMALL_CAP_FUTURES' });
       return;
     }
 

@@ -919,3 +919,60 @@ export function restoreAutoSignalConfigFromCloud(incoming: unknown): {
   return { restored: true, stored };
 }
 
+export interface AutoSignalConfigConsistencyReport {
+  consistent: boolean;
+  warnings: string[];
+  quotaSum: number;
+  maxAssetsPerScan: number;
+  profile: ScanProfileMode;
+  differsFromDefaultProfile: boolean;
+  differsFromDefaultMaxAssets: boolean;
+}
+
+/**
+ * Pure read-only consistency audit for an AutoSignalConfig. Never mutates persisted runtime state.
+ */
+export function inspectAutoSignalConfigConsistency(
+  config: AutoSignalConfig
+): AutoSignalConfigConsistencyReport {
+  const warnings: string[] = [];
+  const pq = config.scanning.profileQuotas ?? { major: 5, midCap: 7, microCap: 6 };
+  const quotaSum = pq.major + pq.midCap + pq.microCap;
+  const maxAssetsPerScan = config.scanning.maxAssetsPerScan;
+
+  if (quotaSum > maxAssetsPerScan) {
+    warnings.push(
+      `scanning.profileQuotas sum (${quotaSum}) exceeds scanning.maxAssetsPerScan (${maxAssetsPerScan}); selection will cap at ${maxAssetsPerScan}.`
+    );
+  }
+  if (config.scanning.profile === 'ALL' && (pq.major === 0 || pq.midCap === 0 || pq.microCap === 0)) {
+    warnings.push(
+      `scanning.profile is ALL but at least one profile quota is 0 (major=${pq.major}, midCap=${pq.midCap}, microCap=${pq.microCap}); zero-quota profiles will be skipped as configured.`
+    );
+  }
+  const differsFromDefaultProfile = config.scanning.profile !== DEFAULT_AUTO_SIGNAL_CONFIG.scanning.profile;
+  if (differsFromDefaultProfile) {
+    warnings.push(
+      `Saved scanning.profile (${config.scanning.profile}) differs from tracked default (${DEFAULT_AUTO_SIGNAL_CONFIG.scanning.profile}).`
+    );
+  }
+  const differsFromDefaultMaxAssets =
+    config.scanning.maxAssetsPerScan !== DEFAULT_AUTO_SIGNAL_CONFIG.scanning.maxAssetsPerScan;
+  if (differsFromDefaultMaxAssets) {
+    warnings.push(
+      `Saved scanning.maxAssetsPerScan (${config.scanning.maxAssetsPerScan}) differs from tracked default (${DEFAULT_AUTO_SIGNAL_CONFIG.scanning.maxAssetsPerScan}).`
+    );
+  }
+
+  return {
+    consistent: warnings.length === 0,
+    warnings,
+    quotaSum,
+    maxAssetsPerScan,
+    profile: config.scanning.profile,
+    differsFromDefaultProfile,
+    differsFromDefaultMaxAssets,
+  };
+}
+
+

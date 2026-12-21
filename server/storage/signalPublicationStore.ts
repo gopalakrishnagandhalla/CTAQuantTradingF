@@ -577,7 +577,7 @@ export function publishPipelineRunSignals(
       orderBookBias: cand.liquidityIntelligence?.orderBookImbalance.bias,
       recommendedPositionUsdt: rp.positionSizing?.recommendedPositionUsdt,
       riskPerTradePct: rp.positionSizing?.riskPerTradePct ?? cfg.risk.riskPerTradePct,
-      instrumentVerified: cand.verification.instrumentIdentityVerified ?? true,
+      instrumentVerified: cand.verification.instrumentIdentityVerified === true,
       structuralTargetsOnly: rp.structuralTargetsOnly ?? true,
       entryDeviationPct: rp.entryDeviationPct ?? cand.entryPrecision?.entryDeviationPct ?? null,
       atrPct: cand.marketRegime?.supportingEvidence.atrRelativePct ?? null,

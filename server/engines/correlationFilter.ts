@@ -1,4 +1,5 @@
 import type {
+  CheckStatus,
   CorrelationFilterResult,
   OhlcvCandle,
   PublishedResearchSignal,
@@ -6,15 +7,21 @@ import type {
 
 export const DEFAULT_MAX_CORRELATION_THRESHOLD = 0.8;
 export const DEFAULT_CORRELATION_LOOKBACK_BARS = 48;
+export const DEFAULT_FALLBACK_SAME_DIR_CAP = 2;
 
 export interface EvaluateCorrelationInput {
   candidateAsset: string;
+  candidateDirection?: 'LONG' | 'SHORT';
   candidateCandles: OhlcvCandle[];
   activeSignals: PublishedResearchSignal[];
   activeAssetCandles: Map<string, OhlcvCandle[]>;
   maxCorrelationThreshold?: number;
   lookbackBars?: number;
   minOverlapBars?: number;
+  /** Conservative cap on unverified same-direction active positions when correlation data is unavailable */
+  maxUnverifiedSameDirectionPositions?: number;
+  /** Optional max age (ms) for the latest closed candle when evaluating live freshness */
+  maxStaleMs?: number;
   nowMs?: number;
 }
 
@@ -51,9 +58,12 @@ export function computePearsonCorrelation(xs: number[], ys: number[]): number | 
   return Number((num / denom).toFixed(4));
 }
 
-function buildCloseReturnMap(candles: OhlcvCandle[], lookbackBars: number): Map<number, number> {
+function buildCloseReturnMap(
+  candles: OhlcvCandle[],
+  lookbackBars: number
+): { returns: Map<number, number>; latestCloseTime: number | null } {
   const closed = candles
-    .filter((c) => c.isClosed && Number.isFinite(c.close) && c.close > 0)
+    .filter((c) => c.isClosed && Number.isFinite(c.close) && c.close > 0 && Number.isFinite(c.openTime))
     .sort((a, b) => a.openTime - b.openTime)
     .slice(-(lookbackBars + 1));
 
@@ -66,20 +76,26 @@ function buildCloseReturnMap(candles: OhlcvCandle[], lookbackBars: number): Map<
       retMap.set(closed[i].openTime, r);
     }
   }
-  return retMap;
+  const latestCloseTime = closed.length > 0 ? closed[closed.length - 1].closeTime : null;
+  return { returns: retMap, latestCloseTime };
 }
 
 /**
- * Evaluates rolling return correlation between a candidate asset and currently active published signals
- * to prevent stacked correlated exposure across crypto majors/alts.
+ * Evaluates rolling log-return correlation and directional concentration between a candidate
+ * asset and currently active published signals. Missing, stale, or insufficient overlapping
+ * observations are NEVER treated as proof of independence — a conservative fallback
+ * concentration cap applies whenever same-direction correlation cannot be verified.
  */
 export function evaluatePortfolioCorrelation(
   input: EvaluateCorrelationInput
 ): CorrelationFilterResult {
-  const evaluatedAt = new Date(input.nowMs ?? Date.now()).toISOString();
+  const nowMs = input.nowMs ?? Date.now();
+  const evaluatedAt = new Date(nowMs).toISOString();
   const maxCorr = input.maxCorrelationThreshold ?? DEFAULT_MAX_CORRELATION_THRESHOLD;
   const lookbackBars = input.lookbackBars ?? DEFAULT_CORRELATION_LOOKBACK_BARS;
   const minOverlapBars = input.minOverlapBars ?? 15;
+  const fallbackCap = input.maxUnverifiedSameDirectionPositions ?? DEFAULT_FALLBACK_SAME_DIR_CAP;
+  const maxStaleMs = input.maxStaleMs;
 
   const uniqueActive = Array.from(
     new Map(
@@ -93,50 +109,121 @@ export function evaluatePortfolioCorrelation(
     return {
       allowed: true,
       status: 'PASS',
+      correlationStatus: 'VERIFIED',
       candidateAsset: input.candidateAsset,
+      candidateDirection: input.candidateDirection,
       maxCorrelationThreshold: maxCorr,
       highestAbsCorrelation: null,
       correlatedWithAsset: null,
       lookbackBars,
+      sameDirectionCount: 0,
+      oppositeDirectionCount: 0,
+      insufficientDataPairs: 0,
+      staleDataPairs: 0,
+      fallbackConcentrationCap: fallbackCap,
+      fallbackTriggered: false,
       pairsEvaluated: [],
       reasons: ['No other active signals open; correlation filter passed'],
       evaluatedAt,
     };
   }
 
-  const candReturns = buildCloseReturnMap(input.candidateCandles, lookbackBars);
+  const candData = buildCloseReturnMap(input.candidateCandles, lookbackBars);
+  const candStale =
+    maxStaleMs !== undefined &&
+    (candData.latestCloseTime === null || nowMs - candData.latestCloseTime > maxStaleMs);
+
   const pairsEvaluated: CorrelationFilterResult['pairsEvaluated'] = [];
   let highestAbs: number | null = null;
   let correlatedWith: string | null = null;
+  let insufficientDataPairs = 0;
+  let staleDataPairs = 0;
+  let unverifiedSameDirCount = 0;
+  let sameDirectionCount = 0;
+  let oppositeDirectionCount = 0;
   const reasons: string[] = [];
 
   for (const sig of uniqueActive) {
     const asset = sig.canonicalAssetId.toUpperCase();
+    const sameDir = !input.candidateDirection || sig.direction === input.candidateDirection;
+    if (sameDir) sameDirectionCount += 1;
+    else oppositeDirectionCount += 1;
+
     const otherCandles = input.activeAssetCandles.get(asset);
     if (!otherCandles || otherCandles.length < minOverlapBars + 1) {
+      insufficientDataPairs += 1;
+      if (sameDir) unverifiedSameDirCount += 1;
       pairsEvaluated.push({
         activeAsset: asset,
         activeDirection: sig.direction,
         overlapBars: 0,
         correlation: null,
         exceedsThreshold: false,
+        dataStatus: 'MISSING_CANDLES',
       });
       continue;
     }
 
-    const otherReturns = buildCloseReturnMap(otherCandles, lookbackBars);
+    const otherData = buildCloseReturnMap(otherCandles, lookbackBars);
+    const otherStale =
+      maxStaleMs !== undefined &&
+      (otherData.latestCloseTime === null || nowMs - otherData.latestCloseTime > maxStaleMs);
+
+    if (candStale || otherStale) {
+      staleDataPairs += 1;
+      if (sameDir) unverifiedSameDirCount += 1;
+      pairsEvaluated.push({
+        activeAsset: asset,
+        activeDirection: sig.direction,
+        overlapBars: 0,
+        correlation: null,
+        exceedsThreshold: false,
+        dataStatus: 'STALE_CANDLES',
+      });
+      continue;
+    }
+
     const xs: number[] = [];
     const ys: number[] = [];
-    for (const [ts, r] of candReturns.entries()) {
-      const or = otherReturns.get(ts);
+    for (const [ts, r] of candData.returns.entries()) {
+      const or = otherData.returns.get(ts);
       if (or !== undefined) {
         xs.push(r);
         ys.push(or);
       }
     }
 
-    const corr = xs.length >= minOverlapBars ? computePearsonCorrelation(xs, ys) : null;
-    const exceeds = corr !== null && Math.abs(corr) >= maxCorr;
+    if (xs.length < minOverlapBars) {
+      insufficientDataPairs += 1;
+      if (sameDir) unverifiedSameDirCount += 1;
+      pairsEvaluated.push({
+        activeAsset: asset,
+        activeDirection: sig.direction,
+        overlapBars: xs.length,
+        correlation: null,
+        exceedsThreshold: false,
+        dataStatus: 'INSUFFICIENT_OVERLAP',
+      });
+      continue;
+    }
+
+    const corr = computePearsonCorrelation(xs, ys);
+    if (corr === null) {
+      insufficientDataPairs += 1;
+      if (sameDir) unverifiedSameDirCount += 1;
+      pairsEvaluated.push({
+        activeAsset: asset,
+        activeDirection: sig.direction,
+        overlapBars: xs.length,
+        correlation: null,
+        exceedsThreshold: false,
+        dataStatus: 'INSUFFICIENT_OVERLAP',
+      });
+      continue;
+    }
+
+    // Opposite-direction high positive correlation acts as a partial hedge; same-direction stacks risk
+    const exceeds = sameDir && Math.abs(corr) >= maxCorr;
 
     pairsEvaluated.push({
       activeAsset: asset,
@@ -144,29 +231,65 @@ export function evaluatePortfolioCorrelation(
       overlapBars: xs.length,
       correlation: corr,
       exceedsThreshold: exceeds,
+      dataStatus: 'VERIFIED',
     });
 
-    if (corr !== null && (highestAbs === null || Math.abs(corr) > highestAbs)) {
+    if (highestAbs === null || Math.abs(corr) > highestAbs) {
       highestAbs = Math.abs(corr);
       correlatedWith = asset;
     }
 
     if (exceeds) {
       reasons.push(
-        `${input.candidateAsset} correlation (${corr?.toFixed(2)}) with active ${sig.direction} ${asset} >= threshold ${maxCorr.toFixed(2)}`
+        `${input.candidateAsset} correlation (${corr.toFixed(2)}) with active ${sig.direction} ${asset} >= threshold ${maxCorr.toFixed(2)}`
       );
     }
   }
 
-  const blocked = pairsEvaluated.some((p) => p.exceedsThreshold);
+  const verifiedCount = pairsEvaluated.filter((p) => p.dataStatus === 'VERIFIED').length;
+  const correlationStatus: CorrelationFilterResult['correlationStatus'] =
+    verifiedCount === pairsEvaluated.length
+      ? 'VERIFIED'
+      : verifiedCount === 0
+        ? 'UNAVAILABLE'
+        : 'PARTIAL';
+
+  // Fail-safe: missing/stale/insufficient correlation is NEVER treated as independent
+  const fallbackTriggered = unverifiedSameDirCount > 0 && sameDirectionCount >= fallbackCap;
+  if (fallbackTriggered) {
+    reasons.push(
+      `Correlation data unavailable/stale for ${unverifiedSameDirCount} active same-direction position(s); conservative fallback cap (${fallbackCap}) reached (active same-direction=${sameDirectionCount}).`
+    );
+  } else if (insufficientDataPairs > 0 || staleDataPairs > 0) {
+    reasons.push(
+      `Correlation status ${correlationStatus}: ${insufficientDataPairs} insufficient-overlap and ${staleDataPairs} stale pair(s) (never treated as uncorrelated).`
+    );
+  }
+
+  const blockedByCorr = pairsEvaluated.some((p) => p.exceedsThreshold);
+  const blocked = blockedByCorr || fallbackTriggered;
+  const status: CheckStatus = blocked
+    ? fallbackTriggered && !blockedByCorr
+      ? 'BLOCKED'
+      : 'FAIL'
+    : 'PASS';
+
   return {
     allowed: !blocked,
-    status: blocked ? 'FAIL' : 'PASS',
+    status,
+    correlationStatus,
     candidateAsset: input.candidateAsset,
+    candidateDirection: input.candidateDirection,
     maxCorrelationThreshold: maxCorr,
     highestAbsCorrelation: highestAbs !== null ? Number(highestAbs.toFixed(4)) : null,
     correlatedWithAsset: correlatedWith,
     lookbackBars,
+    sameDirectionCount,
+    oppositeDirectionCount,
+    insufficientDataPairs,
+    staleDataPairs,
+    fallbackConcentrationCap: fallbackCap,
+    fallbackTriggered,
     pairsEvaluated,
     reasons:
       reasons.length > 0

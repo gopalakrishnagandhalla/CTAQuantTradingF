@@ -2036,9 +2036,12 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                         }
                         className="w-full px-2.5 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100"
                       >
-                        <option value="BOTH">Both (Profile A + Profile B)</option>
+                        <option value="ALL">All 3 Profiles (Major + Mid-Cap + Micro-Cap)</option>
                         <option value="MAJOR_COINS">Profile A: Major Coins</option>
-                        <option value="SMALL_CAP_FUTURES">Profile B: Small-Cap ($1M–$50M)</option>
+                        <option value="MID_CAP">Profile B: Mid-Cap ($50M–$500M)</option>
+                        <option value="MICRO_CAP">Profile C: Micro-Cap ($1M–$50M)</option>
+                        <option value="BOTH">Legacy: Both (Major + Small-Cap)</option>
+                        <option value="SMALL_CAP_FUTURES">Legacy: Small-Cap ($1M–$50M)</option>
                       </select>
                     </div>
                     <div>

@@ -1102,6 +1102,8 @@ export interface BacktestConfig {
   exchange: ExchangeId;
   exchangeSymbol: string;
   timeframe: Timeframe;
+  /** Optional evaluation logic selector (defaults to LEGACY_RESEARCH_SETUP for backward compatibility) */
+  evaluationMode?: 'LEGACY_RESEARCH_SETUP' | 'UNIFIED_LIVE_STRATEGY';
   dataSource?: 'PERSISTENT_STORE' | 'SYNC_AND_STORE';
   startTime?: number | null;
   endTime?: number | null;
@@ -1266,6 +1268,8 @@ export interface BacktestResult {
   trades: BacktestTradeRecord[];
   survivorshipBias?: SurvivorshipBiasReport;
   lookAheadChecksPassed?: boolean;
+  evaluationMode?: 'LEGACY_RESEARCH_SETUP' | 'UNIFIED_LIVE_STRATEGY';
+  dataCompleteness?: 'FULL_MULTI_SOURCE' | 'PARTIAL_HISTORICAL_OHLCV_ONLY';
   isSimulated?: true;
   evaluatedAt: string;
   disclaimer: string;
@@ -1965,6 +1969,9 @@ export interface AutomatedPipelineCandidateResult {
   earlySetup?: EarlySetupDetectionResult;
   bestVenue: BestVenueSelectionResult | null;
   riskPlan?: MultiTargetRiskPlan;
+  correlation?: CorrelationFilterResult;
+  btcDependency?: BtcDependencyResult;
+  reversalIntelligence?: ReversalIntelligenceResult;
   verification: IndependentVerificationResult;
   evaluatedAt: string;
   signal_approved: false;
@@ -2482,6 +2489,8 @@ export interface SignalPerformanceGroupRow {
   avgConservativeR: number | null;
   avgMfeR: number | null;
   avgMaeR: number | null;
+  sampleSufficiency?: 'SUFFICIENT' | 'INSUFFICIENT_SAMPLE';
+  minRecommendedSample?: number;
 }
 
 export interface AutomatedSignalPerformanceSummary {
@@ -2526,6 +2535,8 @@ export interface ConditionPerformanceInsight {
   avgConservativeR: number | null;
   targetReachedBeforeStopPct: number | null;
   rating: 'STRONGEST' | 'WEAKEST';
+  sampleSufficiency?: 'SUFFICIENT' | 'INSUFFICIENT_SAMPLE';
+  minRecommendedSample?: number;
 }
 
 export interface AutomatedSignalPerformanceReport {
@@ -3227,20 +3238,80 @@ export interface CoinRankingEntry {
 export interface CorrelationFilterResult {
   allowed: boolean;
   status: CheckStatus;
+  correlationStatus?: 'VERIFIED' | 'PARTIAL' | 'UNAVAILABLE';
   candidateAsset: string;
+  candidateDirection?: 'LONG' | 'SHORT';
   maxCorrelationThreshold: number;
   highestAbsCorrelation: number | null;
   correlatedWithAsset: string | null;
   lookbackBars: number;
+  sameDirectionCount?: number;
+  oppositeDirectionCount?: number;
+  insufficientDataPairs?: number;
+  staleDataPairs?: number;
+  fallbackConcentrationCap?: number;
+  fallbackTriggered?: boolean;
   pairsEvaluated: Array<{
     activeAsset: string;
     activeDirection: 'LONG' | 'SHORT';
     overlapBars: number;
     correlation: number | null;
     exceedsThreshold: boolean;
+    dataStatus?: 'VERIFIED' | 'INSUFFICIENT_OVERLAP' | 'MISSING_CANDLES' | 'STALE_CANDLES';
   }>;
   reasons: string[];
   evaluatedAt: string;
+}
+
+export interface BtcDependencyResult {
+  assetId: string;
+  status: 'INDEPENDENT' | 'MODERATE_BTC_BETA' | 'HIGH_BTC_DEPENDENT' | 'UNAVAILABLE';
+  btcCorrelation: number | null;
+  btcBeta: number | null;
+  overlapBars: number;
+  lookbackBars: number;
+  btcRegime?: MarketRegimeType | 'UNAVAILABLE';
+  alignedWithBtcTrend?: boolean | null;
+  reason: string;
+  evaluatedAt: string;
+}
+
+export type ReversalStage =
+  | 'NO_REVERSAL'
+  | 'UNCONFIRMED'
+  | 'REVERSAL_WARNING'
+  | 'REVERSAL_CONFIRMED'
+  | 'REVERSAL_ENTRY_QUALIFIED';
+
+export interface ReversalEvidenceCheck {
+  id: string;
+  label: string;
+  stage: 1 | 2 | 3;
+  passed: boolean;
+  detail: string;
+}
+
+export interface ReversalIntelligenceResult {
+  direction: CandidateDirection;
+  stage: ReversalStage;
+  timeframe: PrimaryTimeframe | Timeframe;
+  warningScore: number;
+  confirmationScore: number;
+  entryScore: number;
+  checks: ReversalEvidenceCheck[];
+  transitions: Array<{
+    from: ReversalStage;
+    to: ReversalStage;
+    reason: string;
+    candleTime: number | null;
+  }>;
+  invalidationPrice: number | null;
+  expiryBars: number;
+  evidenceTimestamp: number | null;
+  reason: string;
+  evaluatedAt: string;
+  signal_approved: false;
+  execution_enabled: false;
 }
 
 export interface SmartDiscoveryConfig {

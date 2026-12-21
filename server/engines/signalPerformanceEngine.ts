@@ -43,8 +43,10 @@ const ALL_LIFECYCLE_STATES: SignalLifecycleState[] = [
   'CLOSED',
 ];
 
+export const MIN_PERFORMANCE_SAMPLE_SIZE = 10;
+
 const METHODOLOGY_NOTE =
-  'Computed strictly from persisted Automated Research Signals (data/published-signals.json). Never blended with manual scanner counts, paper-trading ledger P&L, or historical backtests. Pre-entry EXPIRED/INVALIDATED, same-candle AMBIGUOUS, and MANUAL_CLOSED signals are tracked separately and excluded from decisive target-vs-stop resolution rates. Conservative R-multiples use deterministic equal-thirds target scaling (1/3 T1, 1/3 T2, 1/3 T3, -1R on stopped portions) for research benchmarking only.';
+  'Computed strictly from persisted Automated Research Signals (data/published-signals.json). Never blended with manual scanner counts, paper-trading ledger P&L, or historical backtests. Pre-entry EXPIRED/INVALIDATED, same-candle AMBIGUOUS, and MANUAL_CLOSED signals are tracked separately and excluded from decisive target-vs-stop resolution rates. Conservative R-multiples use deterministic equal-thirds target scaling (1/3 T1, 1/3 T2, 1/3 T3, -1R on stopped portions) for research benchmarking only. Cohorts with fewer than 10 decisive resolved signals are explicitly tagged INSUFFICIENT_SAMPLE.';
 
 function round2(v: number): number {
   return Number(v.toFixed(2));
@@ -240,6 +242,9 @@ function summarizeGroup(key: string, signals: PublishedResearchSignal[]): Signal
     avgConservativeR: meanOrNull(conservativeRValues),
     avgMfeR: meanOrNull(mfeValues),
     avgMaeR: meanOrNull(maeValues),
+    sampleSufficiency:
+      resolvedDecisiveCount >= MIN_PERFORMANCE_SAMPLE_SIZE ? 'SUFFICIENT' : 'INSUFFICIENT_SAMPLE',
+    minRecommendedSample: MIN_PERFORMANCE_SAMPLE_SIZE,
   };
 }
 
@@ -379,7 +384,8 @@ export function computeAutomatedSignalPerformance(
   ]);
   const byCoinCapTier = groupByKey(filtered, (s) => {
     const tiers = s.profiles.filter(
-      (p): p is CandidateProfileTag => p === 'MAJOR_COINS' || p === 'SMALL_CAP_FUTURES'
+      (p): p is CandidateProfileTag =>
+        p === 'MAJOR_COINS' || p === 'MID_CAP' || p === 'MICRO_CAP' || p === 'SMALL_CAP_FUTURES'
     );
     return tiers.length > 0 ? tiers : ['UNCLASSIFIED'];
   });
@@ -400,6 +406,9 @@ export function computeAutomatedSignalPerformance(
         resolvedDecisiveCount: row.resolvedDecisiveCount,
         avgConservativeR: row.avgConservativeR,
         targetReachedBeforeStopPct: row.targetReachedBeforeStopPct,
+        sampleSufficiency:
+          row.resolvedDecisiveCount >= MIN_PERFORMANCE_SAMPLE_SIZE ? 'SUFFICIENT' : 'INSUFFICIENT_SAMPLE',
+        minRecommendedSample: MIN_PERFORMANCE_SAMPLE_SIZE,
         score,
       });
     }

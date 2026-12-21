@@ -64,13 +64,31 @@ function makeTrendingCandles(
     const isClosed = i < closedCount;
     const isLastClosed = i === closedCount - 1;
     const volume = options?.volumeExpansion && isLastClosed ? 3000 : 1000;
+    const adjOpen =
+      options?.volumeExpansion && isLastClosed
+        ? direction === 'UP'
+          ? Math.max(1, close - 0.8)
+          : close + 0.8
+        : open;
+    const adjHigh =
+      options?.volumeExpansion && isLastClosed
+        ? direction === 'UP'
+          ? close + 0.1
+          : Math.max(adjOpen, close) + 0.2
+        : high;
+    const adjLow =
+      options?.volumeExpansion && isLastClosed
+        ? direction === 'UP'
+          ? Math.max(1, Math.min(adjOpen, close) - 0.2)
+          : Math.max(1, close - 0.1)
+        : low;
 
     candles.push({
       openTime,
       closeTime,
-      open,
-      high,
-      low,
+      open: adjOpen,
+      high: adjHigh,
+      low: adjLow,
       close,
       volume,
       quoteVolume: volume * close,

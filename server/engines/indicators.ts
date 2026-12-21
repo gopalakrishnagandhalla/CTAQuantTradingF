@@ -244,32 +244,43 @@ export function computeEmaDirectionalBias(
   ema20: number | null,
   ema50: number | null,
   ema200: number | null,
-  ema20SlopePct: number | null
+  ema20SlopePct: number | null,
+  options?: { requireEma200?: boolean }
 ): { bias: DirectionalBias; rationale: string } {
-  if (ema20 === null || ema50 === null) {
+  if (ema20 === null || ema50 === null || !Number.isFinite(ema20) || !Number.isFinite(ema50)) {
     return { bias: 'BLOCKED', rationale: 'Insufficient candles to compute EMA 20 and EMA 50' };
   }
 
-  const above200 = ema200 === null ? true : latestClose > ema200;
-  const below200 = ema200 === null ? true : latestClose < ema200;
-  const slopeUp = ema20SlopePct === null ? true : ema20SlopePct > 0;
-  const slopeDown = ema20SlopePct === null ? true : ema20SlopePct < 0;
+  if (ema20SlopePct === null || !Number.isFinite(ema20SlopePct)) {
+    return { bias: 'BLOCKED', rationale: 'EMA 20 slope unavailable; refusing directional bias classification' };
+  }
 
-  if (latestClose > ema20 && ema20 > ema50 && above200 && slopeUp) {
+  const requireEma200 = options?.requireEma200 === true;
+  const hasEma200 = ema200 !== null && Number.isFinite(ema200);
+  if (requireEma200 && !hasEma200) {
+    return { bias: 'BLOCKED', rationale: 'EMA 200 unavailable (< 200 valid closed candles); strict trend check blocked' };
+  }
+
+  const above200 = hasEma200 ? latestClose > ema200 : null;
+  const below200 = hasEma200 ? latestClose < ema200 : null;
+  const slopeUp = ema20SlopePct > 0;
+  const slopeDown = ema20SlopePct < 0;
+
+  if (latestClose > ema20 && ema20 > ema50 && (above200 === null || above200) && slopeUp) {
     return {
       bias: 'BULLISH',
-      rationale: ema200 !== null
+      rationale: hasEma200
         ? 'Close > EMA 20 > EMA 50, price above EMA 200, positive EMA 20 slope'
-        : 'Close > EMA 20 > EMA 50 with positive EMA 20 slope (EMA 200 unavailable with < 200 candles)',
+        : 'Close > EMA 20 > EMA 50 with positive EMA 20 slope (EMA 200 UNAVAILABLE — < 200 candles)',
     };
   }
 
-  if (latestClose < ema20 && ema20 < ema50 && below200 && slopeDown) {
+  if (latestClose < ema20 && ema20 < ema50 && (below200 === null || below200) && slopeDown) {
     return {
       bias: 'BEARISH',
-      rationale: ema200 !== null
+      rationale: hasEma200
         ? 'Close < EMA 20 < EMA 50, price below EMA 200, negative EMA 20 slope'
-        : 'Close < EMA 20 < EMA 50 with negative EMA 20 slope (EMA 200 unavailable with < 200 candles)',
+        : 'Close < EMA 20 < EMA 50 with negative EMA 20 slope (EMA 200 UNAVAILABLE — < 200 candles)',
     };
   }
 

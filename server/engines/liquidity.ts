@@ -731,7 +731,7 @@ function summarizeTimeframeLiquidity(params: {
 
   return {
     timeframe: params.timeframe,
-    dataStatus: closed.length >= 60 ? 'PASS' : 'PASS',
+    dataStatus: closed.length >= 60 ? 'PASS' : 'BLOCKED',
     closedCandleCount: closed.length,
     equalHighsCount: bsl.equalPools.length,
     equalLowsCount: ssl.equalPools.length,

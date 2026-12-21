@@ -288,10 +288,18 @@ test('Phase 3 Six-Factor Confluence Matrix: evaluates all 6 factors transparentl
     spread: 1.5,
     volumeFn: (i) => (i === 119 ? 220 : 100),
   });
+  const lastBar = candles[119];
+  candles[119] = {
+    ...lastBar,
+    open: lastBar.close - 1.2,
+    low: lastBar.close - 1.3,
+    high: lastBar.close + 0.1,
+    close: lastBar.close,
+  };
 
   const tech = runTechnicalAnalysis(candles)!;
   const struct = analyzeMarketStructure(candles);
-  const conf = evaluateConfluence(tech, struct, 'LONG');
+  const conf = evaluateConfluence(tech, struct, 'LONG', undefined, candles);
 
   assert.equal(conf.factors.length, 6);
   assert.deepEqual(
@@ -303,7 +311,7 @@ test('Phase 3 Six-Factor Confluence Matrix: evaluates all 6 factors transparentl
   assert.match(conf.note, /NOT a probability/);
 
   // Opposite candidate direction must surface conflicts cleanly
-  const shortConf = evaluateConfluence(tech, struct, 'SHORT');
+  const shortConf = evaluateConfluence(tech, struct, 'SHORT', undefined, candles);
   assert.ok(shortConf.conflictingFactors >= 3);
   assert.equal(shortConf.status, 'CONFLICTING');
 });

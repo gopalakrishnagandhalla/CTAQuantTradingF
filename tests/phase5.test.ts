@@ -57,14 +57,30 @@ function makeTrendingCandles(
     const close = Math.max(5, price + delta);
     const high = Math.max(open, close) + 0.5;
     const low = Math.max(1, Math.min(open, close) - 0.5);
-    const volume = volumeExpansion && i === count - 1 ? 3000 : 1000;
+    const isLastExpanded = volumeExpansion && i === count - 1;
+    const volume = isLastExpanded ? 3000 : 1000;
+    const adjOpen = isLastExpanded
+      ? direction === 'UP'
+        ? Math.max(1, close - 0.8)
+        : close + 0.8
+      : open;
+    const adjHigh = isLastExpanded
+      ? direction === 'UP'
+        ? close + 0.1
+        : Math.max(adjOpen, close) + 0.2
+      : high;
+    const adjLow = isLastExpanded
+      ? direction === 'UP'
+        ? Math.max(1, Math.min(adjOpen, close) - 0.2)
+        : Math.max(1, close - 0.1)
+      : low;
 
     candles.push({
       openTime,
       closeTime,
-      open,
-      high,
-      low,
+      open: adjOpen,
+      high: adjHigh,
+      low: adjLow,
       close,
       volume,
       quoteVolume: volume * close,

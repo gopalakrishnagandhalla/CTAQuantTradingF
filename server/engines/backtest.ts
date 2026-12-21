@@ -8,10 +8,15 @@ import {
   type SurvivorshipBiasReport,
   type WalkForwardWindowResult,
 } from '../../src/types/market.ts';
+import { DEFAULT_AUTO_SIGNAL_CONFIG } from '../storage/signalConfigStore.ts';
 import { detectHistoricalGaps } from '../storage/historicalStore.ts';
+import { evaluateConfluence } from './confluence.ts';
 import { validateMarketDataQuality } from './dataQuality.ts';
 import { runTechnicalAnalysis } from './indicators.ts';
+import { evaluateMarketRegime } from './marketRegime.ts';
+import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
 import { buildResearchSetup } from './riskSetup.ts';
+import { evaluateSignalStrategy } from './signalStrategy.ts';
 import { analyzeMarketStructure } from './structure.ts';
 
 const BACKTEST_DISCLAIMER =
@@ -231,6 +236,7 @@ function simulateCausalRange(params: {
   segment: BacktestTradeRecord['segment'];
   walkForwardWindow?: number;
   tradeIndexOffset?: number;
+  meta?: BacktestRunMeta;
 }): CausalSimResult {
   const {
     candles,
@@ -272,9 +278,13 @@ function simulateCausalRange(params: {
   }
 
   let i = safeStart;
+  const evaluationMode = config.evaluationMode ?? 'LEGACY_RESEARCH_SETUP';
+  const stack = MTF_STACKS[config.timeframe as keyof typeof MTF_STACKS];
+
   while (i < safeEnd - 1) {
     // Strictly causal slice [0..i] — future bars > i are never passed in
     const historySlice = candles.slice(0, i + 1);
+    const currentCloseTime = historySlice[historySlice.length - 1].closeTime;
     const tech = runTechnicalAnalysis(historySlice);
     const struct = analyzeMarketStructure(historySlice);
     const setup = buildResearchSetup({
@@ -292,6 +302,73 @@ function simulateCausalRange(params: {
     ) {
       i += 1;
       continue;
+    }
+
+    if (evaluationMode === 'UNIFIED_LIVE_STRATEGY') {
+      const regime = evaluateMarketRegime({
+        closedCandles: historySlice,
+        technical: tech,
+        structure: struct,
+        timeframe: config.timeframe,
+        nowMs: currentCloseTime,
+        enforceFreshness: false,
+      });
+
+      if (!regime.directionalSuitable || !regime.allowedDirections.includes(setup.direction)) {
+        i += 1;
+        continue;
+      }
+
+      // Strictly causal HTF/LTF slices if provided: only bars already closed by currentCloseTime
+      const causalLower = params.meta?.lowerCandles
+        ? params.meta.lowerCandles.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
+        : [];
+      const causalHigher = params.meta?.higherCandles
+        ? params.meta.higherCandles.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
+        : [];
+
+      const mtf =
+        stack && causalHigher.length > 0
+          ? evaluateMtfConfirmation({
+              primaryTimeframe: config.timeframe as '5m' | '15m' | '1h' | '4h' | '1d',
+              candidateDirection: setup.direction,
+              lowerCandles: causalLower,
+              primaryCandles: historySlice,
+              higherCandles: causalHigher,
+              nowMs: currentCloseTime,
+            })
+          : null;
+
+      const confluence = evaluateConfluence(
+        tech,
+        struct,
+        setup.direction,
+        {
+          longMaxExclusive: DEFAULT_AUTO_SIGNAL_CONFIG.strategy.rsiLongMaxExclusive,
+          shortMinExclusive: DEFAULT_AUTO_SIGNAL_CONFIG.strategy.rsiShortMinExclusive,
+        },
+        historySlice
+      );
+
+      const strategyEval = evaluateSignalStrategy({
+        closedCandles: historySlice,
+        technical: tech,
+        structure: struct,
+        mtf,
+        confluence,
+        marketRegime: regime,
+        config: DEFAULT_AUTO_SIGNAL_CONFIG,
+        nowMs: currentCloseTime,
+      });
+
+      if (
+        strategyEval.status !== 'PASS' ||
+        strategyEval.candidateDirection !== setup.direction ||
+        strategyEval.confluenceStatus !== 'PASS'
+      ) {
+        i += 1;
+        continue;
+      }
     }
 
     const direction = setup.direction;
@@ -578,7 +655,8 @@ function selectBestTrainRr(
   candles: OhlcvCandle[],
   trainStartIdx: number,
   trainEndIdx: number,
-  config: BacktestConfig
+  config: BacktestConfig,
+  meta?: BacktestRunMeta
 ): { bestRr: number; bestMetrics: BacktestMetrics } {
   const candidates = Array.from(
     new Set([...WALK_FORWARD_RR_GRID, config.riskRewardRatio])
@@ -598,6 +676,7 @@ function selectBestTrainRr(
       riskRewardRatio: rr,
       startingCapital: config.initialCapitalUsdt,
       segment: 'IN_SAMPLE',
+      meta,
     });
     const m = computeBacktestMetrics(sim.trades, config.initialCapitalUsdt);
     // Require minimum training trade count to reduce single-trade overfitting / parameter leakage
@@ -621,6 +700,10 @@ function selectBestTrainRr(
 export interface BacktestRunMeta {
   dataSource?: 'PERSISTENT_STORE' | 'SYNC_AND_STORE' | 'DIRECT_INPUT';
   storedDatasetCandleCount?: number;
+  /** Optional strictly causal lower-timeframe candles for UNIFIED_LIVE_STRATEGY mode */
+  lowerCandles?: OhlcvCandle[];
+  /** Optional strictly causal higher-timeframe candles for UNIFIED_LIVE_STRATEGY mode */
+  higherCandles?: OhlcvCandle[];
 }
 
 /**
@@ -640,6 +723,11 @@ export function runHistoricalBacktest(
   const runId = `BT-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
   const emptyMetrics = computeBacktestMetrics([], config.initialCapitalUsdt);
   const dataSource = meta?.dataSource ?? config.dataSource ?? 'DIRECT_INPUT';
+  const evaluationMode = config.evaluationMode ?? 'LEGACY_RESEARCH_SETUP';
+  const dataCompleteness: NonNullable<BacktestResult['dataCompleteness']> =
+    meta?.higherCandles && meta.higherCandles.length >= 60 && config.historicalFundingRates && config.historicalFundingRates.length > 0
+      ? 'FULL_MULTI_SOURCE'
+      : 'PARTIAL_HISTORICAL_OHLCV_ONLY';
   const survivorshipBias = buildSurvivorshipBiasReport(config);
 
   const { report: dq, validClosedCandles: allValidClosed } = validateMarketDataQuality(rawCandles, {
@@ -716,6 +804,8 @@ export function runHistoricalBacktest(
       trades: [],
       survivorshipBias,
       lookAheadChecksPassed: true,
+      evaluationMode,
+      dataCompleteness,
       isSimulated: true,
       evaluatedAt,
       disclaimer: BACKTEST_DISCLAIMER,
@@ -735,6 +825,7 @@ export function runHistoricalBacktest(
     riskRewardRatio: config.riskRewardRatio,
     startingCapital: config.initialCapitalUsdt,
     segment: 'IN_SAMPLE',
+    meta,
   });
 
   const outOfSampleSim = simulateCausalRange({
@@ -746,6 +837,7 @@ export function runHistoricalBacktest(
     startingCapital: config.initialCapitalUsdt,
     segment: 'OUT_OF_SAMPLE',
     tradeIndexOffset: inSampleSim.trades.length,
+    meta,
   });
 
   const inSampleMetrics = computeBacktestMetrics(inSampleSim.trades, config.initialCapitalUsdt);
@@ -760,6 +852,7 @@ export function runHistoricalBacktest(
     riskRewardRatio: config.riskRewardRatio,
     startingCapital: config.initialCapitalUsdt,
     segment: 'IN_SAMPLE',
+    meta,
   });
 
   // Tag fullSim trades accurately by splitIdx for transparency
@@ -807,7 +900,8 @@ export function runHistoricalBacktest(
         scopedCandles,
         trainStartIdx,
         trainEndIdx,
-        config
+        config,
+        meta
       );
 
       // Apply selected RR strictly forward on unseen Test slice
@@ -821,6 +915,7 @@ export function runHistoricalBacktest(
         segment: 'WALK_FORWARD_OOS',
         walkForwardWindow: w + 1,
         tradeIndexOffset: wfAllOosTrades.length,
+        meta,
       });
       wfGapThroughStops += testSim.gapThroughStopCount;
       wfRejectedConstraints += testSim.rejectedConstraintTrades;
@@ -911,6 +1006,8 @@ export function runHistoricalBacktest(
     trades: primaryTrades,
     survivorshipBias,
     lookAheadChecksPassed: true,
+    evaluationMode,
+    dataCompleteness,
     isSimulated: true,
     evaluatedAt,
     disclaimer: BACKTEST_DISCLAIMER,

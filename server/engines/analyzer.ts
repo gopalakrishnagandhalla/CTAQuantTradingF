@@ -208,10 +208,16 @@ export async function runFullInstrumentAnalysis(params: {
   });
 
   const funding = evaluateFundingConfirmation(bundle.funding, candidateDirection, fundingCfg, nowMs);
-  const confluence = evaluateConfluence(technical, structure, candidateDirection, {
-    longMaxExclusive: config.strategy.rsiLongMaxExclusive,
-    shortMinExclusive: config.strategy.rsiShortMinExclusive,
-  });
+  const confluence = evaluateConfluence(
+    technical,
+    structure,
+    candidateDirection,
+    {
+      longMaxExclusive: config.strategy.rsiLongMaxExclusive,
+      shortMinExclusive: config.strategy.rsiShortMinExclusive,
+    },
+    validClosedCandles
+  );
 
   const verification = runIndependentResearchVerification(
     {

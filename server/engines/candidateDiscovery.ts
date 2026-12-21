@@ -580,14 +580,22 @@ export function buildAutomatedCandidateUniverse(
         taken += 1;
       }
     };
-    pickFrom(majorQueue, Math.max(pq.major, 1));
-    pickFrom(midCapQueue, Math.max(pq.midCap, 1));
-    pickFrom(microCapQueue, Math.max(pq.microCap, 1));
-    // Redistribute any remaining capacity round-robin across non-empty queues
+    const qMajor = Math.max(pq.major, 0);
+    const qMid = Math.max(pq.midCap, 0);
+    const qMicro = Math.max(pq.microCap, 0);
+    pickFrom(majorQueue, qMajor);
+    pickFrom(midCapQueue, qMid);
+    pickFrom(microCapQueue, qMicro);
+    // Redistribute any remaining capacity round-robin across non-empty queues with non-zero quota
+    const activeQueues = [
+      ...(qMajor > 0 ? [majorQueue] : []),
+      ...(qMid > 0 ? [midCapQueue] : []),
+      ...(qMicro > 0 ? [microCapQueue] : []),
+    ];
     let idx = 0;
-    while (selected.length < sc.maxAssetsPerScan) {
+    while (selected.length < sc.maxAssetsPerScan && activeQueues.length > 0) {
       let progressed = false;
-      for (const q of [majorQueue, midCapQueue, microCapQueue]) {
+      for (const q of activeQueues) {
         if (idx < q.length && selected.length < sc.maxAssetsPerScan) {
           const item = q[idx];
           if (!picked.has(item.canonicalAssetId)) {

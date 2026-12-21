@@ -215,7 +215,9 @@ export const TelegramScorecardPage: React.FC<TelegramScorecardPageProps> = ({
             >
               <option value="ALL">All Asset Profiles</option>
               <option value="MAJOR_COINS">Profile A: Major Coins</option>
-              <option value="SMALL_CAP_FUTURES">Profile B: Small-Cap Futures</option>
+              <option value="MID_CAP">Profile B: Mid-Cap ($50M–$500M)</option>
+              <option value="MICRO_CAP">Profile C: Micro-Cap ($1M–$50M)</option>
+              <option value="SMALL_CAP_FUTURES">Legacy: Small-Cap Futures</option>
             </select>
 
             <select

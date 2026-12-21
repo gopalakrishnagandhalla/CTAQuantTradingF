@@ -44,7 +44,8 @@ export function evaluateConfluence(
   technical: TechnicalAnalysisResult | null,
   structure: MarketStructureResult | null,
   candidateDirection: CandidateDirection,
-  rsiThresholds?: ConfluenceRsiThresholds
+  rsiThresholds?: ConfluenceRsiThresholds,
+  closedCandles?: ReadonlyArray<{ open: number; high: number; low: number; close: number; isClosed?: boolean }>
 ): ConfluenceResult {
   const longMax =
     typeof rsiThresholds?.longMaxExclusive === 'number' && Number.isFinite(rsiThresholds.longMaxExclusive)
@@ -159,17 +160,46 @@ export function evaluateConfluence(
     available: adx14 !== null && plusDi14 !== null && minusDi14 !== null,
   });
 
-  // 6. Relative Volume (expansion >= 1.15 confirms directional move; contraction conflicts with breakout conviction)
+  // 6. Relative Volume (high volume alone does NOT determine direction; infer direction strictly from closed-candle flow evidence)
   const relVol = technical.volume.relativeVolume;
+  const lastClosed = closedCandles
+    ? [...closedCandles].reverse().find((c) => c.isClosed !== false)
+    : undefined;
+  let candleFlowDir: DirectionalBias = 'NEUTRAL';
+  let flowLabel = 'unverified flow';
+  if (
+    lastClosed &&
+    Number.isFinite(lastClosed.open) &&
+    Number.isFinite(lastClosed.high) &&
+    Number.isFinite(lastClosed.low) &&
+    Number.isFinite(lastClosed.close)
+  ) {
+    const range = lastClosed.high - lastClosed.low;
+    const clv = range > 1e-12 ? (lastClosed.close - lastClosed.low) / range : 0.5;
+    if (lastClosed.close > lastClosed.open && clv >= 0.55) {
+      candleFlowDir = 'BULLISH';
+      flowLabel = 'bullish close';
+    } else if (lastClosed.close < lastClosed.open && clv <= 0.45) {
+      candleFlowDir = 'BEARISH';
+      flowLabel = 'bearish close';
+    } else {
+      candleFlowDir = 'NEUTRAL';
+      flowLabel = 'mixed/neutral candle';
+    }
+  }
+
   let volDir: DirectionalBias | 'UNAVAILABLE' = 'UNAVAILABLE';
   let volAlignedLong = false;
   let volAlignedShort = false;
   let volConflict = false;
-  if (relVol !== null) {
+  if (relVol !== null && Number.isFinite(relVol)) {
     if (relVol >= 1.15) {
-      volDir = candidateDirection === 'LONG' ? 'BULLISH' : candidateDirection === 'SHORT' ? 'BEARISH' : 'NEUTRAL';
-      volAlignedLong = true;
-      volAlignedShort = true;
+      volDir = candleFlowDir;
+      volAlignedLong = candleFlowDir === 'BULLISH';
+      volAlignedShort = candleFlowDir === 'BEARISH';
+      volConflict =
+        (candidateDirection === 'LONG' && candleFlowDir === 'BEARISH') ||
+        (candidateDirection === 'SHORT' && candleFlowDir === 'BULLISH');
     } else if (relVol < 0.75) {
       volDir = 'NEUTRAL';
       volConflict = candidateDirection !== 'NONE';
@@ -180,12 +210,15 @@ export function evaluateConfluence(
   const volumeFactor: ConfluenceFactor = {
     id: 'relative_volume',
     label: 'Relative Volume (vs 20 SMA)',
-    observedValue: relVol !== null ? `${relVol.toFixed(2)}x (${technical.volume.state})` : 'Unavailable',
+    observedValue:
+      relVol !== null && Number.isFinite(relVol)
+        ? `${relVol.toFixed(2)}x (${technical.volume.state}, ${flowLabel})`
+        : 'Unavailable',
     direction: volDir,
     bullishAligned: volAlignedLong,
     bearishAligned: volAlignedShort,
     conflict: volConflict,
-    available: relVol !== null,
+    available: relVol !== null && Number.isFinite(relVol),
   };
 
   const factors = [trendFactor, structFactor, rsiFactor, macdFactor, adxFactor, volumeFactor];

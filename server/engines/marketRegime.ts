@@ -1,4 +1,5 @@
 import type {
+  BtcDependencyResult,
   CandidateDirection,
   CheckStatus,
   DirectionalBias,
@@ -900,3 +901,163 @@ export function isDirectionAllowedInHierarchicalRegime(
     reason: hierarchical.reason,
   };
 }
+
+export interface ComputeBtcDependencyInput {
+  assetId: string;
+  assetCandles: OhlcvCandle[];
+  btcCandles: OhlcvCandle[];
+  candidateDirection?: CandidateDirection;
+  timeframe?: Timeframe;
+  lookbackBars?: number;
+  minOverlapBars?: number;
+  nowMs?: number;
+}
+
+/**
+ * Pure closed-candle BTC dependency analyzer.
+ * Computes aligned log-return Pearson correlation and OLS beta (Cov(asset, BTC) / Var(BTC))
+ * strictly from overlapping closed candles — zero hardcoded BTC dominance assumptions.
+ */
+export function computeBtcDependency(input: ComputeBtcDependencyInput): BtcDependencyResult {
+  const nowMs = input.nowMs ?? Date.now();
+  const evaluatedAt = new Date(nowMs).toISOString();
+  const assetId = input.assetId.toUpperCase().trim();
+  const lookbackBars = Math.max(20, Math.floor(input.lookbackBars ?? 60));
+  const minOverlapBars = Math.max(15, Math.floor(input.minOverlapBars ?? 20));
+
+  const closedAsset = input.assetCandles
+    .filter((c) => c.isClosed && Number.isFinite(c.close) && c.close > 0 && Number.isFinite(c.openTime))
+    .sort((a, b) => a.openTime - b.openTime)
+    .slice(-(lookbackBars + 1));
+
+  const closedBtc = input.btcCandles
+    .filter((c) => c.isClosed && Number.isFinite(c.close) && c.close > 0 && Number.isFinite(c.openTime))
+    .sort((a, b) => a.openTime - b.openTime)
+    .slice(-(lookbackBars + 1));
+
+  if (closedAsset.length < minOverlapBars + 1 || closedBtc.length < minOverlapBars + 1) {
+    return {
+      assetId,
+      status: 'UNAVAILABLE',
+      btcCorrelation: null,
+      btcBeta: null,
+      overlapBars: 0,
+      lookbackBars,
+      btcRegime: 'UNAVAILABLE',
+      alignedWithBtcTrend: null,
+      reason: `Insufficient closed candles for BTC dependency (asset=${closedAsset.length}, btc=${closedBtc.length}; need >= ${minOverlapBars + 1}).`,
+      evaluatedAt,
+    };
+  }
+
+  const btcReturns = new Map<number, number>();
+  for (let i = 1; i < closedBtc.length; i += 1) {
+    const r = Math.log(closedBtc[i].close / closedBtc[i - 1].close);
+    if (Number.isFinite(r)) btcReturns.set(closedBtc[i].openTime, r);
+  }
+
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (let i = 1; i < closedAsset.length; i += 1) {
+    const rAsset = Math.log(closedAsset[i].close / closedAsset[i - 1].close);
+    const rBtc = btcReturns.get(closedAsset[i].openTime);
+    if (Number.isFinite(rAsset) && rBtc !== undefined && Number.isFinite(rBtc)) {
+      xs.push(rBtc);
+      ys.push(rAsset);
+    }
+  }
+
+  if (xs.length < minOverlapBars) {
+    return {
+      assetId,
+      status: 'UNAVAILABLE',
+      btcCorrelation: null,
+      btcBeta: null,
+      overlapBars: xs.length,
+      lookbackBars,
+      btcRegime: 'UNAVAILABLE',
+      alignedWithBtcTrend: null,
+      reason: `Insufficient overlapping timestamps vs BTC (${xs.length}/${minOverlapBars} required).`,
+      evaluatedAt,
+    };
+  }
+
+  const n = xs.length;
+  const meanX = xs.reduce((s, v) => s + v, 0) / n;
+  const meanY = ys.reduce((s, v) => s + v, 0) / n;
+  let cov = 0;
+  let varX = 0;
+  let varY = 0;
+  for (let i = 0; i < n; i += 1) {
+    const dx = xs[i] - meanX;
+    const dy = ys[i] - meanY;
+    cov += dx * dy;
+    varX += dx * dx;
+    varY += dy * dy;
+  }
+
+  if (!Number.isFinite(varX) || varX <= 1e-12 || !Number.isFinite(varY) || varY <= 1e-12) {
+    return {
+      assetId,
+      status: 'UNAVAILABLE',
+      btcCorrelation: null,
+      btcBeta: null,
+      overlapBars: n,
+      lookbackBars,
+      btcRegime: 'UNAVAILABLE',
+      alignedWithBtcTrend: null,
+      reason: `Zero or degenerate return variance over ${n} overlapping bars.`,
+      evaluatedAt,
+    };
+  }
+
+  const btcCorrelation = Number((cov / Math.sqrt(varX * varY)).toFixed(4));
+  const btcBeta = Number((cov / varX).toFixed(4));
+
+  const btcRegimeAssessment =
+    closedBtc.length >= 60
+      ? evaluateMarketRegime({
+          closedCandles: input.btcCandles.filter((c) => c.isClosed),
+          timeframe: input.timeframe,
+          nowMs,
+          enforceFreshness: false,
+        })
+      : null;
+
+  const btcRegime = btcRegimeAssessment?.regime ?? 'UNAVAILABLE';
+
+  let alignedWithBtcTrend: boolean | null = null;
+  if (
+    btcRegimeAssessment &&
+    (input.candidateDirection === 'LONG' || input.candidateDirection === 'SHORT')
+  ) {
+    if (btcRegime === 'STRONG_BULLISH_TREND') {
+      alignedWithBtcTrend = input.candidateDirection === 'LONG';
+    } else if (btcRegime === 'STRONG_BEARISH_TREND') {
+      alignedWithBtcTrend = input.candidateDirection === 'SHORT';
+    }
+  }
+
+  const absCorr = Math.abs(btcCorrelation);
+  const absBeta = Math.abs(btcBeta);
+  const status: BtcDependencyResult['status'] =
+    absCorr >= 0.7 || (absCorr >= 0.55 && absBeta >= 1.2)
+      ? 'HIGH_BTC_DEPENDENT'
+      : absCorr >= 0.4
+        ? 'MODERATE_BTC_BETA'
+        : 'INDEPENDENT';
+
+  return {
+    assetId,
+    status,
+    btcCorrelation,
+    btcBeta,
+    overlapBars: n,
+    lookbackBars,
+    btcRegime,
+    alignedWithBtcTrend,
+    reason: `BTC dependency ${status}: corr=${btcCorrelation}, beta=${btcBeta} over ${n} closed overlapping bars (BTC regime=${btcRegime}).`,
+    evaluatedAt,
+  };
+}
+
