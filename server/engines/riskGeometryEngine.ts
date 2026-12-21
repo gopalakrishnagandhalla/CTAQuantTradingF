@@ -351,6 +351,8 @@ export function computePositionSizing(params: {
     maxOrderQty?: number | null;
     minNotional?: number | null;
   } | null;
+  /** When true, missing or unverified contract metadata fails closed instead of assuming multiplier=1 */
+  requireVerifiedContractMetadata?: boolean;
   autoResizeToCaps?: boolean;
   candidateAssetId?: string;
   activeSignals?: PublishedResearchSignal[];
@@ -401,11 +403,16 @@ export function computePositionSizing(params: {
     0.2,
     Number.isFinite(params.minLiquidationBufferPct) ? (params.minLiquidationBufferPct as number) : 1.0
   );
+  const hasExplicitContract = params.contract !== undefined && params.contract !== null;
+  const rawMultiplier = params.contract?.contractMultiplier;
+  const multiplierExplicitlyInvalid =
+    hasExplicitContract &&
+    'contractMultiplier' in (params.contract as object) &&
+    (rawMultiplier === null || rawMultiplier === undefined || !Number.isFinite(rawMultiplier) || rawMultiplier <= 0);
+  const multiplierRequiredAndMissing = Boolean(params.requireVerifiedContractMetadata) && (!hasExplicitContract || rawMultiplier === null || rawMultiplier === undefined || !Number.isFinite(rawMultiplier) || rawMultiplier <= 0);
   const contractMultiplier =
-    params.contract?.contractMultiplier &&
-    Number.isFinite(params.contract.contractMultiplier) &&
-    params.contract.contractMultiplier > 0
-      ? params.contract.contractMultiplier
+    rawMultiplier !== null && rawMultiplier !== undefined && Number.isFinite(rawMultiplier) && rawMultiplier > 0
+      ? rawMultiplier
       : 1;
   const qtyStep = params.contract?.quantityStep ?? null;
 
@@ -460,6 +467,11 @@ export function computePositionSizing(params: {
   if (!slippageValid) {
     inputBlockingReasons.push(
       'Missing or invalid execution cost input: slippageBps (per-side beyond top-of-book) must be a finite non-negative number'
+    );
+  }
+  if (multiplierExplicitlyInvalid || multiplierRequiredAndMissing) {
+    inputBlockingReasons.push(
+      `Missing or invalid contract metadata: contractMultiplier must be a finite positive number (got ${String(rawMultiplier)})`
     );
   }
 

@@ -3131,6 +3131,7 @@ export interface StrategyCoordinationResult {
   alternativeEligibleStrategies: ModularStrategyId[];
   selectionBasis:
     | 'OOS_EXPECTANCY'
+    | 'AMBIGUOUS_MULTI_STRATEGY_NO_OOS'
     | 'DETERMINISTIC_PRIORITY_AND_RR'
     | 'SINGLE_ELIGIBLE'
     | 'CONFLICT_FAIL_CLOSED'

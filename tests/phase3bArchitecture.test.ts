@@ -262,6 +262,25 @@ test('Phase 3B StrategyCoordinator: duplicate suppression & deterministic arbitr
     trend: { ema20: 118, ema50: 112, ema200: 100, ema20SlopePct: 0.4, ema50SlopePct: 0.25, directionalBias: 'BULLISH', rationale: 'test' },
     momentum: { rsi14: 64, macd: 1.5, macdSignal: 1.0, macdHistogram: 0.5, adx14: 26, plusDi14: 28, minusDi14: 12 },
   });
+  // Phase 4 default: multiple same-direction strategies without sufficient OOS evidence fail closed
+  const failClosed = coordinateStrategies({
+    assetId: 'BTC',
+    timeframe: '1h',
+    closedCandles: candles,
+    technical: tech,
+    structure: makeStructure(),
+    marketRegime: makeRegime('STRONG_BULLISH_TREND'),
+    requireEmaSlope: false,
+  });
+  assert.equal(failClosed.status, 'UNCONFIRMED');
+  assert.equal(failClosed.selectionBasis, 'AMBIGUOUS_MULTI_STRATEGY_NO_OOS');
+  assert.equal(failClosed.selectedStrategyId, null);
+  assert.ok(failClosed.alternativeEligibleStrategies.includes('BREAKOUT_RETEST'));
+  assert.ok(failClosed.alternativeEligibleStrategies.includes('TREND_CONTINUATION'));
+  assert.equal(failClosed.signal_approved, false);
+  assert.equal(failClosed.execution_enabled, false);
+
+  // Explicit opt-in legacy priority policy remains available when requested explicitly
   const first = coordinateStrategies({
     assetId: 'BTC',
     timeframe: '1h',
@@ -270,6 +289,7 @@ test('Phase 3B StrategyCoordinator: duplicate suppression & deterministic arbitr
     structure: makeStructure(),
     marketRegime: makeRegime('STRONG_BULLISH_TREND'),
     requireEmaSlope: false,
+    selectionPolicy: 'DOCUMENTED_PRIORITY',
   });
   assert.equal(first.status, 'SELECTED');
   assert.equal(first.selectedStrategyId, 'BREAKOUT_RETEST');
@@ -285,6 +305,7 @@ test('Phase 3B StrategyCoordinator: duplicate suppression & deterministic arbitr
     structure: makeStructure(),
     marketRegime: makeRegime('STRONG_BULLISH_TREND'),
     requireEmaSlope: false,
+    selectionPolicy: 'DOCUMENTED_PRIORITY',
     recentEventKeys: new Set([first.eventDedupeKey as string]),
   });
   assert.equal(dup.duplicateSuppressed, true);

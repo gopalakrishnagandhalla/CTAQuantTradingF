@@ -105,6 +105,10 @@ export interface CandidatePipelineSnapshotInput {
   activeAssetCandles?: Map<string, OhlcvCandle[]>;
   btcCandles?: OhlcvCandle[];
   config?: AutoSignalConfig;
+  /** Optional explicit strategy selection mode. Defaults to 'LEGACY' for backward compatibility with existing tests; coordinator conflicts always fail closed. */
+  strategyMode?: 'LEGACY' | 'COORDINATED';
+  /** Optional arbitration policy passed through to coordinateStrategies (defaults to FAIL_CLOSED_WITHOUT_OOS). */
+  selectionPolicy?: 'FAIL_CLOSED_WITHOUT_OOS' | 'DOCUMENTED_PRIORITY';
   nowMs?: number;
 }
 
@@ -635,6 +639,7 @@ export function evaluateCandidatePipelineFromSnapshot(
     requireEmaSlope: config.strategy.requireEmaSlope,
     rsiLongMaxExclusive: config.strategy.rsiLongMaxExclusive,
     rsiShortMinExclusive: config.strategy.rsiShortMinExclusive,
+    selectionPolicy: input.selectionPolicy ?? 'FAIL_CLOSED_WITHOUT_OOS',
     dataCompleteness:
       mtf && selectedFunding && liquidity.spreadBps !== null && chosenSnap?.contract
         ? 'FULL_MULTI_SOURCE'
@@ -642,6 +647,11 @@ export function evaluateCandidatePipelineFromSnapshot(
           ? 'PARTIAL_OHLCV_PLUS_HTF'
           : 'PARTIAL_OHLCV_ONLY',
   });
+
+  const effectiveStrategyMode = input.strategyMode ?? 'LEGACY';
+  const coordinatorConflict = strategyCoordination.conflictingDirections === true;
+  const coordinatedRejected =
+    effectiveStrategyMode === 'COORDINATED' && strategyCoordination.status !== 'SELECTED';
 
   const riskPlan = buildMultiTargetRiskPlan({
     direction: resolvedDirection,
@@ -917,6 +927,13 @@ export function evaluateCandidatePipelineFromSnapshot(
   if (verification.overallStatus === 'BLOCKED') blockingReasons.push(...verification.rejectionReasons);
   if (verification.overallStatus === 'FAIL') rejectionReasons.push(...verification.rejectionReasons);
 
+  if (coordinatorConflict) {
+    rejectionReasons.push(...strategyCoordination.rationale);
+  }
+  if (coordinatedRejected) {
+    rejectionReasons.push(...strategyCoordination.rationale);
+  }
+
   const uniqueBlocking = Array.from(new Set(blockingReasons));
   const uniqueRejection = Array.from(new Set(rejectionReasons));
 
@@ -925,7 +942,11 @@ export function evaluateCandidatePipelineFromSnapshot(
     marketRegime.directionalSuitable &&
     hierarchicalRegime.effectiveAllowed &&
     hierarchicalRegime.dataStatus === 'PASS' &&
-    strategyEvaluation.status === 'PASS' &&
+    !coordinatorConflict &&
+    !coordinatedRejected &&
+    (effectiveStrategyMode === 'COORDINATED'
+      ? strategyCoordination.status === 'SELECTED'
+      : strategyEvaluation.status === 'PASS') &&
     regimeDirectionCheck.allowed &&
     hierarchicalStrictCheck.allowed &&
     (resolvedDirection === 'LONG' || resolvedDirection === 'SHORT') &&

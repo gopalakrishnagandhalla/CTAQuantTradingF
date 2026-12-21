@@ -691,8 +691,10 @@ function simulateCausalRange(params: {
       sb.finalQualified += 1;
     }
 
-    const t1Rr = riskRewardRatio >= 2 ? 1.0 : round4(riskRewardRatio * 0.45);
-    const t2Rr = riskRewardRatio >= 2 ? round4(Math.min(riskRewardRatio * 0.72, riskRewardRatio - 0.25)) : round4(riskRewardRatio * 0.75);
+    const effectiveTargetRr =
+      riskPerUnit > 0 ? Math.abs(targetPrice - fillEntry) / riskPerUnit : riskRewardRatio;
+    const t1Rr = round4(effectiveTargetRr * (effectiveTargetRr >= 2 ? 0.38 : 0.35));
+    const t2Rr = round4(effectiveTargetRr * 0.7);
     const t1Price = direction === 'LONG' ? fillEntry + riskPerUnit * t1Rr : fillEntry - riskPerUnit * t1Rr;
     const t2Price = direction === 'LONG' ? fillEntry + riskPerUnit * t2Rr : fillEntry - riskPerUnit * t2Rr;
     const t3Price = targetPrice;
@@ -1049,11 +1051,23 @@ export function runHistoricalBacktest(
   const { gapCount } = detectHistoricalGaps(scopedCandles, config.timeframe);
   const storedDatasetCandleCount = meta?.storedDatasetCandleCount ?? allValidClosed.length;
 
-  if (criticalDataErrors.length > 0 || scopedCandles.length < 120) {
+  const rawContractMult = config.contractConstraints?.contractMultiplier;
+  const invalidContractMult =
+    config.contractConstraints !== undefined &&
+    'contractMultiplier' in config.contractConstraints &&
+    rawContractMult !== undefined &&
+    (!Number.isFinite(rawContractMult) || rawContractMult <= 0);
+
+  if (criticalDataErrors.length > 0 || scopedCandles.length < 120 || invalidContractMult) {
     return {
       runId,
       status: 'BLOCKED',
       blockingReasons: [
+        ...(invalidContractMult
+          ? [
+              `Invalid contractConstraints.contractMultiplier (${String(rawContractMult)}): must be a finite positive number.`,
+            ]
+          : []),
         ...criticalDataErrors.map((c) => c.detail),
         ...(scopedCandles.length < 120
           ? [

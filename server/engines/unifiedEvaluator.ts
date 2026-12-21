@@ -193,12 +193,14 @@ export function evaluateMarketSnapshot(
   });
 
   const stack = MTF_STACKS[snapshot.timeframe as keyof typeof MTF_STACKS];
-  const provisionalDir =
-    marketRegime.regime === 'STRONG_BULLISH_TREND'
-      ? 'LONG'
-      : marketRegime.regime === 'STRONG_BEARISH_TREND'
-        ? 'SHORT'
-        : 'NONE';
+  const provisionalDir: 'LONG' | 'SHORT' | 'NONE' =
+    marketRegime.allowedDirections.length === 1
+      ? marketRegime.allowedDirections[0]
+      : technical?.trend.directionalBias === 'BULLISH'
+        ? 'LONG'
+        : technical?.trend.directionalBias === 'BEARISH'
+          ? 'SHORT'
+          : 'NONE';
 
   const mtf =
     stack && causalHigher.length >= 20 && provisionalDir !== 'NONE'

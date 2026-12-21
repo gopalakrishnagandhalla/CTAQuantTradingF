@@ -45,8 +45,8 @@ export function selectMetaStrategy(params: {
       rejectionReason = ev.blockingReasons[0] ?? 'Strategy trigger conditions not met';
     } else if (!eligibleByOosSample) {
       rejectionReason = `Insufficient OOS sample (${oosTradeCount}/${minRequiredOosTrades} trades required)`;
-    } else if (oosNetExpectancyR === null || oosNetExpectancyR <= 0) {
-      rejectionReason = `Non-positive historical OOS net expectancy (${oosNetExpectancyR ?? 'N/A'}R)`;
+    } else if (oosNetExpectancyR === null || !Number.isFinite(oosNetExpectancyR) || oosNetExpectancyR <= 0) {
+      rejectionReason = `Non-positive or non-finite historical OOS net expectancy (${oosNetExpectancyR ?? 'N/A'}R)`;
     } else if (oos) {
       if (!bestMetrics || oosNetExpectancyR > (bestMetrics.oosNetExpectancyR ?? -Infinity)) {
         bestEval = ev;

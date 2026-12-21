@@ -41,10 +41,45 @@ async function enforceRateLimit(exchange: ExchangeId, minDelayMs: number): Promi
   lastExchangeCallMs.set(exchange, Date.now());
 }
 
+async function fetchWithRetry(
+  fetchFn: typeof fetch,
+  url: string,
+  opts: { exchange: ExchangeId; minDelayMs: number; maxRetries: number; retryBaseDelayMs: number }
+): Promise<{ res: Response | null; error: string | null; attempts: number }> {
+  let attempts = 0;
+  let lastError: string | null = null;
+  for (let attempt = 0; attempt <= opts.maxRetries; attempt += 1) {
+    attempts = attempt + 1;
+    await enforceRateLimit(opts.exchange, opts.minDelayMs);
+    try {
+      const res = await fetchFn(url);
+      if (res.ok) {
+        return { res, error: null, attempts };
+      }
+      lastError = `HTTP ${res.status}`;
+      const retryable = res.status === 429 || (res.status >= 500 && res.status <= 599);
+      if (!retryable || attempt === opts.maxRetries) {
+        return { res, error: lastError, attempts };
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      if (attempt === opts.maxRetries) {
+        return { res: null, error: lastError, attempts };
+      }
+    }
+    const backoffMs = opts.retryBaseDelayMs * Math.pow(2, attempt);
+    if (backoffMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    }
+  }
+  return { res: null, error: lastError, attempts };
+}
+
 /**
  * Controlled, rate-limited public historical archive collector (Phase 3B).
  * - Uses supported public REST endpoints ONLY (no private API keys).
  * - Respects provider rate limits, deduplicates on save, supports restart/resume.
+ * - Retries transient HTTP 429/5xx and network failures with bounded exponential backoff.
  * - Explicitly logs retrieval quality, gaps, and REST order-book backfill limitations.
  * - Never fabricates missing OHLCV, funding, spread, or order-book history.
  */
@@ -55,12 +90,17 @@ export async function collectBinancePublicArchive(params: {
   candleLimit?: number;
   fundingLimit?: number;
   minDelayMs?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
   maxOrderBookSnapshots?: number;
   fetchImpl?: typeof fetch;
 }): Promise<HistoricalCollectionSummary> {
   const fetchFn = params.fetchImpl ?? fetch;
   const sym = params.exchangeSymbol.toUpperCase().trim();
   const minDelayMs = Math.max(0, params.minDelayMs ?? 300);
+  const maxRetries = Math.min(4, Math.max(0, Math.floor(params.maxRetries ?? 2)));
+  const retryBaseDelayMs = Math.max(0, params.retryBaseDelayMs ?? 250);
+  const retryOpts = { exchange: 'binance' as ExchangeId, minDelayMs, maxRetries, retryBaseDelayMs };
   const candleLimit = Math.min(1000, Math.max(50, params.candleLimit ?? 500));
   const fundingLimit = Math.min(500, Math.max(1, params.fundingLimit ?? 100));
   const receivedAt = Date.now();
@@ -76,9 +116,12 @@ export async function collectBinancePublicArchive(params: {
 
   // 1. Instrument / contract metadata snapshot (versioned)
   try {
-    await enforceRateLimit('binance', minDelayMs);
-    const metaRes = await fetchFn(`https://fapi.binance.com/fapi/v1/exchangeInfo`);
-    if (metaRes.ok) {
+    const { res: metaRes, error: metaErr } = await fetchWithRetry(
+      fetchFn,
+      `https://fapi.binance.com/fapi/v1/exchangeInfo`,
+      retryOpts
+    );
+    if (metaRes && metaRes.ok) {
       const json = (await metaRes.json()) as {
         symbols?: Array<{
           symbol: string;
@@ -111,7 +154,22 @@ export async function collectBinancePublicArchive(params: {
         metadataVersion = ver.metadataVersion;
       }
     } else {
-      errors.push(`exchangeInfo HTTP ${metaRes.status}`);
+      const errMsg = `exchangeInfo ${metaErr ?? 'failed'}`;
+      errors.push(errMsg);
+      appendRetrievalQualityRecord({
+        exchange: 'binance',
+        exchangeSymbol: sym,
+        canonicalAssetId: params.canonicalAssetId,
+        observationType: 'METADATA',
+        observationTimestamp: receivedAt,
+        receivedTimestamp: Date.now(),
+        source: 'BINANCE_PUBLIC_EXCHANGE_INFO',
+        status: 'FAILED',
+        recordsAdded: 0,
+        gapsDetected: 0,
+        error: errMsg,
+        contractMetadataVersion: metadataVersion ?? 'v1',
+      });
     }
   } catch (err) {
     errors.push(`exchangeInfo: ${err instanceof Error ? err.message : String(err)}`);
@@ -119,11 +177,12 @@ export async function collectBinancePublicArchive(params: {
 
   // 2. Closed OHLCV candles (paginated/restart-safe merge inside historicalStore)
   try {
-    await enforceRateLimit('binance', minDelayMs);
-    const kRes = await fetchFn(
-      `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(sym)}&interval=${params.timeframe}&limit=${candleLimit}`
+    const { res: kRes, error: kErr } = await fetchWithRetry(
+      fetchFn,
+      `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(sym)}&interval=${params.timeframe}&limit=${candleLimit}`,
+      retryOpts
     );
-    if (kRes.ok) {
+    if (kRes && kRes.ok) {
       const rows = (await kRes.json()) as unknown[][];
       const nowMs = Date.now();
       const candles: OhlcvCandle[] = rows.map((r) => ({
@@ -163,7 +222,23 @@ export async function collectBinancePublicArchive(params: {
         contractMetadataVersion: metadataVersion ?? 'v1',
       });
     } else {
-      errors.push(`klines HTTP ${kRes.status}`);
+      const errMsg = `klines ${kErr ?? 'failed'}`;
+      errors.push(errMsg);
+      appendRetrievalQualityRecord({
+        exchange: 'binance',
+        exchangeSymbol: sym,
+        canonicalAssetId: params.canonicalAssetId,
+        observationType: 'OHLCV',
+        timeframe: params.timeframe,
+        observationTimestamp: receivedAt,
+        receivedTimestamp: Date.now(),
+        source: 'BINANCE_PUBLIC_KLINES',
+        status: 'FAILED',
+        recordsAdded: 0,
+        gapsDetected: 0,
+        error: errMsg,
+        contractMetadataVersion: metadataVersion ?? 'v1',
+      });
     }
   } catch (err) {
     errors.push(`klines: ${err instanceof Error ? err.message : String(err)}`);
@@ -171,11 +246,12 @@ export async function collectBinancePublicArchive(params: {
 
   // 3. Historical funding rate observations
   try {
-    await enforceRateLimit('binance', minDelayMs);
-    const fRes = await fetchFn(
-      `https://fapi.binance.com/fapi/v1/fundingRate?symbol=${encodeURIComponent(sym)}&limit=${fundingLimit}`
+    const { res: fRes, error: fErr } = await fetchWithRetry(
+      fetchFn,
+      `https://fapi.binance.com/fapi/v1/fundingRate?symbol=${encodeURIComponent(sym)}&limit=${fundingLimit}`,
+      retryOpts
     );
-    if (fRes.ok) {
+    if (fRes && fRes.ok) {
       const rows = (await fRes.json()) as Array<{ fundingTime: number; fundingRate: string }>;
       const obs: HistoricalFundingObservation[] = rows.map((r) => ({
         observationTimestamp: Number(r.fundingTime),
@@ -194,7 +270,22 @@ export async function collectBinancePublicArchive(params: {
       });
       fundingAdded = saved.addedCount;
     } else {
-      errors.push(`fundingRate HTTP ${fRes.status}`);
+      const errMsg = `fundingRate ${fErr ?? 'failed'}`;
+      errors.push(errMsg);
+      appendRetrievalQualityRecord({
+        exchange: 'binance',
+        exchangeSymbol: sym,
+        canonicalAssetId: params.canonicalAssetId,
+        observationType: 'FUNDING',
+        observationTimestamp: receivedAt,
+        receivedTimestamp: Date.now(),
+        source: 'BINANCE_PUBLIC_FUNDING',
+        status: 'FAILED',
+        recordsAdded: 0,
+        gapsDetected: 0,
+        error: errMsg,
+        contractMetadataVersion: metadataVersion ?? 'v1',
+      });
     }
   } catch (err) {
     errors.push(`fundingRate: ${err instanceof Error ? err.message : String(err)}`);
@@ -202,9 +293,12 @@ export async function collectBinancePublicArchive(params: {
 
   // 4. Current forward-only L2 order-book + top-of-book spread snapshot (retention-capped)
   try {
-    await enforceRateLimit('binance', minDelayMs);
-    const dRes = await fetchFn(`https://fapi.binance.com/fapi/v1/depth?symbol=${encodeURIComponent(sym)}&limit=20`);
-    if (dRes.ok) {
+    const { res: dRes, error: dErr } = await fetchWithRetry(
+      fetchFn,
+      `https://fapi.binance.com/fapi/v1/depth?symbol=${encodeURIComponent(sym)}&limit=20`,
+      retryOpts
+    );
+    if (dRes && dRes.ok) {
       const book = (await dRes.json()) as {
         T?: number;
         bids?: Array<[string, string]>;
@@ -258,7 +352,22 @@ export async function collectBinancePublicArchive(params: {
         orderBookSnapshotRecorded = true;
       }
     } else {
-      errors.push(`depth HTTP ${dRes.status}`);
+      const errMsg = `depth ${dErr ?? 'failed'}`;
+      errors.push(errMsg);
+      appendRetrievalQualityRecord({
+        exchange: 'binance',
+        exchangeSymbol: sym,
+        canonicalAssetId: params.canonicalAssetId,
+        observationType: 'ORDER_BOOK',
+        observationTimestamp: receivedAt,
+        receivedTimestamp: Date.now(),
+        source: 'BINANCE_PUBLIC_DEPTH',
+        status: 'FAILED',
+        recordsAdded: 0,
+        gapsDetected: 0,
+        error: errMsg,
+        contractMetadataVersion: metadataVersion ?? 'v1',
+      });
     }
   } catch (err) {
     errors.push(`depth: ${err instanceof Error ? err.message : String(err)}`);

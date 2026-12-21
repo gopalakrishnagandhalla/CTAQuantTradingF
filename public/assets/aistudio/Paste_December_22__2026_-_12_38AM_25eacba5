@@ -1,0 +1,1444 @@
+# PHASE 4 — INDEPENDENT INTEGRATION, EXECUTION-SAFETY & QUANT VALIDATION
+
+## PROJECT
+
+Repository: https://github.com/gopalakrishnagandhalla/CTAQuantTradingF
+
+Project: CTA Quant Trading Framework
+
+Branch: main
+
+Previous implementation: Phase 3B — Modular Strategy Architecture, Unified Evaluator, Cost-Aware Risk Sizing, Historical Data Collection.
+
+Previously observed commit: `76e9776249f086d10b5471f888759333a1fddd7f`
+
+IMPORTANT: Verify the actual current GitHub HEAD before doing anything. Do not assume the repository still has the previously observed commit.
+
+---
+
+# 1. YOUR ROLE
+
+Act as a senior Quantitative Research Engineer, Trading Systems Architect, Algorithmic Trading Risk Engineer, Backtesting Auditor, and Independent Software QA Engineer.
+
+You must conduct an independent, evidence-driven audit of the entire CTAQuantTradingF repository.
+
+Do not behave like a code generator that blindly adds features.
+
+Your responsibilities are to:
+
+1. Understand the entire existing architecture.
+2. Trace the complete signal-generation lifecycle.
+3. Find integration conflicts between Phase 3B modules and legacy modules.
+4. Audit all five independent trading strategies.
+5. Verify risk sizing and contract quantity calculations.
+6. Verify funding, trading fees, spread, slippage and market impact calculations.
+7. Audit backtesting for lookahead bias and unrealistic fills.
+8. Verify historical data collection and storage reliability.
+9. Validate out-of-sample testing methodology.
+10. Verify that all safety controls remain active.
+11. Fix reproducible code defects with focused regression tests.
+12. Produce a detailed evidence-based Phase 4 audit report.
+
+Do not claim that a feature works merely because a file, function, interface, or test exists.
+
+Trace the actual runtime call path and verify its behavior.
+
+---
+
+# 2. ABSOLUTE SAFETY REQUIREMENTS
+
+These requirements override every other instruction in this project.
+
+## 2.1 Live execution must remain disabled
+
+The following must remain unchanged throughout Phase 4:
+
+```ts
+signal_approved: false
+execution_enabled: false
+```
+
+Do not enable:
+- Live trading.
+- Automatic order placement.
+- Real exchange order execution.
+- Automatic leverage changes.
+- Private exchange account operations.
+- Automatic capital allocation.
+- Telegram-triggered trading commands.
+- Any autonomous execution pathway.
+
+You may test public exchange market-data integrations and local paper simulations.
+
+Never submit a real order, even if a test or configuration appears to permit it.
+
+## 2.2 Do not modify saved runtime configuration
+
+Do not modify:
+
+- `data/auto-signal-config.json`
+- Existing published signal history.
+- Signal notification history.
+- Existing worker state.
+- API credentials.
+- Firebase configuration.
+- `.env` files.
+- Telegram configuration.
+- Exchange API credentials.
+
+Previously observed scanner settings were:
+
+- Profile: BOTH
+- maxAssetsPerScan: 12
+- Major quota: 5
+- Mid-cap quota: 7
+- Micro-cap quota: 6
+
+Re-read the actual configuration before reporting its current values.
+
+Do not change BOTH to ALL.
+Do not increase maxAssetsPerScan.
+Do not apply any scanner migration preview.
+
+A configuration migration can only be proposed as a separate preview. It must remain unapplied.
+
+## 2.3 No destructive operations
+
+Never:
+- Delete existing trading records.
+- Reset production data.
+- Clear published signal history.
+- Rewrite previous trades.
+- Remove existing tests to make the test suite pass.
+- Replace working architecture with a smaller simplified implementation.
+- Introduce fake market data into production paths.
+
+Use isolated temporary directories and test fixtures for tests.
+
+## 2.4 Repository integrity
+
+Before editing:
+
+1. Confirm current branch.
+2. Record current HEAD SHA.
+3. Inspect git status.
+4. Identify uncommitted changes.
+5. Preserve existing user changes.
+6. Record package versions and available scripts.
+7. Identify all existing test suites.
+
+Do not overwrite user work.
+
+Do not automatically commit, push, force-push, or reset Git history.
+
+---
+
+# 3. PHASE 4 — BASELINE AUDIT
+
+First inspect the entire repository.
+
+At minimum, inspect:
+
+```text
+server/
+server/engines/
+server/engines/strategies/
+server/providers/
+server/routes/
+server/storage/
+src/types/
+tests/
+data/
+package.json
+tsconfig.json
+```
+
+Also inspect:
+- All relevant configuration files.
+- All exchange provider adapters.
+- All signal persistence functions.
+- Every trading-related API endpoint.
+- All scheduled workers.
+- All market-data collection functions.
+- All order execution references, if any.
+
+Create a dependency map showing how the following modules interact:
+
+```text
+Market Data Providers
+        |
+        v
+Historical / Live Data Validation
+        |
+        v
+Market Snapshot Construction
+        |
+        v
+Technical Indicators
+        |
+        v
+Market Structure
+        |
+        v
+Market Regime Detection
+        |
+        v
+MTF Confirmation
+        |
+        v
+Independent Strategy Evaluation
+        |
+        v
+Strategy Coordinator
+        |
+        v
+Liquidity / Funding / Venue Validation
+        |
+        v
+Risk Geometry & Cost-Aware Sizing
+        |
+        v
+Independent Verification
+        |
+        v
+Signal Qualification
+        |
+        v
+Paper Signal Publication
+        |
+        v
+Performance & Research Analytics
+```
+
+Verify whether this diagram matches actual code.
+
+Correct the diagram if the real architecture differs.
+
+For every stage, identify:
+
+- Input data.
+- Output data.
+- Required fields.
+- Validation conditions.
+- Possible failure conditions.
+- Error handling.
+- Whether the stage is actually called in production.
+- Whether the stage can be bypassed accidentally.
+
+Produce an actual source-file reference for every important finding.
+
+---
+
+# 4. CRITICAL AUDIT A — LEGACY STRATEGY VS PHASE 3B COORDINATOR
+
+This is one of the highest-priority tasks.
+
+Inspect:
+
+```text
+server/engines/signalPipeline.ts
+server/engines/signalStrategy.ts
+server/engines/strategies/strategyCoordinator.ts
+server/engines/unifiedEvaluator.ts
+server/engines/backtest.ts
+```
+
+The new modular strategies are:
+
+1. TREND_CONTINUATION
+2. BREAKOUT_RETEST
+3. PULLBACK
+4. LIQUIDITY_SWEEP_REVERSAL
+5. MEAN_REVERSION
+
+The previous architecture also included the legacy `evaluateSignalStrategy()` function.
+
+## 4.1 Trace the complete qualification path
+
+Trace the code from:
+
+`evaluateCandidatePipelineFromSnapshot()`
+
+through every subsequent stage until the final signal qualification and publication decision.
+
+Determine:
+
+- Is `coordinateStrategies()` actually called?
+- Is it called for every eligible candidate?
+- Is the selected strategy passed into subsequent stages?
+- Is its direction preserved?
+- Is its stop-loss and target plan preserved?
+- Is its risk/reward ratio preserved?
+- Is its strategy identity stored in the published signal?
+- Does the legacy `strategyEvaluation` remain a mandatory gate?
+- Does the old RSI pullback condition still block BREAKOUT_RETEST or TREND_CONTINUATION?
+- Does the pipeline accidentally evaluate the same strategy twice?
+- Can the legacy path override the coordinator result?
+- Can a legacy PASS result publish a signal when the new coordinator has no valid strategy?
+
+Do not infer the answer from imports. Trace every conditional and return statement.
+
+## 4.2 Establish one explicit strategy architecture
+
+The system must have a clearly documented final strategy decision.
+
+Separate:
+
+A. Strategy-specific entry conditions.
+
+B. Global safety and qualification conditions.
+
+The following must remain independent global safety gates:
+
+- Market-data quality.
+- Closed-candle validation.
+- Market-regime compatibility.
+- MTF validation where required.
+- Instrument identity verification.
+- Liquidity validation.
+- Correlation risk validation.
+- Venue execution quality.
+- Cost-aware risk sizing.
+- Independent research verification.
+- Duplicate event suppression.
+
+No modular strategy should bypass mandatory safety gates.
+
+At the same time, a strategy must not be rejected merely because another strategy's philosophy requires a different RSI or entry condition.
+
+For example:
+
+- BREAKOUT_RETEST must not inherit PULLBACK's RSI threshold.
+- TREND_CONTINUATION must not require a fresh BOS if its design only requires an established trend.
+- PULLBACK must enforce its own pullback-specific RSI conditions.
+- MEAN_REVERSION must not operate in unsuitable directional regimes.
+- LIQUIDITY_SWEEP_REVERSAL must require confirmed sweep/reclaim and structure evidence.
+
+## 4.3 Required tests
+
+Add integration tests proving:
+
+1. A valid breakout is not blocked by pullback RSI.
+2. A valid trend continuation is not blocked by the old pullback condition.
+3. A valid pullback still requires its own RSI condition.
+4. Mean reversion remains blocked in unsuitable directional regimes.
+5. A failed data-quality check blocks every strategy.
+6. A failed instrument identity check blocks every strategy.
+7. A failed risk-sizing check prevents final qualification.
+8. A conflicting LONG/SHORT decision fails closed.
+9. The final pipeline preserves selected strategy identity.
+10. No legacy path can bypass coordinator failure.
+11. Duplicate events are suppressed consistently.
+12. Signal publication cannot occur when mandatory validation fails.
+
+Do not remove the legacy code merely because it is old. First establish whether it is still needed and what responsibility it has.
+
+---
+
+# 5. CRITICAL AUDIT B — STRATEGY COORDINATION & SELECTION
+
+Inspect:
+
+```text
+server/engines/strategies/strategyCoordinator.ts
+server/engines/strategies/metaStrategySelector.ts
+server/engines/strategies/trendContinuation.ts
+server/engines/strategies/breakoutRetest.ts
+server/engines/strategies/pullback.ts
+server/engines/strategies/liquiditySweepReversal.ts
+server/engines/strategies/meanReversion.ts
+```
+
+## 5.1 Audit strategy independence
+
+Verify that each strategy:
+
+- Has its own entry logic.
+- Has its own regime requirements.
+- Has its own stop-loss calculation.
+- Has its own target calculation.
+- Has its own invalidation conditions.
+- Uses closed candles only.
+- Reports missing data accurately.
+- Reports blocking reasons.
+- Does not fabricate confidence or probabilities.
+- Does not borrow irrelevant conditions from other strategies.
+
+## 5.2 Investigate strategy priority
+
+The previously inspected fallback priority was:
+
+```ts
+LIQUIDITY_SWEEP_REVERSAL: 1
+BREAKOUT_RETEST: 2
+PULLBACK: 3
+TREND_CONTINUATION: 4
+MEAN_REVERSION: 5
+```
+
+The earlier Phase 3B report showed poor in-sample Liquidity Sweep Reversal results:
+
+- 102 trades.
+- Win rate: 37.3%.
+- Profit factor: 0.590.
+- Net PnL: approximately -$2,345.
+- 101 LONG trades and 1 SHORT trade.
+
+These figures came from a limited historical sample and are not sufficient to establish long-term strategy performance. Nevertheless, they make the current hard-coded priority a serious research concern.
+
+Do not blindly replace this priority with another arbitrary ranking.
+
+Evaluate these alternatives:
+
+A. Sufficient independent OOS performance records select the strategy.
+
+B. If there is insufficient OOS evidence and multiple strategies qualify, return an explicit research-only ambiguous state and publish no actionable signal.
+
+C. Alternatively, use a documented regime-specific arbitration policy only when independently validated.
+
+The default must not silently treat a strategy's priority number as evidence of profitability.
+
+If you modify the selection logic:
+
+- Document the selection methodology.
+- Preserve fail-closed behavior.
+- Add tests for multiple same-direction strategies.
+- Add tests for opposite-direction conflicts.
+- Add tests for missing OOS records.
+- Add tests for insufficient OOS trade counts.
+- Add tests for negative expectancy.
+- Add tests for insufficient sample sizes.
+- Add tests for duplicate events.
+
+Never choose a strategy solely because its name or fixed priority makes it appear more attractive.
+
+## 5.3 Strategy diagnostics
+
+For each strategy, record:
+
+- Evaluated candidates.
+- Regime-eligible candidates.
+- Setup-qualified candidates.
+- Entry-qualified candidates.
+- MTF-qualified candidates.
+- Liquidity-qualified candidates.
+- Risk-qualified candidates.
+- Final qualified signals.
+- First blocking reason.
+- All blocking reasons.
+- LONG/SHORT distribution.
+- Performance by market regime.
+
+Do not combine independent funnel counts as if they were mutually exclusive.
+
+---
+
+# 6. CRITICAL AUDIT C — RISK GEOMETRY & POSITION SIZING
+
+Inspect:
+
+```text
+server/engines/riskGeometryEngine.ts
+server/engines/backtest.ts
+server/engines/signalPipeline.ts
+```
+
+The system must calculate position sizing consistently across live-market research, paper trading, and historical backtesting.
+
+## 6.1 Validate the risk budget
+
+For every candidate:
+
+- Account capital must be valid.
+- Risk percentage must be valid.
+- Entry price must be valid.
+- Stop-loss must be valid.
+- Direction must be valid.
+- Contract metadata must be validated.
+- Quantity step must be respected.
+- Minimum quantity must be respected.
+- Minimum notional must be respected.
+- Tick size must be respected.
+- Trading fees must be included.
+- Spread must be included.
+- Slippage must be included.
+- Market impact must be handled consistently.
+
+Missing required contract information must fail closed rather than silently assume a multiplier of 1.
+
+## 6.2 Contract multiplier audit
+
+Explicitly verify quantity semantics for:
+
+- Binance linear perpetuals.
+- OKX linear contracts.
+- Bybit linear contracts.
+- Any other enabled derivative venue.
+
+Verify the relationship between:
+
+```text
+contractQty
+baseUnitQty
+quoteNotionalUsdt
+contractMultiplier
+quantityStep
+recommendedBaseQty
+```
+
+Never assume all exchanges use identical contract units.
+
+For example, if one contract represents 0.01 BTC:
+
+```text
+baseUnitQty = contractQty × 0.01
+quoteNotionalUsdt = baseUnitQty × entryPrice
+```
+
+Verify that the implementation uses the exchange's actual contract specification.
+
+Verify that `recommendedBaseQty` has a clearly documented compatibility meaning.
+
+## 6.3 Execution cost audit
+
+Verify the exact formula and units.
+
+Do not double-count spread or slippage.
+
+Distinguish:
+
+- Fee per side.
+- Entry fee.
+- Exit fee.
+- Full round-trip spread.
+- Entry slippage.
+- Exit slippage.
+- Market impact.
+- Funding costs.
+
+The previously used internal sizing convention was:
+
+```text
+Round-trip execution cost =
+    2 × fee per side
+    + full round-trip spread
+    + 2 × per-side slippage
+    + applicable market impact
+```
+
+Check whether this remains correct for the actual code paths.
+
+Verify whether the sizing model and backtest PnL model use the same assumptions.
+
+## 6.4 Funding reserve audit
+
+The latest commit includes funding-reserve integration. Independently verify:
+
+- Funding rate timestamp.
+- Funding interval.
+- Position holding duration.
+- LONG funding sign.
+- SHORT funding sign.
+- Whether the position pays or receives funding.
+- Whether funding is charged only when the position is open at the settlement event.
+- Whether missing funding data is clearly reported.
+- Whether funding reserve is calculated using a valid expected holding horizon.
+- Whether funding is incorrectly counted twice.
+- Whether historical and live funding use equivalent conventions.
+
+Important:
+
+A zero funding reserve does not establish that holding-period risk is zero.
+
+Distinguish:
+
+1. Estimated stop-loss risk.
+2. Estimated execution costs.
+3. Expected holding-period funding.
+4. Actual realized funding.
+5. Total realized loss.
+
+Do not describe a position as guaranteed to remain within a fixed stop-risk budget when unbounded holding-period funding or gaps can increase the realized loss.
+
+If the expected holding horizon or required funding inputs are unavailable, explicitly report the uncertainty and apply the documented fail-closed policy.
+
+## 6.5 Required position-sizing tests
+
+Test:
+
+- LONG and SHORT.
+- Different fee rates.
+- Different spread values.
+- Different slippage values.
+- Different contract multipliers.
+- Quantity-step rounding.
+- Minimum quantity.
+- Minimum notional.
+- Invalid contract metadata.
+- Zero or negative prices.
+- Invalid stop distances.
+- Funding payment.
+- Funding receipt.
+- Missing funding data.
+- Funding settlement boundaries.
+- Maximum risk-budget compliance.
+
+Test extreme values and floating-point rounding.
+
+---
+
+# 7. CRITICAL AUDIT D — BACKTEST REALISM & LIVE PARITY
+
+Inspect:
+
+```text
+server/engines/backtest.ts
+server/engines/unifiedEvaluator.ts
+server/engines/riskGeometryEngine.ts
+server/engines/signalPipeline.ts
+tests/
+```
+
+Backtesting must evaluate the same strategy logic and risk-sizing rules used by the forward research pipeline.
+
+## 7.1 Lookahead-bias investigation
+
+Audit every historical calculation for:
+
+- Future candle access.
+- Incomplete candle access.
+- Future indicator values.
+- Future market-regime information.
+- Future funding observations.
+- Future order-book snapshots.
+- Future volume information.
+- Future contract metadata.
+- Future universe membership.
+- Future stop/target knowledge.
+- Data leakage across training and testing windows.
+
+For every historical evaluation timestamp, prove that only information available at that timestamp is used.
+
+No future information may be used to decide a past trade.
+
+## 7.2 Candle execution assumptions
+
+Inspect how entries and exits are simulated.
+
+Verify:
+
+- Entry timestamp.
+- Entry price.
+- Entry candle.
+- Next-bar execution assumptions.
+- Stop-loss execution.
+- Target execution.
+- Gap-through-stop handling.
+- Intrabar stop/target conflicts.
+- Same-candle entry and exit.
+- Partial target execution.
+- Trailing stop execution.
+- Slippage at entry and exit.
+
+If both the stop-loss and take-profit are touched inside the same OHLC candle and intrabar data does not establish event order, use a documented conservative assumption.
+
+Do not assume the more profitable event occurred first.
+
+Report how this affects performance.
+
+## 7.3 Transaction cost parity
+
+Use consistent assumptions across all backtesting paths:
+
+- Fees.
+- Spread.
+- Slippage.
+- Market impact.
+- Funding.
+- Contract multiplier.
+- Quantity rounding.
+
+Verify that:
+
+- Costs are deducted once, not twice.
+- Quantity is rounded before calculating the realized risk.
+- Stop-loss risk is calculated using the actual simulated position quantity.
+- Realized PnL includes applicable entry and exit costs.
+- Funding is charged at the correct timestamps.
+
+## 7.4 Walk-forward validation
+
+Audit the current evaluation modes.
+
+Required methodology:
+
+1. Chronological train/test splitting.
+2. No random shuffling of time-series data.
+3. No overlapping future information across boundaries.
+4. Purge or embargo where overlapping trade horizons could cause leakage.
+5. Separate in-sample and out-of-sample metrics.
+6. Record the test window.
+7. Record configuration and strategy version.
+8. Record data quality.
+9. Keep OOS records independent from strategy selection when testing the selector itself.
+
+Never select a strategy using the same OOS sample later presented as independent validation.
+
+## 7.5 Stress tests
+
+Test the model under:
+
+- Normal market conditions.
+- High volatility.
+- Low liquidity.
+- Wider spreads.
+- Higher slippage.
+- Sudden price gaps.
+- Funding spikes.
+- Long and short asymmetry.
+- Consecutive stop-losses.
+- Rapid market reversals.
+- Missing exchange data.
+
+Where only OHLCV history exists, do not pretend the test represents historical order-book depth or actual executable fills.
+
+Clearly mark assumptions and data limitations.
+
+---
+
+# 8. CRITICAL AUDIT E — HISTORICAL DATA COLLECTION & ARCHIVES
+
+Inspect:
+
+```text
+server/engines/historicalCollector.ts
+server/storage/historicalStore.ts
+server/routes/api.ts
+server/providers/
+```
+
+The system must distinguish between historical data that actually exists and collection infrastructure that has merely been implemented.
+
+## 8.1 Historical archives
+
+Inspect storage and retrieval for:
+
+- Historical OHLCV.
+- Funding observations.
+- Spread observations.
+- Order-book snapshots.
+- Contract metadata versions.
+- Retrieval quality records.
+
+For each archive, verify:
+
+- Schema validity.
+- Timestamp correctness.
+- Asset and exchange identity.
+- Duplicate handling.
+- Sorting.
+- Data retention.
+- Corruption detection.
+- Read/write behavior.
+- Restart recovery.
+- Partial-write recovery.
+- Version compatibility.
+
+## 8.2 Collector reliability
+
+Inspect the historical collector.
+
+Verify:
+
+- Rate-limit handling.
+- Retry logic.
+- Exponential backoff.
+- Pagination.
+- Cursor progression.
+- Duplicate prevention.
+- Missing candle detection.
+- Restart safety.
+- Partial data recovery.
+- API errors.
+- Invalid response handling.
+- Maximum request limits.
+
+Only use supported public-data endpoints.
+
+Do not perform a large historical backfill automatically.
+
+Do not invent historical L2 order-book data.
+
+Clearly label order-book archives as forward-collected data when historical backfill is unavailable.
+
+## 8.3 Historical data quality report
+
+Generate an actual inventory showing:
+
+| Data type | Exchange | Asset | Timeframe | Start | End | Records | Gaps | Status |
+|---|---|---|---|---|---|---:|---:|---|
+
+Do not fill empty fields with fabricated values.
+
+If no data exists, report zero records.
+
+If you cannot access the production archive, explicitly say so.
+
+---
+
+# 9. CRITICAL AUDIT F — OUT-OF-SAMPLE QUANT VALIDATION
+
+This is a major research requirement.
+
+Do not claim that a strategy has an edge based on a short in-sample backtest.
+
+Evaluate each strategy separately:
+
+1. TREND_CONTINUATION
+2. BREAKOUT_RETEST
+3. PULLBACK
+4. LIQUIDITY_SWEEP_REVERSAL
+5. MEAN_REVERSION
+6. COORDINATED_ALL
+
+Do not assume all strategies are equally mature.
+
+## 9.1 Required metrics
+
+For every strategy, calculate:
+
+- Number of completed trades.
+- LONG trade count.
+- SHORT trade count.
+- Win rate.
+- Gross PnL.
+- Net PnL.
+- Average R.
+- Median R.
+- Expectancy.
+- Profit factor.
+- Maximum drawdown.
+- Maximum consecutive losses.
+- Average holding time.
+- Maximum holding time.
+- Total fees.
+- Total spread costs.
+- Total slippage costs.
+- Total market impact.
+- Total funding costs.
+- Total execution costs.
+- Execution cost as a percentage of gross profits.
+- Performance by market regime.
+- Performance by exchange.
+- Performance by asset.
+- Performance by timeframe.
+- Performance by direction.
+
+Use actual completed trades, not evaluated candles, as the trade sample size.
+
+## 9.2 Statistical validation
+
+Use bootstrap confidence intervals for expectancy and net PnL where appropriate.
+
+Report:
+
+- Sample size.
+- Confidence interval.
+- Whether the interval includes zero.
+- Whether results are concentrated in a small number of trades.
+- Whether a strategy is excessively dependent on one asset or direction.
+- Whether a result is sensitive to execution-cost assumptions.
+
+Do not label a strategy profitable only because the point estimate is positive.
+
+Do not select a strategy based solely on win rate.
+
+Profit factor, expectancy, costs, drawdown, statistical uncertainty and regime robustness must be considered together.
+
+## 9.3 Market-regime coverage
+
+Evaluate separately across:
+
+- Strong bullish trend.
+- Strong bearish trend.
+- Sideways market.
+- High-volatility market.
+- Low-volatility market.
+- Transition regimes.
+
+If the historical data does not contain a regime, report that the regime is untested.
+
+Target a longer historical validation window of approximately 6–12 months where reliable data is available.
+
+This is a research target, not permission to fabricate or extrapolate missing history.
+
+Where the sample is insufficient, status must be:
+
+`INSUFFICIENT_EVIDENCE`
+
+Do not automatically loosen strategy rules just to increase the number of trades.
+
+---
+
+# 10. CRITICAL AUDIT G — SCANNER, FAIRNESS & SIGNAL DISCOVERY
+
+Inspect:
+
+```text
+server/engines/signalPipeline.ts
+server/engines/candidateDiscovery.ts
+server/storage/signalConfigStore.ts
+server/
+```
+
+Verify:
+
+- Major queue.
+- Mid-cap queue.
+- Micro-cap queue.
+- Queue deduplication.
+- Candidate rotation.
+- Quota handling.
+- Zero-quota behavior.
+- Candidate starvation.
+- Fair distribution.
+- Worker concurrency.
+- Scan interval.
+- Failed candidate records.
+- Retry behavior.
+- Stale candidate handling.
+
+Verify that one profile cannot silently starve other eligible profiles.
+
+Test with:
+
+1. All three queues populated.
+2. One empty queue.
+3. Two empty queues.
+4. One queue much larger than others.
+5. Zero configured quota.
+6. Duplicate candidates across profiles.
+7. Less than maximum available candidates.
+8. More candidates than the configured limit.
+
+Do not alter production scanner configuration.
+
+Do not increase signal frequency for the purpose of making the dashboard appear active.
+
+A low signal count is not necessarily a bug. It can be a legitimate result of strict qualification.
+
+The objective is correct discovery and diagnosis, not artificially high signal volume.
+
+---
+
+# 11. CRITICAL AUDIT H — MULTI-EXCHANGE & INSTRUMENT IDENTITY
+
+Inspect all enabled exchange providers.
+
+Verify:
+
+- Canonical asset identity.
+- Exchange symbol mapping.
+- Contract type.
+- Linear vs inverse contracts.
+- Settlement currency.
+- Quote currency.
+- Base currency.
+- Contract multiplier.
+- Quantity step.
+- Tick size.
+- Minimum quantity.
+- Minimum notional.
+- Funding interval.
+- Fee assumptions.
+- Market-data timestamps.
+- Exchange-specific candle semantics.
+
+An exchange's symbol naming must never be treated as proof that two instruments represent the same contract.
+
+Instrument identity must be explicitly verified.
+
+If identity is ambiguous, the candidate must fail closed.
+
+Test equivalent assets across Binance, OKX and Bybit using real contract metadata where accessible.
+
+Do not hardcode identical contract specifications across venues.
+
+---
+
+# 12. CRITICAL AUDIT I — RELIABILITY, DATA INTEGRITY & API SECURITY
+
+Inspect:
+
+- API routes.
+- Worker lifecycle.
+- File-backed persistence.
+- Locks.
+- Concurrent writes.
+- Signal publication.
+- Event deduplication.
+- Error handling.
+- External API calls.
+- Credential handling.
+- Logs.
+- Configuration parsing.
+
+Verify:
+
+1. Concurrent collector operations cannot corrupt archives.
+2. Concurrent signal publication cannot duplicate the same event.
+3. Restart recovery works.
+4. Invalid JSON files fail safely.
+5. Missing files are handled safely.
+6. Temporary writes cannot silently replace valid files with incomplete data.
+7. API errors are visible.
+8. Worker failures are recorded.
+9. Secrets are not logged.
+10. Public endpoints do not expose sensitive state.
+11. No private exchange credentials are required for research-only functionality.
+12. No untrusted market-data payload can execute code.
+13. API inputs are validated.
+14. Data retention is controlled.
+15. Research history is traceable to the correct configuration and source version.
+
+Search the entire repository for any possible real order-placement methods or execution routes.
+
+Examples of relevant patterns include:
+
+```text
+createOrder
+placeOrder
+submitOrder
+futuresOrder
+newOrder
+cancelOrder
+```
+
+These searches are for safety auditing only.
+
+Do not call any such method.
+
+Document whether an execution pathway exists, whether it is reachable, and which controls prevent its activation.
+
+---
+
+# 13. REQUIRED PHASE 4 TEST SUITE
+
+Create or extend focused tests.
+
+Suggested test file:
+
+```text
+tests/phase4IntegrationAudit.test.ts
+```
+
+Add tests covering:
+
+### Integration
+- Legacy strategy gate conflict.
+- Coordinator selection.
+- Final pipeline qualification.
+- Direction preservation.
+- Strategy identity preservation.
+- Global fail-closed checks.
+
+### Strategy logic
+- Independent RSI policies.
+- Regime suitability.
+- Conflicting LONG and SHORT strategies.
+- Multiple same-direction strategies.
+- Missing OOS records.
+- Insufficient OOS records.
+- Strategy-specific stop and targets.
+
+### Risk
+- Cost-aware position sizing.
+- Contract multiplier.
+- Quantity conversion.
+- Quantity-step rounding.
+- Funding payment and receipt.
+- Funding settlement timing.
+- Fee and spread calculations.
+- Risk budget enforcement.
+
+### Backtesting
+- No lookahead.
+- Closed candles only.
+- Stop/target collision.
+- Gap-through-stop.
+- Next-bar execution.
+- Funding boundary.
+- No double-counted costs.
+- Chronological walk-forward splits.
+
+### Historical data
+- Duplicate records.
+- Missing candles.
+- Invalid timestamps.
+- Restart recovery.
+- Rate-limit retry.
+- Partial-write recovery.
+
+### Scanner
+- Three-profile fairness.
+- Empty queue.
+- Zero quota.
+- Duplicate candidates.
+- Rotation across cycles.
+
+### Safety
+- Signal approval stays false.
+- Execution stays disabled.
+- Final pipeline cannot submit real orders.
+- Missing required information fails closed.
+- No changes to runtime configuration.
+
+Use deterministic fixtures.
+
+Do not use random uncontrolled test data.
+
+Do not weaken production logic to satisfy synthetic tests.
+
+---
+
+# 14. IMPLEMENTATION RULES
+
+After the baseline audit:
+
+## 14.1 Fix only reproducible defects
+
+For each defect:
+
+1. Identify exact source file and function.
+2. Explain the actual failure.
+3. Reproduce it with a test.
+4. Make the smallest safe code change.
+5. Add a regression test.
+6. Run the relevant tests.
+7. Re-run the full test suite.
+8. Verify existing functionality remains intact.
+
+Do not make speculative architectural rewrites.
+
+Do not change strategy thresholds merely because a strategy has low trade frequency.
+
+Do not change scanner settings to produce more signals.
+
+Do not remove safety checks to improve backtest performance.
+
+## 14.2 Preserve backwards compatibility
+
+Do not silently change:
+
+- Existing API contracts.
+- Existing persisted-data formats.
+- Public TypeScript interfaces.
+- Signal history schemas.
+- Quantity field semantics.
+- Existing dashboard integrations.
+
+If a migration is necessary, implement an explicit, versioned, reversible migration preview.
+
+Never apply it to saved production configuration during this phase.
+
+## 14.3 Separate software correctness from strategy performance
+
+A passing software test does not establish a profitable strategy.
+
+Report separately:
+
+- Software correctness.
+- Data integrity.
+- Strategy logic correctness.
+- Backtest realism.
+- Statistical evidence.
+- Paper-trading readiness.
+- Live-execution readiness.
+
+Never merge all these into one PASS label.
+
+---
+
+# 15. REQUIRED COMMANDS & VALIDATION
+
+First inspect the actual `package.json` scripts.
+
+Run the project's available equivalent of:
+
+```bash
+npm test
+npm run lint
+npm run build
+```
+
+If any command has a different project-specific name, use the correct script.
+
+Run focused tests during implementation.
+
+Then run the complete available test suite.
+
+Record:
+
+- Exact command.
+- Exit code.
+- Total tests.
+- Passed tests.
+- Failed tests.
+- Skipped tests.
+- Execution time if available.
+- Relevant failure details.
+
+Also verify:
+
+- TypeScript compilation.
+- Production build.
+- No new lint errors.
+- No missing imports.
+- No circular dependency introduced.
+- No accidental generated files committed.
+- No runtime configuration changes.
+- No enabled execution flags.
+
+If tests cannot run because of environment restrictions, explicitly report that they were not executed.
+
+Do not claim tests passed based only on static inspection.
+
+---
+
+# 16. PAPER-TRADING READINESS GATE
+
+Phase 4 must not activate live trading.
+
+Evaluate whether the project is technically ready for forward paper-only validation.
+
+A paper-trading record should capture:
+
+- Unique signal ID.
+- Repository commit SHA.
+- Configuration hash.
+- Exchange.
+- Canonical asset.
+- Exchange instrument.
+- Timeframe.
+- Selected strategy.
+- Direction.
+- Signal timestamp.
+- Closed-candle timestamp.
+- Entry reference.
+- Stop-loss.
+- Targets.
+- Contract quantity.
+- Base-unit quantity.
+- Quote notional.
+- Estimated stop risk.
+- Fee assumption.
+- Spread assumption.
+- Slippage assumption.
+- Funding assumption.
+- Market regime.
+- Liquidity evidence.
+- Independent verifier result.
+- Missing-data flags.
+- Final qualification reason.
+- Exit timestamp.
+- Exit reason.
+- Realized gross PnL.
+- Realized net PnL.
+- Realized funding.
+- Actual or simulated execution costs.
+- Final R multiple.
+
+Paper observations must be append-only or otherwise auditable.
+
+Never overwrite earlier signal outcomes.
+
+Recommend a forward paper-only observation period of approximately 30–60 days before assessing operational reliability.
+
+This is a minimum observation target, not a profitability guarantee.
+
+If data quality is insufficient, extend the observation period.
+
+---
+
+# 17. ACCEPTANCE CRITERIA
+
+Phase 4 cannot be marked fully complete unless the following are addressed with evidence.
+
+| Area | Required result |
+|---|---|
+| Architecture map | Actual code path documented |
+| Legacy/coordinator integration | No unexplained double gating |
+| Global safety gates | Mandatory checks preserved |
+| Strategy independence | Tested |
+| Strategy selection | No unsupported priority assumptions |
+| Risk sizing | Units and costs verified |
+| Contract metadata | Validated and exchange-specific |
+| Funding | Timing and sign verified |
+| Backtesting | No identified lookahead leakage |
+| Execution simulation | Conservative and documented |
+| Historical collection | Integrity and restart tests |
+| OOS methodology | Leakage-resistant |
+| Scanner | Fairness verified |
+| Persistence | Recovery and concurrency tested |
+| API security | Relevant controls reviewed |
+| Regression tests | Passing |
+| TypeScript | Passing |
+| Production build | Passing |
+| Runtime configuration | Unchanged |
+| Live execution | Disabled |
+
+If any requirement cannot be satisfied, mark it:
+
+- PASS
+- FAIL
+- PARTIAL
+- NOT VERIFIED
+- INSUFFICIENT EVIDENCE
+- NOT APPLICABLE
+
+Do not mark a requirement PASS because an interface or function exists.
+
+---
+
+# 18. FINAL DELIVERABLE — PHASE 4 AUDIT REPORT
+
+Create a detailed report in the repository or workspace.
+
+Suggested file:
+
+```text
+PHASE_4_INDEPENDENT_QUANT_AUDIT.md
+```
+
+The report must contain:
+
+## A. Executive summary
+- Overall system condition.
+- Major strengths.
+- Critical defects.
+- Major unresolved uncertainties.
+
+## B. Repository baseline
+- Branch.
+- Initial commit SHA.
+- Final commit SHA.
+- Working-tree status.
+- Files inspected.
+- Files changed.
+
+## C. Architecture
+- Actual pipeline diagram.
+- Module dependencies.
+- Data flow.
+- Final signal qualification path.
+
+## D. Findings
+For every finding:
+
+- Finding ID.
+- Severity: P0 / P1 / P2 / P3.
+- Exact file.
+- Function name.
+- Evidence.
+- Root cause.
+- Consequence.
+- Fix applied or recommended.
+- Regression test.
+
+Severity definitions:
+
+- P0: Safety, capital protection, data corruption, or execution-control issue.
+- P1: Critical signal, strategy, risk, or backtest correctness issue.
+- P2: Material reliability, performance, or observability issue.
+- P3: Improvement or maintainability issue.
+
+## E. Strategy review
+Provide a separate review of all five strategies and their coordination.
+
+## F. Risk engine review
+Show formulas, unit semantics, test cases and risk-budget checks.
+
+## G. Backtest review
+Show execution assumptions, cost calculations, data limitations and lookahead analysis.
+
+## H. Quant research results
+Provide actual metrics only.
+
+Separate:
+- In-sample.
+- Validation.
+- Out-of-sample.
+- Paper trading.
+
+Do not combine unrelated samples.
+
+## I. Historical data inventory
+Show actual archive coverage and gaps.
+
+## J. Test report
+Show exact test commands and actual results.
+
+## K. Configuration integrity
+Confirm whether saved settings remained unchanged.
+
+## L. Safety verification
+Confirm that both execution locks remain false.
+
+## M. Unresolved issues
+List every blocker that needs another development phase.
+
+## N. Final readiness assessment
+
+Provide separate classifications:
+
+1. Architecture readiness.
+2. Software reliability.
+3. Strategy integration.
+4. Risk-engine reliability.
+5. Backtest integrity.
+6. Historical-data readiness.
+7. Quantitative evidence.
+8. Paper-trading readiness.
+9. Live-trading readiness.
+
+Do not claim live readiness merely because the code compiles.
+
+---
+
+# 19. FINAL EXECUTION INSTRUCTIONS
+
+Work systematically.
+
+Do not stop after reading a few files.
+
+Do not invent results.
+
+Do not assume test success.
+
+Do not fabricate historical market data.
+
+Do not weaken the safety gates.
+
+Do not optimize only for the number of signals.
+
+Do not optimize strategy selection using the same data later presented as OOS evidence.
+
+Do not claim profitability without credible independent evidence.
+
+First establish the current repository baseline. Then inspect every relevant source file. Reproduce defects. Implement only justified and testable fixes. Run the full available validation suite. Produce the final report.
+
+If a task is blocked by missing history, credentials, external access or unavailable data, record the limitation instead of creating an artificial workaround.
+
+At the end, provide:
+
+1. What was actually inspected.
+2. What was actually changed.
+3. What tests actually ran.
+4. What passed.
+5. What failed.
+6. What remains unresolved.
+7. Whether Phase 4 acceptance criteria are satisfied.
+8. The exact final Git commit SHA, if a new commit exists.
+9. Confirmation that live execution remains disabled.
+
+**The objective is not to make CTAQuantTradingF generate more signals. The objective is to make every generated research signal explainable, reproducible, risk-aware, statistically testable, and safe.**

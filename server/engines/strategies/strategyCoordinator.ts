@@ -20,9 +20,11 @@ import { evaluatePullbackStrategy } from './pullback.ts';
 import { evaluateTrendContinuationStrategy } from './trendContinuation.ts';
 
 /**
- * Documented deterministic strategy arbitration priority when multiple
- * independent strategies qualify for the same direction and no sufficient OOS
- * expectancy record exists. Never sums scores or fabricates probabilities.
+ * @deprecated Phase 4 audit: this hard-coded ranking has no validated OOS
+ * statistical basis (e.g. LIQUIDITY_SWEEP_REVERSAL underperformed
+ * TREND_CONTINUATION in Phase 3B historical tests). Retained ONLY for explicit
+ * opt-in `selectionPolicy: 'DOCUMENTED_PRIORITY'`. The default policy is
+ * `FAIL_CLOSED_WITHOUT_OOS`.
  */
 export const STRATEGY_SELECTION_PRIORITY: Record<ModularStrategyId, number> = {
   LIQUIDITY_SWEEP_REVERSAL: 1,
@@ -54,6 +56,11 @@ export interface StrategyCoordinatorInput {
   enabledStrategies?: ModularStrategyId[];
   recentEventKeys?: Set<string>;
   dataCompleteness?: SnapshotDataCompleteness;
+  /**
+   * How to arbitrate when 2+ same-direction strategies qualify without sufficient OOS records.
+   * Defaults to 'FAIL_CLOSED_WITHOUT_OOS' (Phase 4 safety default).
+   */
+  selectionPolicy?: 'FAIL_CLOSED_WITHOUT_OOS' | 'DOCUMENTED_PRIORITY';
 }
 
 /**
@@ -252,6 +259,24 @@ export function coordinateStrategies(input: StrategyCoordinatorInput): StrategyC
       selected = oosSelected;
       selectionBasis = 'OOS_EXPECTANCY';
       rationale.push(`Selected ${selected.strategyId} among ${eligible.length} eligible strategies using OOS expectancy.`);
+    } else if ((input.selectionPolicy ?? 'FAIL_CLOSED_WITHOUT_OOS') === 'FAIL_CLOSED_WITHOUT_OOS') {
+      return {
+        status: 'UNCONFIRMED',
+        selectedStrategyId: null,
+        selectedEvaluation: null,
+        candidateDirection: 'NONE',
+        alternativeEligibleStrategies: eligible.map((e) => e.strategyId),
+        selectionBasis: 'AMBIGUOUS_MULTI_STRATEGY_NO_OOS',
+        conflictingDirections: false,
+        duplicateSuppressed: false,
+        eventDedupeKey,
+        evaluations,
+        rationale: [
+          `Multiple same-direction strategies qualified (${eligible.map((e) => e.strategyId).join(', ')}) for ${direction} with insufficient OOS expectancy evidence — failed closed as AMBIGUOUS_MULTI_STRATEGY_NO_OOS.`,
+        ],
+        signal_approved: false,
+        execution_enabled: false,
+      };
     } else {
       const ranked = [...eligible].sort((a, b) => {
         const pa = STRATEGY_SELECTION_PRIORITY[a.strategyId] ?? 99;
@@ -265,7 +290,7 @@ export function coordinateStrategies(input: StrategyCoordinatorInput): StrategyC
       selected = ranked[0];
       selectionBasis = 'DETERMINISTIC_PRIORITY_AND_RR';
       rationale.push(
-        `Selected ${selected.strategyId} via deterministic documented priority (no summed scores; ${eligible.length} strategies qualified for ${direction}).`
+        `Selected ${selected.strategyId} via explicit opt-in deprecated priority fallback (${eligible.length} strategies qualified for ${direction}; no validated OOS winner).`
       );
     }
   }
