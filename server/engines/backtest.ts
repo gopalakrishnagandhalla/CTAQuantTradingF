@@ -10,6 +10,7 @@ import {
   type StrategyDiagnosticFunnel,
   type StrategyFunnelCounters,
   type SurvivorshipBiasReport,
+  type TrendPolicyMode,
   type WalkForwardWindowResult,
 } from '../../src/types/market.ts';
 import { DEFAULT_AUTO_SIGNAL_CONFIG } from '../storage/signalConfigStore.ts';
@@ -23,6 +24,7 @@ import { computePositionSizing } from './riskGeometryEngine.ts';
 import { buildResearchSetup } from './riskSetup.ts';
 import { evaluateSignalStrategy } from './signalStrategy.ts';
 import { analyzeMarketStructure } from './structure.ts';
+import { evaluateTrendArchitecture } from './trendArchitecture.ts';
 import { evaluateMarketSnapshot } from './unifiedEvaluator.ts';
 
 const BACKTEST_DISCLAIMER =
@@ -373,12 +375,34 @@ function simulateCausalRange(params: {
     let regimeAtEntry: MarketRegimeType | undefined = undefined;
 
     if (evaluationMode === 'COORDINATED_STRATEGIES') {
+      const trendPolicy: TrendPolicyMode = config.trendPolicy ?? 'PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H';
       const causalLower = params.meta?.lowerCandles
         ? params.meta.lowerCandles.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
         : [];
       const causalHigher = params.meta?.higherCandles
         ? params.meta.higherCandles.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
         : [];
+      const causal15m = params.meta?.candles15m
+        ? params.meta.candles15m.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
+        : config.timeframe === '15m'
+          ? historySlice
+          : config.timeframe === '1h'
+            ? causalLower
+            : [];
+      const causal1h = params.meta?.candles1h
+        ? params.meta.candles1h.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
+        : config.timeframe === '1h'
+          ? historySlice
+          : config.timeframe === '15m'
+            ? causalHigher
+            : [];
+      const causal4h = params.meta?.candles4h
+        ? params.meta.candles4h.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
+        : config.timeframe === '4h'
+          ? historySlice
+          : config.timeframe === '1h'
+            ? causalHigher
+            : [];
       const snapEval = evaluateMarketSnapshot(
         {
           exchange: config.exchange,
@@ -388,6 +412,9 @@ function simulateCausalRange(params: {
           closedCandles: historySlice,
           lowerCandles: causalLower,
           higherCandles: causalHigher,
+          candles15m: causal15m,
+          candles1h: causal1h,
+          candles4h: causal4h,
           contract: constraints
             ? {
                 contractMultiplier: constraints.contractMultiplier,
@@ -408,6 +435,7 @@ function simulateCausalRange(params: {
           enforceFreshness: false,
           minClosedCandles: 60,
           minRiskReward: riskRewardRatio,
+          trendPolicy,
         }
       );
 
@@ -447,6 +475,20 @@ function simulateCausalRange(params: {
         sel.targetPrice === null ||
         (sel.direction !== 'LONG' && sel.direction !== 'SHORT')
       ) {
+        i += 1;
+        continue;
+      }
+
+      // Enforce 1H primary + 15M confirmation (+ optional 4H context) trend architecture when both 15m and 1h series exist
+      if (
+        snapEval.trendArchitecture &&
+        snapEval.trendArchitecture.isMandatoryDataComplete &&
+        snapEval.trendArchitecture.candidateDirection !== sel.direction
+      ) {
+        bumpCounter(
+          funnel.overall.firstBlockingCounts,
+          `trend_arch:${snapEval.trendArchitecture.finalTrendDecision}`
+        );
         i += 1;
         continue;
       }
@@ -517,6 +559,45 @@ function simulateCausalRange(params: {
           ? params.meta.higherCandles.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
           : [];
 
+        const trendPolicy: TrendPolicyMode = config.trendPolicy ?? 'PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H';
+        const causal15m = params.meta?.candles15m
+          ? params.meta.candles15m.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
+          : config.timeframe === '15m'
+            ? historySlice
+            : config.timeframe === '1h'
+              ? causalLower
+              : [];
+        const causal1h = params.meta?.candles1h
+          ? params.meta.candles1h.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
+          : config.timeframe === '1h'
+            ? historySlice
+            : config.timeframe === '15m'
+              ? causalHigher
+              : [];
+        const causal4h = params.meta?.candles4h
+          ? params.meta.candles4h.filter((c) => c.isClosed && c.closeTime <= currentCloseTime)
+          : config.timeframe === '4h'
+            ? historySlice
+            : config.timeframe === '1h'
+              ? causalHigher
+              : [];
+
+        if (causal15m.length >= 60 && causal1h.length >= 60) {
+          const trendArch = evaluateTrendArchitecture({
+            candles15m: causal15m,
+            candles1h: causal1h,
+            candles4h: causal4h,
+            nowMs: currentCloseTime,
+            enforceFreshness: false,
+            trendPolicy,
+          });
+          if (trendArch.candidateDirection !== setup.direction) {
+            bumpCounter(funnel.overall.firstBlockingCounts, `trend_arch:${trendArch.finalTrendDecision}`);
+            i += 1;
+            continue;
+          }
+        }
+
         const mtf =
           stack && causalHigher.length > 0
             ? evaluateMtfConfirmation({
@@ -525,6 +606,7 @@ function simulateCausalRange(params: {
                 lowerCandles: causalLower,
                 primaryCandles: historySlice,
                 higherCandles: causalHigher,
+                optionalHigherTimeframe: config.timeframe === '1h' && trendPolicy !== 'LEGACY_MANDATORY_4H',
                 nowMs: currentCloseTime,
               })
             : null;
@@ -981,6 +1063,12 @@ export interface BacktestRunMeta {
   lowerCandles?: OhlcvCandle[];
   /** Optional strictly causal higher-timeframe candles for UNIFIED_LIVE_STRATEGY mode */
   higherCandles?: OhlcvCandle[];
+  /** Optional strictly causal 15m candles for 1H+15M trend architecture evaluation */
+  candles15m?: OhlcvCandle[];
+  /** Optional strictly causal 1h candles for 1H+15M trend architecture evaluation */
+  candles1h?: OhlcvCandle[];
+  /** Optional strictly causal 4h candles (optional context only, or mandatory in LEGACY_MANDATORY_4H comparison) */
+  candles4h?: OhlcvCandle[];
 }
 
 /**

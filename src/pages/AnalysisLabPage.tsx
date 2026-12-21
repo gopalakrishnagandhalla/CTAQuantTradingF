@@ -287,22 +287,32 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
               </div>
             </div>
             <div className="bg-[#0C1425] border border-[#1E2E4A] rounded p-3">
-              <div className="text-slate-400">Regime (15M/1H/4H)</div>
+              <div className="text-slate-400">Trend (1H / 15M)</div>
               <div className="mt-1.5">
                 <StatusBadge
-                  label={report.hierarchicalRegime?.decision ?? 'UNAVAILABLE'}
+                  label={
+                    report.trendArchitecture?.finalTrendDecision ??
+                    report.hierarchicalRegime?.decision ??
+                    'UNAVAILABLE'
+                  }
                   tone={
+                    report.trendArchitecture?.finalTrendDecision === 'LONG_CANDIDATE' ||
+                    report.trendArchitecture?.finalTrendDecision === 'SHORT_CANDIDATE' ||
                     report.hierarchicalRegime?.decision === 'ALLOW_LONG' ||
                     report.hierarchicalRegime?.decision === 'ALLOW_SHORT'
                       ? 'pass'
-                      : 'fail'
+                      : report.trendArchitecture?.finalTrendDecision === 'NO_TRADE'
+                        ? 'neutral'
+                        : 'fail'
                   }
                 />
               </div>
               <div className="text-[11px] text-slate-500 font-mono mt-1 truncate">
-                {report.hierarchicalRegime
-                  ? `${report.hierarchicalRegime.policyMode} · ${report.hierarchicalRegime.htfAlignment}`
-                  : 'Not evaluated'}
+                {report.trendArchitecture
+                  ? `4H ctx: ${report.trendArchitecture.optionalContextStatus} (opt.)`
+                  : report.hierarchicalRegime
+                    ? `${report.hierarchicalRegime.policyMode} · ${report.hierarchicalRegime.htfAlignment}`
+                    : 'Not evaluated'}
               </div>
             </div>
             <div className="bg-[#0C1425] border border-[#1E2E4A] rounded p-3">
@@ -444,7 +454,7 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
                 </div>
 
                 <div className="bg-[#0A1120] border border-[#1A2844] rounded p-2.5 space-y-1">
-                  <div className="text-slate-400">MTF Liquidity Alignment (15M/1H/4H)</div>
+                  <div className="text-slate-400">MTF Liquidity Alignment (1H / 15M · 4H Opt.)</div>
                   <div className="flex items-center gap-2">
                     <StatusBadge label={report.mtfLiquidity?.alignment ?? 'UNAVAILABLE'} tone={report.mtfLiquidity?.alignedForDirection ? 'pass' : 'warn'} />
                   </div>

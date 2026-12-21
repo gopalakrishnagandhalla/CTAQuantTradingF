@@ -52,26 +52,31 @@ function policyTone(policy: RegimePolicyMode): SemanticTone {
 
 function roleLabel(role: HierarchicalTimeframeRegimeNode['role']): string {
   switch (role) {
-    case 'PRIMARY_EXECUTION':
-      return '15M · Primary Strategy';
+    case 'PRIMARY_TREND':
+      return '1H · Primary Trend';
     case 'CONFIRMATION':
-      return '1H · HTF Confirmation';
+      return '15M · Trend Confirmation';
+    case 'OPTIONAL_CONTEXT':
+      return '4H · Optional Context';
+    case 'PRIMARY_EXECUTION':
+      return '15M · Confirmation';
     case 'MACRO_ANCHOR':
-      return '4H · Macro Anchor';
+      return '4H · Context (Legacy)';
   }
 }
 
 export const HierarchicalRegimeMatrix: React.FC<HierarchicalRegimeMatrixProps> = ({
   hierarchical,
   timezone = 'Asia/Kolkata',
-  title = 'Hierarchical MTF Market Regime Matrix (15M / 1H / 4H)',
+  title = '1H Primary / 15M Confirmation Trend Matrix (4H Optional Context)',
   compact = false,
 }) => {
   const nodes: HierarchicalTimeframeRegimeNode[] = [
-    hierarchical.tf15m,
     hierarchical.tf1h,
+    hierarchical.tf15m,
     hierarchical.tf4h,
   ];
+  const ta = hierarchical.trendArchitecture;
 
   return (
     <section className="bg-[#0C1425] border border-[#1E2E4A] rounded overflow-hidden text-xs">
@@ -100,14 +105,58 @@ export const HierarchicalRegimeMatrix: React.FC<HierarchicalRegimeMatrixProps> =
         </div>
       </div>
 
-      {/* Strict Confirmation Banner */}
+      {/* Concise 1H / 15M / 4H / Final Trend Summary Strip */}
+      {ta && (
+        <div className="px-4 py-2.5 bg-[#080E1A] border-b border-[#1A2844] grid grid-cols-2 md:grid-cols-4 gap-3 text-[11px]">
+          <div>
+            <div className="text-slate-400">1H Trend (Primary)</div>
+            <div className="mt-1 font-mono font-semibold text-slate-100">{ta.primaryTrendDirection}</div>
+          </div>
+          <div>
+            <div className="text-slate-400">15M Confirmation</div>
+            <div className="mt-1 font-mono font-semibold text-slate-100">{ta.confirmationDirection}</div>
+          </div>
+          <div>
+            <div className="text-slate-400">4H Context (Optional)</div>
+            <div className="mt-1 flex items-center gap-1.5">
+              <StatusBadge
+                label={ta.optionalContextStatus}
+                tone={
+                  ta.optionalContextStatus === 'SUPPORTIVE'
+                    ? 'pass'
+                    : ta.optionalContextStatus === 'OPPOSING'
+                      ? 'warn'
+                      : 'neutral'
+                }
+              />
+              <span className="font-mono text-slate-400 text-[10px]">
+                {ta.optionalHigherTimeframeDirection}
+              </span>
+            </div>
+          </div>
+          <div>
+            <div className="text-slate-400">Final Trend</div>
+            <div className="mt-1">
+              <StatusBadge
+                label={ta.finalTrendDecision}
+                tone={
+                  ta.finalTrendDecision === 'LONG_CANDIDATE' || ta.finalTrendDecision === 'SHORT_CANDIDATE'
+                    ? 'pass'
+                    : ta.finalTrendDecision === 'NO_TRADE'
+                      ? 'neutral'
+                      : 'warn'
+                }
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Legacy Strict Confirmation Banner (only rendered if legacy mode explicitly requires it) */}
       {hierarchical.strictConfirmationRequired && (
         <div className="px-4 py-2 bg-amber-950/35 border-b border-amber-500/30 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2">
           <span className="font-medium">
-            Strict Confirmation Required (4H Neutral / Transitional under {hierarchical.policyMode} policy):
-          </span>
-          <span className="text-amber-300/90">
-            15M trend requires ADX ≥ 24, Efficiency Ratio ≥ 0.35, Confidence ≥ 65, and Entry Precision confirmation.
+            Strict Confirmation Required ({hierarchical.policyMode} legacy mode)
           </span>
         </div>
       )}
@@ -208,10 +257,14 @@ export const HierarchicalRegimeMatrix: React.FC<HierarchicalRegimeMatrixProps> =
                     </div>
                   </td>
                   <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                    <StatusBadge
-                      label={node.alignedWithDecision ? 'ALIGNED' : 'BLOCKING'}
-                      tone={node.alignedWithDecision ? 'pass' : 'fail'}
-                    />
+                    {node.isOptionalContext ? (
+                      <StatusBadge label="OPTIONAL" tone="neutral" />
+                    ) : (
+                      <StatusBadge
+                        label={node.alignedWithDecision ? 'ALIGNED' : 'BLOCKING'}
+                        tone={node.alignedWithDecision ? 'pass' : 'fail'}
+                      />
+                    )}
                   </td>
                 </tr>
               );

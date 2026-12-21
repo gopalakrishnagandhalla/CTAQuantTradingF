@@ -594,7 +594,7 @@ function buildSetupQualityAssessment(params: {
   const f1 = params.hierarchicalAllowed && params.htfBiasAligned;
   const f1Pts = params.hierarchicalAllowed ? (params.htfBiasAligned ? 20 : 12) : 0;
   breakdown.push({
-    factor: 'Hierarchical 15M/1H/4H & HTF Regime Alignment',
+    factor: '1H/15M Trend Regime Alignment (4H Optional)',
     passed: f1,
     points: f1Pts,
     maxPoints: 20,
@@ -759,7 +759,7 @@ export interface EarlySetupLayerInput {
  *  - Liquidity sweep alone NEVER promotes to confirmed signal
  *  - CHOCH alone NEVER guarantees reversal or promotes without follow-through
  *  - Late-entry / price-chasing conditions reject confirmation
- *  - Opposing 4H / hierarchical regime blocks confirmation
+ *  - Opposing 1H/15M trend regime blocks confirmation (4H is optional context only)
  *  - Early setup alerts remain strictly separated from confirmed signals
  */
 export function detectEarlySetupLayer(input: EarlySetupLayerInput): EarlySetupDetectionResult {
@@ -1278,7 +1278,7 @@ export function evaluateSignalStrategy(input: StrategyEvaluationInput): Strategy
     nowMs: input.nowMs,
   });
 
-  // Fail-closed guards: never confirm strategy if false breakout, failed retest, late entry, or opposing 4H structure
+  // Fail-closed guards: never confirm strategy if false breakout, failed retest, late entry, or opposing 1H/15M trend regime (4H is optional context only)
   if (candidateDirection !== 'NONE') {
     if (earlySetup.failedBreakoutDetected) {
       status = 'FAIL';

@@ -16,6 +16,7 @@ import type {
   RegimePolicyMode,
   TechnicalAnalysisResult,
   Timeframe,
+  TrendPolicyMode,
 } from '../../src/types/market.ts';
 import { TIMEFRAME_MS } from '../../src/types/market.ts';
 import {
@@ -498,6 +499,9 @@ export interface EvaluateHierarchicalRegimeInput {
   error1h?: string | null;
   error4h?: string | null;
   policyMode?: RegimePolicyMode;
+  /** Default: PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H. LEGACY_MANDATORY_4H is opt-in strictly for historical A/B comparison. */
+  trendPolicy?: TrendPolicyMode;
+  enforceFreshness?: boolean;
   nowMs?: number;
 }
 
@@ -520,6 +524,7 @@ function buildTimeframeAssessment(params: {
   candles?: OhlcvCandle[] | null;
   providerError?: string | null;
   nowMs: number;
+  enforceFreshness: boolean;
 }): {
   assessment: MarketRegimeAssessment;
   blockingReasons: string[];
@@ -537,7 +542,7 @@ function buildTimeframeAssessment(params: {
     structure: ctx.structure,
     timeframe: params.timeframe,
     nowMs: params.nowMs,
-    enforceFreshness: true,
+    enforceFreshness: params.enforceFreshness,
     providerError: params.providerError,
     forcedQualityStatus: ctx.dataQualityStatus,
     forcedQualityReasons: ctx.blockingReasons,
@@ -576,24 +581,30 @@ export function evaluateHierarchicalMarketRegime(
   const nowMs = input.nowMs ?? Date.now();
   const evaluatedAt = new Date(nowMs).toISOString();
   const policyMode: RegimePolicyMode = input.policyMode ?? DEFAULT_REGIME_POLICY;
+  const trendPolicy: TrendPolicyMode = input.trendPolicy ?? 'PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H';
+  const enforceFreshness = input.enforceFreshness ?? true;
+  const isLegacy4hMandatory = trendPolicy === 'LEGACY_MANDATORY_4H';
 
   const eval15m = buildTimeframeAssessment({
     timeframe: '15m',
     candles: input.candles15m,
     providerError: input.error15m,
     nowMs,
+    enforceFreshness,
   });
   const eval1h = buildTimeframeAssessment({
     timeframe: '1h',
     candles: input.candles1h,
     providerError: input.error1h,
     nowMs,
+    enforceFreshness,
   });
   const eval4h = buildTimeframeAssessment({
     timeframe: '4h',
     candles: input.candles4h,
     providerError: input.error4h,
     nowMs,
+    enforceFreshness,
   });
 
   const a15 = eval15m.assessment;
@@ -602,40 +613,47 @@ export function evaluateHierarchicalMarketRegime(
   const htfAlignment = resolveHtfAlignment(a1h, a4h);
 
   const evidenceSummary: string[] = [
-    `15M: ${a15.regime} (conf=${a15.confidenceScore}/100, ADX=${a15.supportingEvidence.adx14?.toFixed(1) ?? 'n/a'}, EMA=${a15.supportingEvidence.emaAlignment}, struct=${a15.supportingEvidence.structureBias}, eff=${a15.supportingEvidence.efficiencyRatio?.toFixed(2) ?? 'n/a'})`,
-    `1H: ${a1h.regime} (conf=${a1h.confidenceScore}/100, ADX=${a1h.supportingEvidence.adx14?.toFixed(1) ?? 'n/a'}, EMA=${a1h.supportingEvidence.emaAlignment}, struct=${a1h.supportingEvidence.structureBias}, eff=${a1h.supportingEvidence.efficiencyRatio?.toFixed(2) ?? 'n/a'})`,
-    `4H: ${a4h.regime} (conf=${a4h.confidenceScore}/100, ADX=${a4h.supportingEvidence.adx14?.toFixed(1) ?? 'n/a'}, EMA=${a4h.supportingEvidence.emaAlignment}, struct=${a4h.supportingEvidence.structureBias}, eff=${a4h.supportingEvidence.efficiencyRatio?.toFixed(2) ?? 'n/a'})`,
-    `Policy=${policyMode} · HTF Alignment=${htfAlignment}`,
+    `1H (PRIMARY): ${a1h.regime} (conf=${a1h.confidenceScore}/100, ADX=${a1h.supportingEvidence.adx14?.toFixed(1) ?? 'n/a'}, EMA=${a1h.supportingEvidence.emaAlignment}, struct=${a1h.supportingEvidence.structureBias}, eff=${a1h.supportingEvidence.efficiencyRatio?.toFixed(2) ?? 'n/a'})`,
+    `15M (CONFIRM): ${a15.regime} (conf=${a15.confidenceScore}/100, ADX=${a15.supportingEvidence.adx14?.toFixed(1) ?? 'n/a'}, EMA=${a15.supportingEvidence.emaAlignment}, struct=${a15.supportingEvidence.structureBias}, eff=${a15.supportingEvidence.efficiencyRatio?.toFixed(2) ?? 'n/a'})`,
+    `4H (${isLegacy4hMandatory ? 'LEGACY MANDATORY' : 'OPTIONAL CONTEXT'}): ${a4h.dataFreshness.status === 'PASS' ? `${a4h.regime} (conf=${a4h.confidenceScore}/100, ADX=${a4h.supportingEvidence.adx14?.toFixed(1) ?? 'n/a'}, EMA=${a4h.supportingEvidence.emaAlignment}, struct=${a4h.supportingEvidence.structureBias})` : `UNAVAILABLE (${eval4h.blockingReasons[0] ?? 'missing/stale'})`}`,
+    `Policy=${policyMode} · TrendPolicy=${trendPolicy} · HTF Context=${htfAlignment}`,
   ];
 
   const blockingReasons: string[] = [];
+  // Only 1H (primary trend) and 15M (confirmation) are mandatory in PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H mode.
   const dataUnavailable =
-    eval15m.blockingReasons.length > 0 ||
     eval1h.blockingReasons.length > 0 ||
-    eval4h.blockingReasons.length > 0;
+    eval15m.blockingReasons.length > 0 ||
+    (isLegacy4hMandatory && eval4h.blockingReasons.length > 0);
 
   if (dataUnavailable) {
     blockingReasons.push(
-      ...eval4h.blockingReasons,
+      ...(isLegacy4hMandatory ? eval4h.blockingReasons : []),
       ...eval1h.blockingReasons,
       ...eval15m.blockingReasons
     );
     const makeBlockedNode = (
       timeframe: HierarchicalRegimeTimeframe,
       role: HierarchicalTimeframeRegimeNode['role'],
-      item: { assessment: MarketRegimeAssessment; blockingReasons: string[] }
+      item: { assessment: MarketRegimeAssessment; blockingReasons: string[] },
+      isOptionalContext = false
     ): HierarchicalTimeframeRegimeNode => ({
       timeframe,
       role,
+      isOptionalContext,
       assessment: item.assessment,
       alignedWithDecision: false,
-      blockingReasons: [...item.blockingReasons],
+      blockingReasons: isOptionalContext ? [] : [...item.blockingReasons],
     });
 
-    const reason = `Hierarchical regime blocked due to missing or stale timeframe data: ${blockingReasons[0]}`;
+    const reason = `Hierarchical regime blocked due to missing or stale required timeframe data: ${blockingReasons[0]}`;
     return {
       primaryStrategyTimeframe: '15m',
+      primaryTrendTimeframe: '1h',
+      confirmationTimeframe: '15m',
+      optionalContextTimeframe: '4h',
       policyMode,
+      trendPolicy,
       decision: 'BLOCKED',
       status: 'BLOCKED',
       dataStatus: 'BLOCKED',
@@ -644,9 +662,9 @@ export function evaluateHierarchicalMarketRegime(
       allowedDirections: [],
       strictConfirmationRequired: false,
       htfAlignment,
-      tf15m: makeBlockedNode('15m', 'PRIMARY_EXECUTION', eval15m),
-      tf1h: makeBlockedNode('1h', 'CONFIRMATION', eval1h),
-      tf4h: makeBlockedNode('4h', 'MACRO_ANCHOR', eval4h),
+      tf15m: makeBlockedNode('15m', 'CONFIRMATION', eval15m),
+      tf1h: makeBlockedNode('1h', 'PRIMARY_TREND', eval1h),
+      tf4h: makeBlockedNode('4h', isLegacy4hMandatory ? 'MACRO_ANCHOR' : 'OPTIONAL_CONTEXT', eval4h, !isLegacy4hMandatory),
       blockingReasons,
       evidenceSummary,
       reason,
@@ -654,21 +672,29 @@ export function evaluateHierarchicalMarketRegime(
     };
   }
 
-  // Deterministic hierarchical rules on validated 15m / 1h / 4h closed candles
+  // Deterministic hierarchical rules: 1H primary trend + 15M confirmation (+ optional 4H context in default mode)
   const d15 = classifyTrendDirection(a15.regime);
   const d1h = classifyTrendDirection(a1h.regime);
-  const d4h = classifyTrendDirection(a4h.regime);
+  const d4h = a4h.dataFreshness.status === 'PASS' ? classifyTrendDirection(a4h.regime) : 'NONE';
 
   const r15Blocks: string[] = [];
   const r1hBlocks: string[] = [];
   const r4hBlocks: string[] = [];
 
-  // Rule A: High Volatility, Sideways Range, and Low Volatility block trend-following strategy
-  for (const [label, assess, tfBucket] of [
-    ['15M', a15, r15Blocks],
-    ['1H', a1h, r1hBlocks],
-    ['4H', a4h, r4hBlocks],
-  ] as const) {
+  // Rule A: High Volatility, Sideways Range, and Low Volatility block trend-following strategy on mandatory TFs (1H, 15M).
+  // In default mode, 4H non-trending states are informational context only and NEVER block.
+  const ruleATimeframes = isLegacy4hMandatory
+    ? ([
+        ['1H', a1h, r1hBlocks],
+        ['15M', a15, r15Blocks],
+        ['4H', a4h, r4hBlocks],
+      ] as const)
+    : ([
+        ['1H', a1h, r1hBlocks],
+        ['15M', a15, r15Blocks],
+      ] as const);
+
+  for (const [label, assess, tfBucket] of ruleATimeframes) {
     if (assess.regime === 'HIGH_VOLATILITY') {
       const msg = `${label} HIGH_VOLATILITY instability detected (ATR%=${assess.supportingEvidence.atrRelativePct?.toFixed(2) ?? 'n/a'}); blocking trend-following entries.`;
       blockingReasons.push(msg);
@@ -680,42 +706,39 @@ export function evaluateHierarchicalMarketRegime(
     }
   }
 
-  // Rule B: 15M primary timeframe must itself be in a clear directional trend (never force entries during 15m uncertainty)
-  if (d15 === 'NONE' && !isNonTrendingUnsuitableState(a15.regime)) {
-    const msg = `15M primary strategy timeframe is ${a15.regime}; cannot force directional entry even if HTF trends.`;
+  // Rule B: 1H primary trend must be clearly directional (WAIT / INSUFFICIENT CONFIRMATION if neutral)
+  if (d1h === 'NONE' && !isNonTrendingUnsuitableState(a1h.regime)) {
+    const msg = `1H primary trend is ${a1h.regime}; awaiting clear 1H directional trend.`;
     blockingReasons.push(msg);
-    r15Blocks.push(msg);
-  }
-
-  // Rule C: 1H alignment checks (mandatory in STRICT and BALANCED)
-  const expected15Bias = d15 === 'LONG' ? 'BULLISH' : d15 === 'SHORT' ? 'BEARISH' : 'NONE';
-  if (d1h !== 'NONE' && d15 !== 'NONE' && d1h !== d15) {
-    const msg = `1H opposite directional trend (${a1h.regime}) blocks 15M ${d15} setup — never equate a temporary 15M reversal with a higher-timeframe trend reversal.`;
-    blockingReasons.push(msg);
-    r15Blocks.push(msg);
     r1hBlocks.push(msg);
-  } else if (a1h.regime === 'TRANSITION_UNCERTAIN') {
-    if (policyMode === 'STRICT' || policyMode === 'BALANCED') {
-      const msg = `1H timeframe is ${a1h.regime}; ${policyMode} policy requires confirmed 1H directional alignment.`;
-      blockingReasons.push(msg);
-      r1hBlocks.push(msg);
-    }
   }
 
-  // Rule D: 4H macro trend alignment & neutral/transition policy
-  if (d4h !== 'NONE') {
-    if (d15 !== 'NONE' && d4h !== d15) {
-      const msg = `4H opposite directional trend (${a4h.regime}) blocks 15M ${d15} setup.`;
-      blockingReasons.push(msg);
-      r4hBlocks.push(msg);
-    } else if (d1h !== 'NONE' && d4h !== d1h) {
-      const msg = `4H opposite directional trend (${a4h.regime}) conflicts with 1H ${d1h} regime.`;
-      blockingReasons.push(msg);
-      r4hBlocks.push(msg);
-    }
-  } else if (a4h.regime === 'TRANSITION_UNCERTAIN') {
-    if (policyMode === 'STRICT') {
-      const msg = `4H macro timeframe is ${a4h.regime}; STRICT policy blocks entries without full 4H directional trend confirmation.`;
+  // Rule C: 15M confirmation must align with 1H primary trend
+  if (d15 === 'NONE' && !isNonTrendingUnsuitableState(a15.regime)) {
+    const msg = `15M confirmation timeframe is ${a15.regime}; awaiting clear 15M trend confirmation.`;
+    blockingReasons.push(msg);
+    r15Blocks.push(msg);
+  } else if (d1h !== 'NONE' && d15 !== 'NONE' && d1h !== d15) {
+    const msg = `1H primary trend (${a1h.regime}) conflicts with 15M confirmation (${a15.regime}) — WAIT / CONFLICT.`;
+    blockingReasons.push(msg);
+    r1hBlocks.push(msg);
+    r15Blocks.push(msg);
+  }
+
+  // Rule D: 4H handling — strictly OPTIONAL context in default mode; mandatory ONLY in LEGACY_MANDATORY_4H
+  if (isLegacy4hMandatory) {
+    if (d4h !== 'NONE') {
+      if (d15 !== 'NONE' && d4h !== d15) {
+        const msg = `4H opposite directional trend (${a4h.regime}) blocks 15M ${d15} setup (LEGACY_MANDATORY_4H).`;
+        blockingReasons.push(msg);
+        r4hBlocks.push(msg);
+      } else if (d1h !== 'NONE' && d4h !== d1h) {
+        const msg = `4H opposite directional trend (${a4h.regime}) conflicts with 1H ${d1h} regime (LEGACY_MANDATORY_4H).`;
+        blockingReasons.push(msg);
+        r4hBlocks.push(msg);
+      }
+    } else if (a4h.regime === 'TRANSITION_UNCERTAIN' && policyMode === 'STRICT') {
+      const msg = `4H macro timeframe is ${a4h.regime}; STRICT policy blocks entries without full 4H confirmation (LEGACY_MANDATORY_4H).`;
       blockingReasons.push(msg);
       r4hBlocks.push(msg);
     }
@@ -724,77 +747,59 @@ export function evaluateHierarchicalMarketRegime(
   let decision: HierarchicalRegimeDecision = 'BLOCKED';
   let strictConfirmationRequired = false;
 
-  if (blockingReasons.length === 0 && d15 !== 'NONE') {
-    const targetDirection = d15;
-    const htfFullAligned = d1h === targetDirection && d4h === targetDirection;
-    const htf1hOnly4hNeutral =
-      d1h === targetDirection && a4h.regime === 'TRANSITION_UNCERTAIN';
-    const htf4hOnly1hNeutral =
-      d4h === targetDirection && a1h.regime === 'TRANSITION_UNCERTAIN';
-
-    if (htfFullAligned) {
-      if (
-        policyMode === 'STRICT' &&
-        (a15.confidenceScore < 60 || a1h.confidenceScore < 60 || a4h.confidenceScore < 60)
-      ) {
-        const msg = `STRICT policy confidence floor not met (15M=${a15.confidenceScore}, 1H=${a1h.confidenceScore}, 4H=${a4h.confidenceScore}; need >= 60 each).`;
+  if (blockingReasons.length === 0 && d1h !== 'NONE' && d15 === d1h) {
+    const targetDirection = d1h;
+    if (!isLegacy4hMandatory) {
+      // Refactored 1H Primary + 15M Confirmation architecture: 4H is optional context ONLY
+      if (policyMode === 'STRICT' && (a1h.confidenceScore < 60 || a15.confidenceScore < 60)) {
+        const msg = `STRICT policy confidence floor not met (1H=${a1h.confidenceScore}, 15M=${a15.confidenceScore}; need >= 60 each).`;
         blockingReasons.push(msg);
+        if (a1h.confidenceScore < 60) r1hBlocks.push(msg);
+        if (a15.confidenceScore < 60) r15Blocks.push(msg);
       } else {
         decision = targetDirection === 'LONG' ? 'ALLOW_LONG' : 'ALLOW_SHORT';
         strictConfirmationRequired = false;
       }
-    } else if (htf1hOnly4hNeutral) {
-      if (policyMode === 'BALANCED') {
-        strictConfirmationRequired = true;
-        const adx15 = a15.supportingEvidence.adx14 ?? 0;
-        const eff15 = a15.supportingEvidence.efficiencyRatio ?? 0;
-        const strict15mPassed = adx15 >= 24 && eff15 >= 0.35 && a15.confidenceScore >= 65;
-        if (!strict15mPassed) {
-          const msg = `4H is TRANSITION_UNCERTAIN under BALANCED policy and 15M failed strict confirmation (ADX=${adx15.toFixed(1)} req>=24, eff=${eff15.toFixed(2)} req>=0.35, conf=${a15.confidenceScore} req>=65).`;
-          blockingReasons.push(msg);
-          r15Blocks.push(msg);
-          r4hBlocks.push('4H neutral requires stricter 15M confirmation');
-        } else {
-          decision = targetDirection === 'LONG' ? 'ALLOW_LONG' : 'ALLOW_SHORT';
-        }
-      } else if (policyMode === 'ADAPTIVE') {
-        strictConfirmationRequired = true;
-        const adx15 = a15.supportingEvidence.adx14 ?? 0;
-        const eff15 = a15.supportingEvidence.efficiencyRatio ?? 0;
-        const adaptivePassed =
-          a1h.confidenceScore >= 62 && adx15 >= 21 && eff15 >= 0.32 && a15.confidenceScore >= 60;
-        if (!adaptivePassed) {
-          const msg = `4H is TRANSITION_UNCERTAIN under ADAPTIVE policy and 1H/15M failed adaptive confirmation (1H conf=${a1h.confidenceScore}, 15M ADX=${adx15.toFixed(1)}, eff=${eff15.toFixed(2)}).`;
-          blockingReasons.push(msg);
-          r15Blocks.push(msg);
-        } else {
-          decision = targetDirection === 'LONG' ? 'ALLOW_LONG' : 'ALLOW_SHORT';
-        }
-      }
-    } else if (htf4hOnly1hNeutral && policyMode === 'ADAPTIVE') {
-      strictConfirmationRequired = true;
-      const adx15 = a15.supportingEvidence.adx14 ?? 0;
-      const eff15 = a15.supportingEvidence.efficiencyRatio ?? 0;
-      const struct1hOpposite =
-        expected15Bias !== 'NONE' &&
-        a1h.supportingEvidence.structureBias !== 'NEUTRAL' &&
-        a1h.supportingEvidence.structureBias !== expected15Bias;
-      const adaptivePassed =
-        !struct1hOpposite &&
-        a4h.confidenceScore >= 70 &&
-        adx15 >= 25 &&
-        eff15 >= 0.38 &&
-        a15.confidenceScore >= 68;
-      if (!adaptivePassed) {
-        const msg = `1H is TRANSITION_UNCERTAIN under ADAPTIVE policy and 4H/15M did not meet high-conviction override thresholds.`;
-        blockingReasons.push(msg);
-        r1hBlocks.push(msg);
-      } else {
-        decision = targetDirection === 'LONG' ? 'ALLOW_LONG' : 'ALLOW_SHORT';
-      }
     } else {
-      const msg = `Higher-timeframe regimes (1H=${a1h.regime}, 4H=${a4h.regime}) do not satisfy ${policyMode} policy alignment.`;
-      blockingReasons.push(msg);
+      // Controlled LEGACY_MANDATORY_4H comparison path
+      const htfFullAligned = d1h === targetDirection && d4h === targetDirection;
+      const htf1hOnly4hNeutral = d1h === targetDirection && a4h.regime === 'TRANSITION_UNCERTAIN';
+      if (htfFullAligned) {
+        if (
+          policyMode === 'STRICT' &&
+          (a15.confidenceScore < 60 || a1h.confidenceScore < 60 || a4h.confidenceScore < 60)
+        ) {
+          const msg = `STRICT policy confidence floor not met (15M=${a15.confidenceScore}, 1H=${a1h.confidenceScore}, 4H=${a4h.confidenceScore}; need >= 60 each).`;
+          blockingReasons.push(msg);
+        } else {
+          decision = targetDirection === 'LONG' ? 'ALLOW_LONG' : 'ALLOW_SHORT';
+        }
+      } else if (htf1hOnly4hNeutral && policyMode === 'BALANCED') {
+        strictConfirmationRequired = true;
+        const adx15 = a15.supportingEvidence.adx14 ?? 0;
+        const eff15 = a15.supportingEvidence.efficiencyRatio ?? 0;
+        if (!(adx15 >= 24 && eff15 >= 0.35 && a15.confidenceScore >= 65)) {
+          const msg = `4H is TRANSITION_UNCERTAIN under BALANCED policy (LEGACY_MANDATORY_4H) and 15M failed strict confirmation (ADX=${adx15.toFixed(1)}, eff=${eff15.toFixed(2)}, conf=${a15.confidenceScore}).`;
+          blockingReasons.push(msg);
+          r15Blocks.push(msg);
+          r4hBlocks.push('4H neutral requires stricter 15M confirmation (LEGACY_MANDATORY_4H)');
+        } else {
+          decision = targetDirection === 'LONG' ? 'ALLOW_LONG' : 'ALLOW_SHORT';
+        }
+      } else if (htf1hOnly4hNeutral && policyMode === 'ADAPTIVE') {
+        strictConfirmationRequired = true;
+        const adx15 = a15.supportingEvidence.adx14 ?? 0;
+        const eff15 = a15.supportingEvidence.efficiencyRatio ?? 0;
+        if (!(a1h.confidenceScore >= 62 && adx15 >= 21 && eff15 >= 0.32 && a15.confidenceScore >= 60)) {
+          const msg = `4H is TRANSITION_UNCERTAIN under ADAPTIVE policy (LEGACY_MANDATORY_4H) and 1H/15M failed adaptive confirmation.`;
+          blockingReasons.push(msg);
+          r15Blocks.push(msg);
+        } else {
+          decision = targetDirection === 'LONG' ? 'ALLOW_LONG' : 'ALLOW_SHORT';
+        }
+      } else {
+        blockingReasons.push(`Higher-timeframe regimes (1H=${a1h.regime}, 4H=${a4h.regime}) do not satisfy ${policyMode} LEGACY_MANDATORY_4H policy.`);
+      }
     }
   }
 
@@ -805,38 +810,54 @@ export function evaluateHierarchicalMarketRegime(
 
   const tf15mNode: HierarchicalTimeframeRegimeNode = {
     timeframe: '15m',
-    role: 'PRIMARY_EXECUTION',
+    role: 'CONFIRMATION',
+    isOptionalContext: false,
     assessment: a15,
     alignedWithDecision: effectiveAllowed && d15 === allowedDir,
     blockingReasons: Array.from(new Set(r15Blocks)),
   };
   const tf1hNode: HierarchicalTimeframeRegimeNode = {
     timeframe: '1h',
-    role: 'CONFIRMATION',
+    role: 'PRIMARY_TREND',
+    isOptionalContext: false,
     assessment: a1h,
-    alignedWithDecision:
-      effectiveAllowed &&
-      (d1h === allowedDir || (policyMode === 'ADAPTIVE' && a1h.regime === 'TRANSITION_UNCERTAIN')),
+    alignedWithDecision: effectiveAllowed && d1h === allowedDir,
     blockingReasons: Array.from(new Set(r1hBlocks)),
   };
   const tf4hNode: HierarchicalTimeframeRegimeNode = {
     timeframe: '4h',
-    role: 'MACRO_ANCHOR',
+    role: isLegacy4hMandatory ? 'MACRO_ANCHOR' : 'OPTIONAL_CONTEXT',
+    isOptionalContext: !isLegacy4hMandatory,
     assessment: a4h,
-    alignedWithDecision: effectiveAllowed && d4h === allowedDir,
-    blockingReasons: Array.from(new Set(r4hBlocks)),
+    alignedWithDecision: !isLegacy4hMandatory
+      ? a4h.dataFreshness.status === 'PASS' && (d4h === 'NONE' || d4h === allowedDir)
+      : effectiveAllowed && d4h === allowedDir,
+    blockingReasons: isLegacy4hMandatory ? Array.from(new Set(r4hBlocks)) : [],
   };
 
   const uniqueBlocks = Array.from(new Set(blockingReasons));
+  const optional4hSummary =
+    a4h.dataFreshness.status !== 'PASS'
+      ? '4H=UNAVAILABLE (optional)'
+      : d4h === allowedDir && effectiveAllowed
+        ? `4H=${a4h.regime} (SUPPORTIVE)`
+        : d4h !== 'NONE' && effectiveAllowed && d4h !== allowedDir
+          ? `4H=${a4h.regime} (OPPOSING, non-blocking)`
+          : `4H=${a4h.regime} (optional)`;
+
   const reason = effectiveAllowed
-    ? strictConfirmationRequired
-      ? `Hierarchical regime ${decision} (${policyMode}) with STRICTER CONFIRMATION required: 15M=${a15.regime}, 1H=${a1h.regime}, 4H=${a4h.regime}.`
-      : `Hierarchical regime ${decision} (${policyMode}): full 15M/1H/4H alignment (${a15.regime} / ${a1h.regime} / ${a4h.regime}).`
-    : `Hierarchical regime BLOCKED (${policyMode}): ${uniqueBlocks[0] ?? 'Unsuitable 15M/1H/4H regime state.'}`;
+    ? isLegacy4hMandatory
+      ? `Hierarchical regime ${decision} (${policyMode}, LEGACY_MANDATORY_4H): 1H=${a1h.regime}, 15M=${a15.regime}, 4H=${a4h.regime}.`
+      : `Trend regime ${decision} (${policyMode}): 1H primary=${a1h.regime} confirmed by 15M=${a15.regime} · ${optional4hSummary}.`
+    : `Trend regime BLOCKED (${policyMode}): ${uniqueBlocks[0] ?? '1H primary / 15M confirmation not aligned.'}`;
 
   return {
     primaryStrategyTimeframe: '15m',
+    primaryTrendTimeframe: '1h',
+    confirmationTimeframe: '15m',
+    optionalContextTimeframe: '4h',
     policyMode,
+    trendPolicy,
     decision,
     status: effectiveAllowed ? 'PASS' : 'FAIL',
     dataStatus: 'PASS',
@@ -880,7 +901,7 @@ export function isDirectionAllowedInHierarchicalRegime(
     return {
       allowed: false,
       status: 'FAIL',
-      reason: `Candidate direction ${direction} blocked by hierarchical 15M/1H/4H regime (${hierarchical.decision}): ${hierarchical.blockingReasons[0] ?? hierarchical.reason}`,
+      reason: `Candidate direction ${direction} blocked by 1H/15M trend regime (${hierarchical.decision}): ${hierarchical.blockingReasons[0] ?? hierarchical.reason}`,
     };
   }
   if (hierarchical.strictConfirmationRequired && options?.entryPrecision) {
@@ -891,7 +912,7 @@ export function isDirectionAllowedInHierarchicalRegime(
       return {
         allowed: false,
         status: 'FAIL',
-        reason: `4H neutral/transitional requires stricter 15M entry confirmation (retest or BOS + momentum + volume); current entry precision did not satisfy strict confirmation.`,
+        reason: `Strict entry confirmation required (retest or BOS + momentum + volume); current entry precision did not satisfy strict confirmation.`,
       };
     }
   }

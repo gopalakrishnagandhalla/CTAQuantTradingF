@@ -173,10 +173,13 @@ export function evaluateMtfConfirmation(params: {
   lowerError?: string | null;
   primaryError?: string | null;
   higherError?: string | null;
+  /** When true, the higher timeframe tier (e.g. 4h on a 1h scan) is strictly optional context and never blocks or fails confirmation. */
+  optionalHigherTimeframe?: boolean;
   nowMs?: number;
 }): MtfConfirmationResult {
   const nowMs = params.nowMs ?? Date.now();
   const stack = MTF_STACKS[params.primaryTimeframe];
+  const higherIsOptional = Boolean(params.optionalHigherTimeframe);
 
   if (!stack) {
     const fallbackTier = (role: 'LOWER' | 'PRIMARY' | 'HIGHER'): TimeframeBiasSummary => ({
@@ -229,7 +232,8 @@ export function evaluateMtfConfirmation(params: {
   );
 
   const blockingReasons: string[] = [];
-  for (const tf of [lower, primary, higher]) {
+  const requiredTiers = higherIsOptional ? [lower, primary] : [lower, primary, higher];
+  for (const tf of requiredTiers) {
     if (tf.dataQualityStatus === 'BLOCKED' || tf.bias === 'BLOCKED') {
       blockingReasons.push(
         `${tf.role} (${tf.timeframe}) BLOCKED: ${tf.blockingReasons.join('; ') || 'data unavailable'}`
@@ -266,12 +270,15 @@ export function evaluateMtfConfirmation(params: {
   }
 
   const expectedBias = params.candidateDirection === 'LONG' ? 'BULLISH' : 'BEARISH';
-  const allAligned =
-    lower.bias === expectedBias && primary.bias === expectedBias && higher.bias === expectedBias;
+  const allAligned = higherIsOptional
+    ? lower.bias === expectedBias && primary.bias === expectedBias
+    : lower.bias === expectedBias && primary.bias === expectedBias && higher.bias === expectedBias;
 
   if (!allAligned) {
     blockingReasons.push(
-      `MTF mismatch for ${params.candidateDirection}: Lower(${stack.lower})=${lower.bias}, Primary(${stack.primary})=${primary.bias}, Higher(${stack.higher})=${higher.bias}`
+      higherIsOptional
+        ? `MTF mismatch for ${params.candidateDirection}: Lower(${stack.lower})=${lower.bias}, Primary(${stack.primary})=${primary.bias} (Higher ${stack.higher}=${higher.bias} optional)`
+        : `MTF mismatch for ${params.candidateDirection}: Lower(${stack.lower})=${lower.bias}, Primary(${stack.primary})=${primary.bias}, Higher(${stack.higher})=${higher.bias}`
     );
   }
 

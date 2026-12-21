@@ -1282,7 +1282,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                       <th className="py-2 px-3 font-medium">Outcome</th>
                       <th className="py-2 px-3 font-medium">Best 10-Rule Score</th>
                       <th className="py-2 px-3 font-medium">Early Setup / Quality</th>
-                      <th className="py-2 px-3 font-medium">15M / 1H / 4H Regime</th>
+                      <th className="py-2 px-3 font-medium">1H Trend · 15M Confirm · 4H Ctx</th>
                       <th className="py-2 px-3 font-medium">MTF Stack</th>
                       <th className="py-2 px-3 font-medium">Preferred Venue</th>
                       <th className="py-2 px-3 font-medium">Primary Gate Detail / Blocker</th>
@@ -1357,7 +1357,27 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                             )}
                           </td>
                           <td className="py-2 px-3 whitespace-nowrap font-mono text-[11px]">
-                            {hr ? (
+                            {cand.trendArchitecture ? (
+                              <div>
+                                <div
+                                  className={
+                                    cand.trendArchitecture.finalTrendDecision === 'LONG_CANDIDATE' ||
+                                    cand.trendArchitecture.finalTrendDecision === 'SHORT_CANDIDATE'
+                                      ? 'text-emerald-300 font-semibold'
+                                      : cand.trendArchitecture.finalTrendDecision === 'NO_TRADE'
+                                        ? 'text-slate-400 font-semibold'
+                                        : 'text-amber-300 font-semibold'
+                                  }
+                                >
+                                  {cand.trendArchitecture.finalTrendDecision}
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  1H:{cand.trendArchitecture.primaryTrendDirection.replace('STRONG_', 'S_').replace('TREND', '')}{' '}
+                                  · 15M:{cand.trendArchitecture.confirmationDirection.replace('STRONG_', 'S_').replace('TREND', '')}{' '}
+                                  · 4H:{cand.trendArchitecture.optionalContextStatus}
+                                </div>
+                              </div>
+                            ) : hr ? (
                               <div>
                                 <div
                                   className={
@@ -1369,9 +1389,9 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                                   {hr.decision} ({hr.policyMode})
                                 </div>
                                 <div className="text-[10px] text-slate-400">
-                                  {hr.tf15m.assessment.regime.replace('_TREND', '').replace('_RANGE', '')} /{' '}
-                                  {hr.tf1h.assessment.regime.replace('_TREND', '').replace('_RANGE', '')} /{' '}
-                                  {hr.tf4h.assessment.regime.replace('_TREND', '').replace('_RANGE', '')}
+                                  1H:{hr.tf1h.assessment.regime.replace('_TREND', '').replace('_RANGE', '')} /{' '}
+                                  15M:{hr.tf15m.assessment.regime.replace('_TREND', '').replace('_RANGE', '')} /{' '}
+                                  4H(opt):{hr.tf4h.assessment.regime.replace('_TREND', '').replace('_RANGE', '')}
                                 </div>
                               </div>
                             ) : (
@@ -2089,7 +2109,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                       </select>
                     </div>
                     <div>
-                      <label className="block text-slate-400 mb-1">Regime Policy (15M/1H/4H)</label>
+                      <label className="block text-slate-400 mb-1">Regime Policy (1H / 15M · 4H Opt.)</label>
                       <select
                         value={draftConfig.strategy.regimePolicy ?? 'BALANCED'}
                         onChange={(e) => {

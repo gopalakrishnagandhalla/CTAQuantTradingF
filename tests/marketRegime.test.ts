@@ -499,7 +499,7 @@ test('Hierarchical Regime (Scenario 3): 15M bullish bounce against 1H bearish & 
     assert.equal(res.tf15m.assessment.regime, 'STRONG_BULLISH_TREND');
     assert.equal(res.tf1h.assessment.regime, 'STRONG_BEARISH_TREND');
     assert.equal(res.tf4h.assessment.regime, 'STRONG_BEARISH_TREND');
-    assert.ok(res.blockingReasons.some((r) => r.includes('never equate a temporary 15M reversal')));
+    assert.ok(res.blockingReasons.some((r) => r.includes('conflicts with 15M confirmation')));
     assert.equal(isDirectionAllowedInHierarchicalRegime(res, 'LONG').allowed, false);
   }
 });
@@ -544,31 +544,41 @@ test('Hierarchical Regime (Scenario 5): 1H aligned, 4H neutral/transitional -> S
   });
   assert.equal(check4h.regime, 'TRANSITION_UNCERTAIN');
 
-  // STRICT blocks when 4H is transitional
-  const strictRes = evaluateHierarchicalMarketRegime({
+  // Default PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H: 4H neutral NEVER blocks valid 1H + 15M trend
+  const defaultNeutral4h = evaluateHierarchicalMarketRegime({
     candles15m: strong15m,
     candles1h: bullish1h,
     candles4h: neutral4h,
     policyMode: 'STRICT',
     nowMs,
   });
-  assert.equal(strictRes.decision, 'BLOCKED');
-  assert.equal(strictRes.htfAlignment, 'NEUTRAL_4H');
-  assert.ok(strictRes.blockingReasons.some((r) => r.includes('STRICT policy blocks')));
+  assert.equal(defaultNeutral4h.decision, 'ALLOW_LONG');
+  assert.equal(defaultNeutral4h.htfAlignment, 'NEUTRAL_4H');
+  assert.equal(defaultNeutral4h.strictConfirmationRequired, false);
 
-  // BALANCED allows strong 15M trend but flags strictConfirmationRequired = true
-  const balancedStrong = evaluateHierarchicalMarketRegime({
+  // Opt-in LEGACY_MANDATORY_4H preserves historical A/B comparison behavior
+  const legacyStrictRes = evaluateHierarchicalMarketRegime({
+    candles15m: strong15m,
+    candles1h: bullish1h,
+    candles4h: neutral4h,
+    policyMode: 'STRICT',
+    trendPolicy: 'LEGACY_MANDATORY_4H',
+    nowMs,
+  });
+  assert.equal(legacyStrictRes.decision, 'BLOCKED');
+  assert.ok(legacyStrictRes.blockingReasons.some((r) => r.includes('STRICT policy blocks')));
+
+  const legacyBalancedStrong = evaluateHierarchicalMarketRegime({
     candles15m: strong15m,
     candles1h: bullish1h,
     candles4h: neutral4h,
     policyMode: 'BALANCED',
+    trendPolicy: 'LEGACY_MANDATORY_4H',
     nowMs,
   });
-  assert.equal(balancedStrong.htfAlignment, 'NEUTRAL_4H');
-  assert.equal(balancedStrong.strictConfirmationRequired, true);
-  assert.equal(balancedStrong.decision, 'ALLOW_LONG');
+  assert.equal(legacyBalancedStrong.strictConfirmationRequired, true);
+  assert.equal(legacyBalancedStrong.decision, 'ALLOW_LONG');
 
-  // When strictConfirmationRequired=true, EntryPrecision without retest/BOS fails strict check
   const makeEntryPrecision = (opts: {
     retestConfirmed: boolean;
     bosConfirmed: boolean;
@@ -599,7 +609,7 @@ test('Hierarchical Regime (Scenario 5): 1H aligned, 4H neutral/transitional -> S
     evaluatedAt: new Date(nowMs).toISOString(),
   });
 
-  const strictEpGateFail = isDirectionAllowedInHierarchicalRegime(balancedStrong, 'LONG', {
+  const strictEpGateFail = isDirectionAllowedInHierarchicalRegime(legacyBalancedStrong, 'LONG', {
     entryPrecision: makeEntryPrecision({
       retestConfirmed: false,
       bosConfirmed: true,
@@ -610,7 +620,7 @@ test('Hierarchical Regime (Scenario 5): 1H aligned, 4H neutral/transitional -> S
   assert.equal(strictEpGateFail.allowed, false);
   assert.equal(strictEpGateFail.status, 'FAIL');
 
-  const strictEpGatePass = isDirectionAllowedInHierarchicalRegime(balancedStrong, 'LONG', {
+  const strictEpGatePass = isDirectionAllowedInHierarchicalRegime(legacyBalancedStrong, 'LONG', {
     entryPrecision: makeEntryPrecision({
       retestConfirmed: true,
       bosConfirmed: true,
@@ -620,31 +630,31 @@ test('Hierarchical Regime (Scenario 5): 1H aligned, 4H neutral/transitional -> S
   });
   assert.equal(strictEpGatePass.allowed, true);
 
-  // BALANCED blocks weak 15M trend when 4H is neutral
-  const balancedWeak = evaluateHierarchicalMarketRegime({
+  const legacyBalancedWeak = evaluateHierarchicalMarketRegime({
     candles15m: weak15m,
     candles1h: bullish1h,
     candles4h: neutral4h,
     policyMode: 'BALANCED',
+    trendPolicy: 'LEGACY_MANDATORY_4H',
     nowMs,
   });
-  assert.equal(balancedWeak.decision, 'BLOCKED');
-  assert.equal(balancedWeak.strictConfirmationRequired, true);
-  assert.ok(balancedWeak.blockingReasons.some((r) => r.includes('failed strict confirmation')));
+  assert.equal(legacyBalancedWeak.decision, 'BLOCKED');
+  assert.equal(legacyBalancedWeak.strictConfirmationRequired, true);
+  assert.ok(legacyBalancedWeak.blockingReasons.some((r) => r.includes('failed strict confirmation')));
 
-  // ADAPTIVE allows with strictConfirmationRequired=true when 1H is high-confidence aligned
-  const adaptiveRes = evaluateHierarchicalMarketRegime({
+  const legacyAdaptiveRes = evaluateHierarchicalMarketRegime({
     candles15m: strong15m,
     candles1h: bullish1h,
     candles4h: neutral4h,
     policyMode: 'ADAPTIVE',
+    trendPolicy: 'LEGACY_MANDATORY_4H',
     nowMs,
   });
-  assert.equal(adaptiveRes.decision, 'ALLOW_LONG');
-  assert.equal(adaptiveRes.strictConfirmationRequired, true);
+  assert.equal(legacyAdaptiveRes.decision, 'ALLOW_LONG');
+  assert.equal(legacyAdaptiveRes.strictConfirmationRequired, true);
 });
 
-test('Hierarchical Regime (Scenario 6): 4H opposing trend (15m bullish, 1h bullish, 4h bearish) -> BLOCKED', () => {
+test('Hierarchical Regime (Scenario 6): 4H opposing trend is OPTIONAL context in default mode (blocks only in LEGACY_MANDATORY_4H)', () => {
   const nowMs = Date.UTC(2026, 7, 1, 12, 0, 0);
   const candles15m = buildCandles(160, nowMs, 'BULL_TREND', '15m');
   const candles1h = buildCandles(160, nowMs, 'BULL_TREND', '1h');
@@ -659,9 +669,21 @@ test('Hierarchical Regime (Scenario 6): 4H opposing trend (15m bullish, 1h bulli
       nowMs,
     });
 
-    assert.equal(res.decision, 'BLOCKED');
+    assert.equal(res.decision, 'ALLOW_LONG');
     assert.equal(res.htfAlignment, 'CONFLICTING_HTF');
-    assert.ok(res.blockingReasons.some((r) => r.includes('4H opposite directional trend')));
+    assert.equal(res.tf4h.isOptionalContext, true);
+    assert.equal(res.blockingReasons.length, 0);
+
+    const legacy = evaluateHierarchicalMarketRegime({
+      candles15m,
+      candles1h,
+      candles4h,
+      policyMode,
+      trendPolicy: 'LEGACY_MANDATORY_4H',
+      nowMs,
+    });
+    assert.equal(legacy.decision, 'BLOCKED');
+    assert.ok(legacy.blockingReasons.some((r) => r.includes('4H opposite directional trend')));
   }
 });
 
@@ -682,11 +704,11 @@ test('Hierarchical Regime (Scenario 7): Regime transition on 1H blocks STRICT an
 
     assert.equal(res.decision, 'BLOCKED');
     assert.equal(res.tf1h.assessment.regime, 'TRANSITION_UNCERTAIN');
-    assert.ok(res.blockingReasons.some((r) => r.includes('1H timeframe is TRANSITION_UNCERTAIN')));
+    assert.ok(res.blockingReasons.some((r) => r.includes('1H primary trend is TRANSITION_UNCERTAIN')));
   }
 });
 
-test('Hierarchical Regime (Scenario 8): Missing 1H or 4H timeframe data -> BLOCKED fail-closed', () => {
+test('Hierarchical Regime (Scenario 8): Missing 1H blocks fail-closed; missing 4H is optional non-blocking', () => {
   const nowMs = Date.UTC(2026, 7, 1, 12, 0, 0);
   const candles15m = buildCandles(160, nowMs, 'BULL_TREND', '15m');
   const candles1h = buildCandles(160, nowMs, 'BULL_TREND', '1h');
@@ -698,11 +720,21 @@ test('Hierarchical Regime (Scenario 8): Missing 1H or 4H timeframe data -> BLOCK
     candles4h: [],
     nowMs,
   });
-  assert.equal(missing4h.decision, 'BLOCKED');
-  assert.equal(missing4h.status, 'BLOCKED');
-  assert.equal(missing4h.dataStatus, 'BLOCKED');
+  assert.equal(missing4h.decision, 'ALLOW_LONG');
+  assert.equal(missing4h.status, 'PASS');
+  assert.equal(missing4h.dataStatus, 'PASS');
   assert.equal(missing4h.htfAlignment, 'UNAVAILABLE');
-  assert.ok(missing4h.blockingReasons.some((r) => r.includes('4H data')));
+  assert.equal(missing4h.tf4h.isOptionalContext, true);
+
+  const missing4hLegacy = evaluateHierarchicalMarketRegime({
+    candles15m,
+    candles1h,
+    candles4h: [],
+    trendPolicy: 'LEGACY_MANDATORY_4H',
+    nowMs,
+  });
+  assert.equal(missing4hLegacy.decision, 'BLOCKED');
+  assert.equal(missing4hLegacy.dataStatus, 'BLOCKED');
 
   const missing1h = evaluateHierarchicalMarketRegime({
     candles15m,
@@ -717,11 +749,10 @@ test('Hierarchical Regime (Scenario 8): Missing 1H or 4H timeframe data -> BLOCK
   assert.ok(missing1h.blockingReasons.some((r) => r.includes('1H data')));
 });
 
-test('Hierarchical Regime (Scenario 9): Stale candles on 1H or 4H -> BLOCKED fail-closed', () => {
+test('Hierarchical Regime (Scenario 9): Stale 4H is optional non-blocking (blocks in LEGACY_MANDATORY_4H)', () => {
   const nowMs = Date.UTC(2026, 7, 1, 12, 0, 0);
   const candles15m = buildCandles(160, nowMs, 'BULL_TREND', '15m');
   const candles1h = buildCandles(160, nowMs, 'BULL_TREND', '1h');
-  // 4H stale by 16 hours (> 3 * 4H = 12h)
   const stale4h = buildCandles(120, nowMs - 16 * TIMEFRAME_MS['4h'], 'BULL_TREND', '4h');
 
   const res = evaluateHierarchicalMarketRegime({
@@ -730,14 +761,23 @@ test('Hierarchical Regime (Scenario 9): Stale candles on 1H or 4H -> BLOCKED fai
     candles4h: stale4h,
     nowMs,
   });
-  assert.equal(res.decision, 'BLOCKED');
-  assert.equal(res.status, 'BLOCKED');
-  assert.equal(res.dataStatus, 'BLOCKED');
+  assert.equal(res.decision, 'ALLOW_LONG');
+  assert.equal(res.status, 'PASS');
+  assert.equal(res.dataStatus, 'PASS');
   assert.equal(res.tf4h.assessment.dataFreshness.status, 'BLOCKED');
-  assert.ok(res.blockingReasons.some((r) => r.includes('4H data')));
+
+  const legacy = evaluateHierarchicalMarketRegime({
+    candles15m,
+    candles1h,
+    candles4h: stale4h,
+    trendPolicy: 'LEGACY_MANDATORY_4H',
+    nowMs,
+  });
+  assert.equal(legacy.decision, 'BLOCKED');
+  assert.equal(legacy.dataStatus, 'BLOCKED');
 });
 
-test('Hierarchical Regime (Scenario 10): High volatility on 15M, 1H, or 4H -> BLOCKED', () => {
+test('Hierarchical Regime (Scenario 10): High volatility on 15M or 1H blocks; 4H high volatility is optional context', () => {
   const nowMs = Date.UTC(2026, 7, 1, 12, 0, 0);
   const bull15m = buildCandles(160, nowMs, 'BULL_TREND', '15m');
   const bull1h = buildCandles(160, nowMs, 'BULL_TREND', '1h');
@@ -761,12 +801,12 @@ test('Hierarchical Regime (Scenario 10): High volatility on 15M, 1H, or 4H -> BL
     candles4h: highVol4h,
     nowMs,
   });
-  assert.equal(res4h.decision, 'BLOCKED');
+  assert.equal(res4h.decision, 'ALLOW_LONG');
   assert.equal(res4h.tf4h.assessment.regime, 'HIGH_VOLATILITY');
-  assert.ok(res4h.blockingReasons.some((r) => r.includes('4H HIGH_VOLATILITY')));
+  assert.equal(res4h.tf4h.isOptionalContext, true);
 });
 
-test('Hierarchical Regime (Scenario 11): Sideways market on 15M, 1H, or 4H -> BLOCKED', () => {
+test('Hierarchical Regime (Scenario 11): Sideways market on 15M or 1H blocks; 4H sideways is optional context', () => {
   const nowMs = Date.UTC(2026, 7, 1, 12, 0, 0);
   const bull15m = buildCandles(160, nowMs, 'BULL_TREND', '15m');
   const bull1h = buildCandles(160, nowMs, 'BULL_TREND', '1h');
@@ -790,9 +830,9 @@ test('Hierarchical Regime (Scenario 11): Sideways market on 15M, 1H, or 4H -> BL
     candles4h: sideways4h,
     nowMs,
   });
-  assert.equal(res4h.decision, 'BLOCKED');
+  assert.equal(res4h.decision, 'ALLOW_LONG');
   assert.equal(res4h.tf4h.assessment.regime, 'SIDEWAYS_RANGE');
-  assert.ok(res4h.blockingReasons.some((r) => r.includes('4H is in SIDEWAYS_RANGE')));
+  assert.equal(res4h.tf4h.isOptionalContext, true);
 });
 
 // ---------------------------------------------------------------------------
@@ -852,8 +892,8 @@ test('Hierarchical Regime Pipeline & Verifier Integration: enforces 15M/1H/4H po
   const c2Aligned = alignedRes.verification.extendedChecks?.find((c) => c.id === 'hierarchical_mtf_regime');
   assert.equal(c2Aligned?.status, 'PASS');
 
-  // 2. 4H opposing -> REJECTED even if 5m/15m/1h are all UP
-  const blocked4hRes = evaluateCandidatePipelineFromSnapshot({
+  // 2. 4H opposing -> OPTIONAL context in default mode (does NOT block valid 1H + 15M candidate)
+  const optional4hRes = evaluateCandidatePipelineFromSnapshot({
     candidate: makeCandidateDescriptor('SOL', nowMs),
     timeframe: '15m',
     analysisExchange: 'okx',
@@ -867,11 +907,33 @@ test('Hierarchical Regime Pipeline & Verifier Integration: enforces 15M/1H/4H po
     regimePolicy: 'BALANCED',
     nowMs,
   });
-  assert.equal(blocked4hRes.overallOutcome, 'REJECTED');
-  assert.equal(blocked4hRes.hierarchicalRegime?.decision, 'BLOCKED');
-  assert.equal(blocked4hRes.signal_approved, false);
-  assert.equal(blocked4hRes.execution_enabled, false);
-  assert.ok(blocked4hRes.rejectionReasons.some((r) => r.includes('4H opposite directional trend')));
+  assert.equal(optional4hRes.overallOutcome, 'QUALIFIED_RESEARCH_CANDIDATE');
+  assert.equal(optional4hRes.hierarchicalRegime?.decision, 'ALLOW_LONG');
+  assert.equal(optional4hRes.trendArchitecture?.optionalContextStatus, 'OPPOSING');
+  assert.equal(optional4hRes.signal_approved, false);
+  assert.equal(optional4hRes.execution_enabled, false);
+
+  // 2b. LEGACY_MANDATORY_4H opt-in still blocks opposing 4H for controlled historical comparison
+  const blocked4hLegacy = evaluateCandidatePipelineFromSnapshot({
+    candidate: makeCandidateDescriptor('SOL', nowMs),
+    timeframe: '15m',
+    analysisExchange: 'okx',
+    analysisSymbol: 'SOL-USDT-SWAP',
+    lowerCandles: lowerUp,
+    primaryCandles: primaryUp,
+    higherCandles: higherUp,
+    candles4h: candles4hBear,
+    venueSnapshots: [makeVenueSnapshot('okx', 'SOL', mid, nowMs)],
+    config: testCfg,
+    regimePolicy: 'BALANCED',
+    trendPolicy: 'LEGACY_MANDATORY_4H',
+    nowMs,
+  });
+  assert.equal(blocked4hLegacy.overallOutcome, 'REJECTED');
+  assert.equal(blocked4hLegacy.hierarchicalRegime?.decision, 'BLOCKED');
+  assert.equal(blocked4hLegacy.signal_approved, false);
+  assert.equal(blocked4hLegacy.execution_enabled, false);
+  assert.ok(blocked4hLegacy.rejectionReasons.some((r) => r.includes('4H opposite directional trend')));
 
   // 3. Direct Verifier Check C2 independently catches opposing 4H candles even if someone passed a permissive assessment
   const dq = validateMarketDataQuality(primaryUp, {
@@ -920,8 +982,8 @@ test('Hierarchical Regime Pipeline & Verifier Integration: enforces 15M/1H/4H po
     },
     nowMs
   );
-  const c2Blocked = staleCheckResult.extendedChecks?.find((c) => c.id === 'hierarchical_mtf_regime');
-  assert.equal(c2Blocked?.status, 'FAIL');
+  const c2Optional = staleCheckResult.extendedChecks?.find((c) => c.id === 'hierarchical_mtf_regime');
+  assert.equal(c2Optional?.status, 'PASS');
   assert.equal(staleCheckResult.signal_approved, false);
   assert.equal(staleCheckResult.execution_enabled, false);
 });

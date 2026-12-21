@@ -29,6 +29,7 @@ import {
 } from './liquidity.ts';
 import { evaluateHierarchicalMarketRegime, evaluateMarketRegime } from './marketRegime.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
+import { evaluateTrendArchitecture } from './trendArchitecture.ts';
 import { buildCanonicalInstrumentMapping } from './normalization.ts';
 import { buildResearchSetup } from './riskSetup.ts';
 import { detectEarlySetupLayer } from './signalStrategy.ts';
@@ -63,13 +64,28 @@ export async function runFullInstrumentAnalysis(params: {
     if (tf === params.timeframe || tf === stack.lower || tf === stack.higher) {
       return Promise.resolve(null);
     }
+    if (tf === '4h') {
+      return fetchCandlesForExchange(params.exchange, params.exchangeSymbol, '4h', 240).catch((err: unknown) => ({
+        candles: [],
+        error: err instanceof Error ? err.message : 'Optional 4H context unavailable',
+        fetchedAt: new Date().toISOString(),
+        source: params.exchange,
+      }));
+    }
     return fetchCandlesForExchange(params.exchange, params.exchangeSymbol, tf, 240);
   };
 
   const [bundle, lowerRes, higherRes, extra15m, extra1h, extra4h] = await Promise.all([
     fetchMarketDataBundle(params.exchange, params.exchangeSymbol, params.timeframe, 240),
     fetchCandlesForExchange(params.exchange, params.exchangeSymbol, stack.lower, 240),
-    fetchCandlesForExchange(params.exchange, params.exchangeSymbol, stack.higher, 240),
+    stack.higher === '4h'
+      ? fetchCandlesForExchange(params.exchange, params.exchangeSymbol, stack.higher, 240).catch((err: unknown) => ({
+          candles: [],
+          error: err instanceof Error ? err.message : 'Optional 4H context unavailable',
+          fetchedAt: new Date().toISOString(),
+          source: params.exchange,
+        }))
+      : fetchCandlesForExchange(params.exchange, params.exchangeSymbol, stack.higher, 240),
     fetchRegimeExtra('15m'),
     fetchRegimeExtra('1h'),
     fetchRegimeExtra('4h'),
@@ -114,6 +130,17 @@ export async function runFullInstrumentAnalysis(params: {
     enforceFreshness: false,
   });
 
+  const trendArchitecture = evaluateTrendArchitecture({
+    candles15m: regime15mInput.candles,
+    candles1h: regime1hInput.candles,
+    candles4h: regime4hInput.candles,
+    error15m: regime15mInput.error,
+    error1h: regime1hInput.error,
+    error4h: regime4hInput.error,
+    enforceFreshness: true,
+    nowMs,
+  });
+
   const hierarchicalRegime = evaluateHierarchicalMarketRegime({
     candles15m: regime15mInput.candles,
     candles1h: regime1hInput.candles,
@@ -122,8 +149,10 @@ export async function runFullInstrumentAnalysis(params: {
     error1h: regime1hInput.error,
     error4h: regime4hInput.error,
     policyMode,
+    enforceFreshness: true,
     nowMs,
   });
+  hierarchicalRegime.trendArchitecture = trendArchitecture;
 
   const setup = buildResearchSetup({
     technical,
@@ -145,6 +174,7 @@ export async function runFullInstrumentAnalysis(params: {
     lowerError: lowerRes.error,
     primaryError: bundle.providerErrors.length > 0 ? bundle.providerErrors[0] : null,
     higherError: higherRes.error,
+    optionalHigherTimeframe: params.timeframe === '1h',
     nowMs,
   });
 
@@ -278,6 +308,7 @@ export async function runFullInstrumentAnalysis(params: {
     structure,
     marketRegime,
     hierarchicalRegime,
+    trendArchitecture,
     liquidityIntelligence,
     mtfLiquidity,
     entryPrecision,

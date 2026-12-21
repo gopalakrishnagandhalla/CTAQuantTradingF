@@ -13,6 +13,8 @@ import type {
   StrategyCoordinationResult,
   StrategyOosPerformanceRecord,
   TechnicalAnalysisResult,
+  TrendArchitectureAssessment,
+  TrendPolicyMode,
 } from '../../src/types/market.ts';
 import { DEFAULT_AUTO_SIGNAL_CONFIG } from '../storage/signalConfigStore.ts';
 import { validateMarketDataQuality } from './dataQuality.ts';
@@ -24,6 +26,7 @@ import { evaluateReversalIntelligence } from './reversalIntelligence.ts';
 import { computePositionSizing } from './riskGeometryEngine.ts';
 import { coordinateStrategies } from './strategies/strategyCoordinator.ts';
 import { analyzeMarketStructure } from './structure.ts';
+import { evaluateTrendArchitecture } from './trendArchitecture.ts';
 
 export interface UnifiedSnapshotEvaluation {
   snapshotMeta: {
@@ -41,6 +44,7 @@ export interface UnifiedSnapshotEvaluation {
   technical: TechnicalAnalysisResult | null;
   structure: MarketStructureResult | null;
   marketRegime: MarketRegimeAssessment | null;
+  trendArchitecture?: TrendArchitectureAssessment | null;
   mtf: MtfConfirmationResult | null;
   liquidityIntelligence: LiquidityIntelligenceResult | null;
   reversalIntelligence: ReversalIntelligenceResult | null;
@@ -93,6 +97,7 @@ export function evaluateMarketSnapshot(
     enforceFreshness?: boolean;
     minClosedCandles?: number;
     minRiskReward?: number;
+    trendPolicy?: TrendPolicyMode;
   }
 ): UnifiedSnapshotEvaluation {
   const config = options?.config ?? DEFAULT_AUTO_SIGNAL_CONFIG;
@@ -202,6 +207,35 @@ export function evaluateMarketSnapshot(
           ? 'SHORT'
           : 'NONE';
 
+  const causal15m =
+    latestClosedBarTime !== null
+      ? (snapshot.candles15m ?? (snapshot.timeframe === '15m' ? validClosedCandles : snapshot.timeframe === '1h' ? causalLower : []))
+          .filter((c) => c.isClosed && c.closeTime <= latestClosedBarTime)
+      : [];
+  const causal1h =
+    latestClosedBarTime !== null
+      ? (snapshot.candles1h ?? (snapshot.timeframe === '1h' ? validClosedCandles : snapshot.timeframe === '15m' ? causalHigher : []))
+          .filter((c) => c.isClosed && c.closeTime <= latestClosedBarTime)
+      : [];
+  const causal4h =
+    latestClosedBarTime !== null
+      ? (snapshot.candles4h ?? (snapshot.timeframe === '4h' ? validClosedCandles : snapshot.timeframe === '1h' ? causalHigher : []))
+          .filter((c) => c.isClosed && c.closeTime <= latestClosedBarTime)
+      : [];
+
+  const trendPolicy: TrendPolicyMode = options?.trendPolicy ?? 'PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H';
+  const trendArchitecture =
+    causal15m.length > 0 || causal1h.length > 0
+      ? evaluateTrendArchitecture({
+          candles15m: causal15m,
+          candles1h: causal1h,
+          candles4h: causal4h,
+          nowMs: latestClosedBarTime,
+          enforceFreshness,
+          trendPolicy,
+        })
+      : null;
+
   const mtf =
     stack && causalHigher.length >= 20 && provisionalDir !== 'NONE'
       ? evaluateMtfConfirmation({
@@ -210,6 +244,7 @@ export function evaluateMarketSnapshot(
           lowerCandles: causalLower,
           primaryCandles: validClosedCandles,
           higherCandles: causalHigher,
+          optionalHigherTimeframe: snapshot.timeframe === '1h' && trendPolicy !== 'LEGACY_MANDATORY_4H',
           nowMs,
         })
       : null;
@@ -307,6 +342,7 @@ export function evaluateMarketSnapshot(
     technical,
     structure,
     marketRegime,
+    trendArchitecture,
     mtf,
     liquidityIntelligence,
     reversalIntelligence,

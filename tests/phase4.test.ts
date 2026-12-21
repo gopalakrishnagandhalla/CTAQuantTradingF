@@ -522,11 +522,20 @@ test('Phase 4 Verifier: passes all 13 checks when valid, independently catches t
   assert.equal(missingFundTamper.overallStatus, 'BLOCKED');
   assert.equal(missingFundTamper.signal_approved, false);
 
-  // E. Tamper: upstream MTF claims ALIGNED, but raw higher timeframe is bearish -> Check 6 MUST FAIL
-  const conflictingRawMtf = {
+  // E. 4H is optional context on 1h scans (does NOT fail Check 6); conflicting 15M confirmation MUST FAIL Check 6
+  const optionalOpposing4hMtf = {
     lower: c15m,
     primary: c1h,
     higher: makeTrendingCandles(100, '4h', 'DOWN', now),
+  };
+  const mtfOptional4h = runIndependentResearchVerification({ ...baseSnapshot, rawMtfCandles: optionalOpposing4hMtf }, now);
+  assert.equal(mtfOptional4h.checks.find((c) => c.id === 'mtf_alignment')?.status, 'PASS');
+  assert.equal(mtfOptional4h.signal_approved, false);
+
+  const conflictingRawMtf = {
+    lower: makeTrendingCandles(100, '15m', 'DOWN', now),
+    primary: c1h,
+    higher: c4h,
   };
   const mtfTamper = runIndependentResearchVerification({ ...baseSnapshot, rawMtfCandles: conflictingRawMtf }, now);
   assert.equal(mtfTamper.checks.find((c) => c.id === 'mtf_alignment')?.status, 'FAIL');
@@ -780,14 +789,14 @@ test('Phase 4 Integration: runFullInstrumentAnalysis handles healthy run, invali
       assert.equal(report.verification.execution_enabled, false);
     }
 
-    // --- Scenario C: Conflicting timeframes on valid primary data -> MTF FAIL ---
+    // --- Scenario C: Conflicting 15m confirmation vs 1h primary on valid data -> MTF FAIL ---
     {
       resetProviderHealthForTests();
       clearContractsCacheForTests();
       const now = Date.now();
-      const c15m = makeTrendingCandles(108, '15m', 'UP', now, { volumeExpansion: true });
+      const c15mDown = makeTrendingCandles(108, '15m', 'DOWN', now, { volumeExpansion: true });
       const c1h = makeTrendingCandles(108, '1h', 'UP', now, { volumeExpansion: true });
-      const c4hDown = makeTrendingCandles(108, '4h', 'DOWN', now);
+      const c4hUp = makeTrendingCandles(108, '4h', 'UP', now);
       const lastClose = c1h[c1h.length - 1].close;
 
       setFetchImplementation(async (input) => {
@@ -844,7 +853,7 @@ test('Phase 4 Integration: runFullInstrumentAnalysis handles healthy run, invali
         if (url.includes('/v5/market/kline')) {
           const interval = new URL(url).searchParams.get('interval');
           const list =
-            interval === '15' ? toBybitKlines(c15m) : interval === '240' ? toBybitKlines(c4hDown) : toBybitKlines(c1h);
+            interval === '15' ? toBybitKlines(c15mDown) : interval === '240' ? toBybitKlines(c4hUp) : toBybitKlines(c1h);
           return jsonResponse({ retCode: 0, result: { list } });
         }
         throw new Error(`Unexpected URL: ${url}`);
@@ -858,7 +867,7 @@ test('Phase 4 Integration: runFullInstrumentAnalysis handles healthy run, invali
 
       assert.equal(report.mtf.status, 'NOT_ALIGNED');
       assert.equal(report.mtf.checkStatus, 'FAIL');
-      assert.equal(report.mtf.higher.alignmentStatus, 'FAIL');
+      assert.equal(report.mtf.lower.alignmentStatus, 'FAIL');
       assert.equal(report.verification.checks.find((c) => c.id === 'mtf_alignment')?.status, 'FAIL');
       assert.equal(report.verification.overallStatus, 'FAIL');
       assert.equal(report.verification.signal_approved, false);

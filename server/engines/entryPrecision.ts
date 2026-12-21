@@ -744,7 +744,7 @@ export function evaluateEntryPrecision(input: EntryPrecisionInput): EntryPrecisi
       passed: entryZoneValid && liqZoneOk && mtfLiqOk,
       status: entryZoneValid && liqZoneOk && mtfLiqOk ? 'PASS' : 'FAIL',
       detail: !mtfLiqOk
-        ? `HTF liquidity conflict: ${input.mtfLiquidity?.reasons.join(' ')}`
+        ? `1H liquidity conflict: ${input.mtfLiquidity?.reasons.join(' ')}`
         : entryZoneValid
           ? liqZoneOk
             ? `Valid entry zone [${entryZoneLow}, ${entryZoneHigh}] anchored above invalidation.`

@@ -122,9 +122,9 @@ test('Phase 5 Scanner Pipeline: runs complete 15-step sequence, excludes prohibi
 
     const now = Date.now();
     const up15m = makeTrendingCandles(108, '15m', 'UP', now);
+    const down15m = makeTrendingCandles(108, '15m', 'DOWN', now);
     const up1h = makeTrendingCandles(108, '1h', 'UP', now);
     const up4h = makeTrendingCandles(108, '4h', 'UP', now);
-    const down4h = makeTrendingCandles(108, '4h', 'DOWN', now);
     const lastClose = up1h[up1h.length - 1].close;
 
     setFetchImplementation(async (input) => {
@@ -290,9 +290,9 @@ test('Phase 5 Scanner Pipeline: runs complete 15-step sequence, excludes prohibi
         const parsed = new URL(url);
         const sym = parsed.searchParams.get('symbol');
         const interval = parsed.searchParams.get('interval');
-        // BETA has conflicting 4h downtrend -> REJECTED at MTF/Verifier!
-        if (sym === 'BETAUSDT' && interval === '240') {
-          return jsonResponse({ retCode: 0, result: { list: toBybitKlines(down4h) } });
+        // BETA has conflicting 15m confirmation downtrend vs 1h uptrend -> REJECTED at MTF/Verifier!
+        if (sym === 'BETAUSDT' && interval === '15') {
+          return jsonResponse({ retCode: 0, result: { list: toBybitKlines(down15m) } });
         }
         const list =
           interval === '15' ? toBybitKlines(up15m) : interval === '240' ? toBybitKlines(up4h) : toBybitKlines(up1h);

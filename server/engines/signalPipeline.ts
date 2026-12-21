@@ -26,6 +26,7 @@ import type {
   ScannerProfileKey,
   ScanProfileMode,
   SkippedCandidateRecord,
+  TrendPolicyMode,
 } from '../../src/types/market.ts';
 import { TIMEFRAME_MS } from '../../src/types/market.ts';
 import {
@@ -64,6 +65,7 @@ import {
 } from './marketRegime.ts';
 import { evaluateReversalIntelligence } from './reversalIntelligence.ts';
 import { evaluateMtfConfirmation, MTF_STACKS } from './mtf.ts';
+import { evaluateTrendArchitecture } from './trendArchitecture.ts';
 import { buildCanonicalInstrumentMapping } from './normalization.ts';
 import {
   buildMultiTargetRiskPlan,
@@ -101,6 +103,8 @@ export interface CandidatePipelineSnapshotInput {
   error1h?: string | null;
   error4h?: string | null;
   regimePolicy?: RegimePolicyMode;
+  /** Default: PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H. LEGACY_MANDATORY_4H is opt-in strictly for historical comparison. */
+  trendPolicy?: TrendPolicyMode;
   venueSnapshots: VenueSnapshotInput[];
   activeAssetCandles?: Map<string, OhlcvCandle[]>;
   btcCandles?: OhlcvCandle[];
@@ -419,6 +423,20 @@ export function evaluateCandidatePipelineFromSnapshot(
 
   const regimePolicy: RegimePolicyMode =
     input.regimePolicy ?? config.strategy.regimePolicy ?? 'BALANCED';
+  const trendPolicy: TrendPolicyMode = input.trendPolicy ?? 'PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H';
+  const optionalHigherTimeframe = input.timeframe === '1h';
+
+  const trendArchitecture = evaluateTrendArchitecture({
+    candles15m: rawCandles15m,
+    candles1h: rawCandles1h,
+    candles4h: rawCandles4h,
+    error15m: rawError15m,
+    error1h: rawError1h,
+    error4h: rawError4h,
+    nowMs,
+    enforceFreshness: true,
+    trendPolicy,
+  });
 
   const hierarchicalRegime = evaluateHierarchicalMarketRegime({
     candles15m: rawCandles15m,
@@ -428,8 +446,11 @@ export function evaluateCandidatePipelineFromSnapshot(
     error1h: rawError1h,
     error4h: rawError4h,
     policyMode: regimePolicy,
+    trendPolicy,
+    enforceFreshness: true,
     nowMs,
   });
+  hierarchicalRegime.trendArchitecture = trendArchitecture;
 
   // Stage 2: Initial MTF evaluation (direction-neutral bias snapshot so Strategy can inspect higher/primary trend)
   const initialDirectionHint: CandidateDirection =
@@ -456,6 +477,7 @@ export function evaluateCandidatePipelineFromSnapshot(
     lowerError: input.lowerError,
     primaryError: input.primaryError,
     higherError: input.higherError,
+    optionalHigherTimeframe,
     nowMs,
   });
 
@@ -524,6 +546,7 @@ export function evaluateCandidatePipelineFromSnapshot(
           lowerError: input.lowerError,
           primaryError: input.primaryError,
           higherError: input.higherError,
+          optionalHigherTimeframe,
           nowMs,
         });
 
@@ -1041,6 +1064,7 @@ export function evaluateCandidatePipelineFromSnapshot(
     strategyEvaluation,
     marketRegime,
     hierarchicalRegime,
+    trendArchitecture,
     liquidityIntelligence,
     mtfLiquidity: mtfLiquidity ?? undefined,
     entryPrecision,
@@ -1249,15 +1273,31 @@ export async function runAutomatedSignalPipeline(
     const mapping = mapByCanonical.get(cand.canonicalAssetId) ?? null;
 
     // Fetch lower & higher MTF OHLCV stacks plus any missing 15m/1h/4h regime TFs cleanly (240 bars for EMA200 support)
+    // 4H is strictly optional market context: any 4H API failure is caught safely and never fails candidate evaluation.
     const fetchIfNeeded = (tf: '15m' | '1h' | '4h') => {
       if (tf === timeframe) return Promise.resolve(primaryRes);
       if (tf === stack.lower || tf === stack.higher) return Promise.resolve(null);
+      if (tf === '4h') {
+        return fetchCandlesForExchange(analysisExchange, analysisSymbol, '4h', 240).catch((err: unknown) => ({
+          candles: [] as OhlcvCandle[],
+          error: err instanceof Error ? err.message : 'Optional 4H context unavailable',
+          fetchedAt: new Date().toISOString(),
+          source: analysisExchange,
+        }));
+      }
       return fetchCandlesForExchange(analysisExchange, analysisSymbol, tf, 240);
     };
 
     const [lowerRes, higherRes, extra15mRes, extra1hRes, extra4hRes] = await Promise.all([
       fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.lower, 240),
-      fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.higher, 240),
+      stack.higher === '4h'
+        ? fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.higher, 240).catch((err: unknown) => ({
+            candles: [] as OhlcvCandle[],
+            error: err instanceof Error ? err.message : 'Optional 4H context unavailable',
+            fetchedAt: new Date().toISOString(),
+            source: analysisExchange,
+          }))
+        : fetchCandlesForExchange(analysisExchange, analysisSymbol, stack.higher, 240),
       fetchIfNeeded('15m'),
       fetchIfNeeded('1h'),
       fetchIfNeeded('4h'),

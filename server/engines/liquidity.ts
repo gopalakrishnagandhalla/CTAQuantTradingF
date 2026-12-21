@@ -779,8 +779,9 @@ export function evaluateMtfLiquidityAlignment(params: {
     sweepLookbackBars: look,
   });
 
-  if (tf15m.dataStatus === 'BLOCKED' || tf1h.dataStatus === 'BLOCKED' || tf4h.dataStatus === 'BLOCKED') {
-    const blockedTfs = [tf15m, tf1h, tf4h].filter((t) => t.dataStatus === 'BLOCKED').map((t) => t.timeframe);
+  // Only 15m (confirmation) and 1h (primary trend) are mandatory; 4h is strictly optional context.
+  if (tf15m.dataStatus === 'BLOCKED' || tf1h.dataStatus === 'BLOCKED') {
+    const blockedTfs = [tf15m, tf1h].filter((t) => t.dataStatus === 'BLOCKED').map((t) => t.timeframe);
     return {
       status: 'UNAVAILABLE',
       candidateDirection: params.candidateDirection,
@@ -791,7 +792,7 @@ export function evaluateMtfLiquidityAlignment(params: {
       tf15m,
       tf1h,
       tf4h,
-      reasons: [`Multi-timeframe liquidity unavailable for: ${blockedTfs.join(', ')}`],
+      reasons: [`Multi-timeframe liquidity unavailable for required timeframe(s): ${blockedTfs.join(', ')}`],
       evaluatedAt,
     };
   }
@@ -806,14 +807,21 @@ export function evaluateMtfLiquidityAlignment(params: {
       : poolPrice < lastPrice15m && distPct <= 0.004;
   };
 
+  // Blocking proximity check uses 1H primary trend pools only (4H pools are optional context notes)
   const opposingHtfPoolAhead =
     params.candidateDirection === 'LONG'
-      ? checkProximityOpposing(tf1h.nearestBuySidePool, 'LONG') ||
-        checkProximityOpposing(tf4h.nearestBuySidePool, 'LONG')
+      ? checkProximityOpposing(tf1h.nearestBuySidePool, 'LONG')
       : params.candidateDirection === 'SHORT'
-        ? checkProximityOpposing(tf1h.nearestSellSidePool, 'SHORT') ||
-          checkProximityOpposing(tf4h.nearestSellSidePool, 'SHORT')
+        ? checkProximityOpposing(tf1h.nearestSellSidePool, 'SHORT')
         : false;
+
+  const opposing4hPoolNote =
+    tf4h.dataStatus === 'PASS' &&
+    (params.candidateDirection === 'LONG'
+      ? checkProximityOpposing(tf4h.nearestBuySidePool, 'LONG')
+      : params.candidateDirection === 'SHORT'
+        ? checkProximityOpposing(tf4h.nearestSellSidePool, 'SHORT')
+        : false);
 
   const expectedBias: DirectionalBias | null =
     params.candidateDirection === 'LONG'
@@ -828,9 +836,9 @@ export function evaluateMtfLiquidityAlignment(params: {
         ? 'BULLISH'
         : null;
 
-  const tf4hOpposes = opposingBias !== null && tf4h.bias === opposingBias;
+  const tf4hOpposesContext = tf4h.dataStatus === 'PASS' && opposingBias !== null && tf4h.bias === opposingBias;
   const tf1hOpposes = opposingBias !== null && tf1h.bias === opposingBias;
-  const htfSweepConfirmed = tf1h.recentAlignedSweep || tf4h.recentAlignedSweep;
+  const htfSweepConfirmed = tf1h.recentAlignedSweep || (tf4h.dataStatus === 'PASS' && tf4h.recentAlignedSweep);
 
   const reasons: string[] = [];
   let alignment: MtfLiquidityAlignmentResult['alignment'] = 'PARTIAL_ALIGNMENT';
@@ -838,36 +846,44 @@ export function evaluateMtfLiquidityAlignment(params: {
 
   if (!expectedBias) {
     alignment =
-      tf15m.bias === 'BULLISH' && tf1h.bias === 'BULLISH' && tf4h.bias === 'BULLISH'
+      tf15m.bias === 'BULLISH' && tf1h.bias === 'BULLISH'
         ? 'ALIGNED_BULLISH'
-        : tf15m.bias === 'BEARISH' && tf1h.bias === 'BEARISH' && tf4h.bias === 'BEARISH'
+        : tf15m.bias === 'BEARISH' && tf1h.bias === 'BEARISH'
           ? 'ALIGNED_BEARISH'
           : 'PARTIAL_ALIGNMENT';
     status = 'UNAVAILABLE';
-    reasons.push(`MTF Liquidity snapshot: 15m=${tf15m.bias}, 1h=${tf1h.bias}, 4h=${tf4h.bias}`);
-  } else if (tf4hOpposes || tf1hOpposes || opposingHtfPoolAhead) {
+    reasons.push(`MTF Liquidity snapshot: 1h=${tf1h.bias}, 15m=${tf15m.bias}, 4h=${tf4h.dataStatus === 'PASS' ? tf4h.bias : 'UNAVAILABLE'} (optional)`);
+  } else if (tf1hOpposes || opposingHtfPoolAhead) {
     alignment = 'CONFLICTING_HTF_LIQUIDITY';
     status = 'FAIL';
-    if (tf4hOpposes) reasons.push(`4H liquidity structure bias (${tf4h.bias}) opposes ${params.candidateDirection}`);
     if (tf1hOpposes) reasons.push(`1H liquidity structure bias (${tf1h.bias}) opposes ${params.candidateDirection}`);
-    if (opposingHtfPoolAhead) reasons.push('Immediate opposing 1H/4H liquidity pool sits within 0.40% ahead of entry');
-  } else if (tf1h.bias === expectedBias && tf4h.bias === expectedBias) {
+    if (opposingHtfPoolAhead) reasons.push('Immediate opposing 1H liquidity pool sits within 0.40% ahead of entry');
+  } else if (tf1h.bias === expectedBias && tf15m.bias === expectedBias) {
     alignment = expectedBias === 'BULLISH' ? 'ALIGNED_BULLISH' : 'ALIGNED_BEARISH';
     status = 'PASS';
     reasons.push(
-      `15m/1h/4h liquidity aligned ${expectedBias}${htfSweepConfirmed ? ' with HTF reclaimed sweep confirmation' : ''}`
+      `1H/15M liquidity aligned ${expectedBias}${tf1h.recentAlignedSweep ? ' with 1H reclaimed sweep confirmation' : ''}`
     );
   } else {
     alignment = 'PARTIAL_ALIGNMENT';
     status = 'PASS';
-    reasons.push(`Partial MTF liquidity alignment (1h=${tf1h.bias}, 4h=${tf4h.bias}, no opposing HTF obstruction)`);
+    reasons.push(`Partial 1H/15M liquidity alignment (1h=${tf1h.bias}, 15m=${tf15m.bias}, no opposing 1H obstruction)`);
+  }
+
+  // Informational-only 4H context annotations (never change status or alignedForDirection)
+  if (tf4h.dataStatus !== 'PASS') {
+    reasons.push('4H optional liquidity context unavailable (non-blocking)');
+  } else if (tf4hOpposesContext) {
+    reasons.push(`4H optional liquidity bias (${tf4h.bias}) opposes ${params.candidateDirection} (non-blocking)`);
+  } else if (opposing4hPoolNote) {
+    reasons.push('4H optional liquidity pool nearby ahead of entry (non-blocking)');
   }
 
   return {
     status,
     candidateDirection: params.candidateDirection,
     alignment,
-    alignedForDirection: status === 'PASS' && !tf4hOpposes && !tf1hOpposes && !opposingHtfPoolAhead,
+    alignedForDirection: status === 'PASS' && !tf1hOpposes && !opposingHtfPoolAhead,
     opposingHtfPoolAhead,
     htfSweepConfirmed,
     tf15m,

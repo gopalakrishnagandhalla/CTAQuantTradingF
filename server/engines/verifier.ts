@@ -406,6 +406,7 @@ export function runIndependentResearchVerification(
         lowerError: input.rawMtfCandles.lowerError,
         primaryError: input.rawMtfCandles.primaryError,
         higherError: input.rawMtfCandles.higherError,
+        optionalHigherTimeframe: input.timeframe === '1h',
         nowMs,
       });
 
@@ -867,11 +868,13 @@ export function runIndependentResearchVerification(
     detail: regimeDetail,
   });
 
-  // E3b. Hierarchical 15M/1H/4H Market Regime Policy Audit (when rawRegimeCandles or hierarchicalRegime provided)
+  // E3b. 1H Primary / 15M Confirmation / Optional 4H Context Market Regime Policy Audit
   if (input.hierarchicalRegime || input.rawRegimeCandles) {
     const policyMode = input.regimePolicy ?? input.hierarchicalRegime?.policyMode ?? 'BALANCED';
+    const trendPolicy = input.hierarchicalRegime?.trendPolicy ?? 'PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H';
+    const isLegacy4h = trendPolicy === 'LEGACY_MANDATORY_4H';
     let hierStatus: CheckStatus = 'PASS';
-    let hierDetail = 'Hierarchical 15M/1H/4H regime aligned';
+    let hierDetail = '1H primary / 15M confirmation trend regime aligned';
 
     const recomputedHier = input.rawRegimeCandles
       ? evaluateHierarchicalMarketRegime({
@@ -882,9 +885,16 @@ export function runIndependentResearchVerification(
           error1h: input.rawRegimeCandles.error1h,
           error4h: input.rawRegimeCandles.error4h,
           policyMode,
+          trendPolicy,
+          enforceFreshness: true,
           nowMs,
         })
       : input.hierarchicalRegime!;
+
+    const tf4hMismatch =
+      isLegacy4h &&
+      input.hierarchicalRegime &&
+      input.hierarchicalRegime.tf4h.assessment.regime !== recomputedHier.tf4h.assessment.regime;
 
     if (
       input.hierarchicalRegime &&
@@ -892,10 +902,10 @@ export function runIndependentResearchVerification(
         input.hierarchicalRegime.policyMode !== recomputedHier.policyMode ||
         input.hierarchicalRegime.tf15m.assessment.regime !== recomputedHier.tf15m.assessment.regime ||
         input.hierarchicalRegime.tf1h.assessment.regime !== recomputedHier.tf1h.assessment.regime ||
-        input.hierarchicalRegime.tf4h.assessment.regime !== recomputedHier.tf4h.assessment.regime)
+        tf4hMismatch)
     ) {
       hierStatus = 'FAIL';
-      hierDetail = `Hierarchical regime mismatch: recomputed=${recomputedHier.decision} (${recomputedHier.tf15m.assessment.regime}/${recomputedHier.tf1h.assessment.regime}/${recomputedHier.tf4h.assessment.regime}) vs upstream=${input.hierarchicalRegime.decision}`;
+      hierDetail = `Trend regime mismatch: recomputed=${recomputedHier.decision} (1H=${recomputedHier.tf1h.assessment.regime}, 15M=${recomputedHier.tf15m.assessment.regime}, 4H=${recomputedHier.tf4h.assessment.regime}) vs upstream=${input.hierarchicalRegime.decision}`;
     } else if (recomputedHier.dataStatus === 'BLOCKED') {
       hierStatus = 'BLOCKED';
       hierDetail = recomputedHier.blockingReasons[0] ?? recomputedHier.reason;
@@ -909,12 +919,12 @@ export function runIndependentResearchVerification(
       hierStatus = 'FAIL';
       hierDetail = recomputedHier.reason;
     } else {
-      hierDetail = `${recomputedHier.decision} (${policyMode}) · 15M=${recomputedHier.tf15m.assessment.regime}, 1H=${recomputedHier.tf1h.assessment.regime}, 4H=${recomputedHier.tf4h.assessment.regime}`;
+      hierDetail = `${recomputedHier.decision} (${policyMode}) · 1H=${recomputedHier.tf1h.assessment.regime}, 15M=${recomputedHier.tf15m.assessment.regime}, 4H=${recomputedHier.tf4h.assessment.dataFreshness.status === 'PASS' ? recomputedHier.tf4h.assessment.regime : 'UNAVAILABLE'} (optional)`;
     }
 
     extendedChecks.push({
       id: 'hierarchical_mtf_regime',
-      label: 'Extended C2. Hierarchical 15M/1H/4H Market Regime',
+      label: 'Extended C2. 1H Primary / 15M Confirmation Trend Regime (4H Optional)',
       status: hierStatus,
       detail: hierDetail,
     });

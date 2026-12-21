@@ -632,11 +632,22 @@ test('Phase 2 Integration: opposing 4H structure blocks 15m bullish setup & miss
     higherCandles: c1h,
     nowMs,
   });
+  const hierDefault = evaluateHierarchicalMarketRegime({
+    candles15m: c15,
+    candles1h: c1h,
+    candles4h: c4hBearish,
+    policyMode: 'BALANCED',
+    nowMs,
+  });
+  assert.equal(hierDefault.decision, 'ALLOW_LONG');
+  assert.equal(hierDefault.tf4h.isOptionalContext, true);
+
   const hierBlocked = evaluateHierarchicalMarketRegime({
     candles15m: c15,
     candles1h: c1h,
     candles4h: c4hBearish,
     policyMode: 'BALANCED',
+    trendPolicy: 'LEGACY_MANDATORY_4H',
     nowMs,
   });
   assert.equal(hierBlocked.decision, 'BLOCKED');

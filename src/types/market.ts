@@ -505,9 +505,76 @@ export interface MarketRegimeAssessment {
   evaluatedAt: string;
 }
 
+export type TrendDirectionLabel =
+  | 'STRONG_UPTREND'
+  | 'UPTREND'
+  | 'NEUTRAL'
+  | 'DOWNTREND'
+  | 'STRONG_DOWNTREND'
+  | 'UNAVAILABLE';
+
+export type OptionalContextStatus = 'SUPPORTIVE' | 'OPPOSING' | 'NEUTRAL' | 'UNAVAILABLE';
+
+export type TrendAlignmentStatus =
+  | 'ALIGNED_BULLISH'
+  | 'ALIGNED_BEARISH'
+  | 'CONFLICT'
+  | 'INSUFFICIENT_CONFIRMATION'
+  | 'WEAK_CONFIRMATION'
+  | 'NEUTRAL'
+  | 'DATA_UNAVAILABLE';
+
+export type FinalTrendDecision =
+  | 'LONG_CANDIDATE'
+  | 'SHORT_CANDIDATE'
+  | 'WAIT_CONFLICT'
+  | 'WAIT_INSUFFICIENT_CONFIRMATION'
+  | 'WAIT_WEAK_CONFIRMATION'
+  | 'NO_TRADE';
+
+export type TrendPolicyMode = 'PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H' | 'LEGACY_MANDATORY_4H';
+
+export interface TrendArchitectureAssessment {
+  trendPolicy: TrendPolicyMode;
+  primaryTrendTimeframe: '1H';
+  confirmationTimeframe: '15M';
+  optionalContextTimeframe: '4H';
+  primaryTrendDirection: TrendDirectionLabel;
+  confirmationDirection: TrendDirectionLabel;
+  optionalHigherTimeframeDirection: TrendDirectionLabel;
+  optionalContextStatus: OptionalContextStatus;
+  optionalContextNote: string;
+  trendAlignmentStatus: TrendAlignmentStatus;
+  trendConflictReason: string | null;
+  candleCloseTimestamps: {
+    tf15m: string | null;
+    tf1h: string | null;
+    tf4h: string | null;
+  };
+  dataFreshness: {
+    tf15m: CheckStatus;
+    tf1h: CheckStatus;
+    tf4h: CheckStatus;
+    tf15mAgeMs: number | null;
+    tf1hAgeMs: number | null;
+    tf4hAgeMs: number | null;
+    tf15mClosedCount: number;
+    tf1hClosedCount: number;
+    tf4hClosedCount: number;
+  };
+  finalTrendDecision: FinalTrendDecision;
+  candidateDirection: CandidateDirection;
+  isMandatoryDataComplete: boolean;
+  optionalContextAvailable: boolean;
+  blockingReasons: string[];
+  reason: string;
+  evaluatedAt: string;
+}
+
 export interface HierarchicalTimeframeRegimeNode {
   timeframe: '15m' | '1h' | '4h';
-  role: 'PRIMARY_EXECUTION' | 'CONFIRMATION' | 'MACRO_ANCHOR';
+  role: 'PRIMARY_EXECUTION' | 'CONFIRMATION' | 'MACRO_ANCHOR' | 'PRIMARY_TREND' | 'OPTIONAL_CONTEXT';
+  isOptionalContext?: boolean;
   assessment: MarketRegimeAssessment;
   alignedWithDecision: boolean;
   blockingReasons: string[];
@@ -515,7 +582,11 @@ export interface HierarchicalTimeframeRegimeNode {
 
 export interface HierarchicalMarketRegimeResult {
   primaryStrategyTimeframe: '15m';
+  primaryTrendTimeframe?: '1h';
+  confirmationTimeframe?: '15m';
+  optionalContextTimeframe?: '4h';
   policyMode: RegimePolicyMode;
+  trendPolicy?: TrendPolicyMode;
   decision: HierarchicalRegimeDecision;
   status: CheckStatus;
   dataStatus: 'PASS' | 'BLOCKED';
@@ -527,6 +598,7 @@ export interface HierarchicalMarketRegimeResult {
   tf15m: HierarchicalTimeframeRegimeNode;
   tf1h: HierarchicalTimeframeRegimeNode;
   tf4h: HierarchicalTimeframeRegimeNode;
+  trendArchitecture?: TrendArchitectureAssessment;
   blockingReasons: string[];
   evidenceSummary: string[];
   reason: string;
@@ -863,6 +935,7 @@ export interface FullAnalysisReport {
   structure: MarketStructureResult | null;
   marketRegime?: MarketRegimeAssessment;
   hierarchicalRegime?: HierarchicalMarketRegimeResult;
+  trendArchitecture?: TrendArchitectureAssessment;
   liquidityIntelligence?: LiquidityIntelligenceResult;
   mtfLiquidity?: MtfLiquidityAlignmentResult;
   entryPrecision?: EntryPrecisionResult;
@@ -1104,6 +1177,8 @@ export interface BacktestConfig {
   timeframe: Timeframe;
   /** Optional evaluation logic selector (defaults to LEGACY_RESEARCH_SETUP for backward compatibility) */
   evaluationMode?: 'LEGACY_RESEARCH_SETUP' | 'UNIFIED_LIVE_STRATEGY' | 'COORDINATED_STRATEGIES';
+  /** Trend architecture policy (defaults to PRIMARY_1H_CONFIRM_15M_OPTIONAL_4H; LEGACY_MANDATORY_4H is opt-in for A/B comparison) */
+  trendPolicy?: TrendPolicyMode;
   /** Optional filter to backtest a single independent strategy in COORDINATED_STRATEGIES mode */
   strategyFilter?: ModularStrategyId;
   /** Optional flag to include Phase 2A cost-aware sizing in backtests (defaults to true) */
@@ -1981,6 +2056,7 @@ export interface AutomatedPipelineCandidateResult {
   strategyEvaluation: StrategyEvaluationResult;
   marketRegime?: MarketRegimeAssessment;
   hierarchicalRegime?: HierarchicalMarketRegimeResult;
+  trendArchitecture?: TrendArchitectureAssessment;
   liquidityIntelligence?: LiquidityIntelligenceResult;
   mtfLiquidity?: MtfLiquidityAlignmentResult;
   entryPrecision?: EntryPrecisionResult;
