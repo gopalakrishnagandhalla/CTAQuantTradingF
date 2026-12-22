@@ -56,6 +56,15 @@ function readJson<T>(key: string, fallback: T): T {
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readArray<T>(key: string): T[] {
+  const parsed = readJson<unknown>(key, []);
+  return Array.isArray(parsed) ? (parsed as T[]) : [];
+}
+
 function writeJson<T>(key: string, value: T): void {
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
@@ -65,17 +74,20 @@ function writeJson<T>(key: string, value: T): void {
 }
 
 export function loadSettings(): UserSettings {
-  const saved = readJson<Partial<UserSettings>>(KEYS.settings, {});
+  const raw = readJson<unknown>(KEYS.settings, {});
+  const saved = isPlainObject(raw) ? (raw as Partial<UserSettings>) : {};
+  const savedExchanges = isPlainObject(saved.enabledExchanges) ? saved.enabledExchanges : {};
+  const savedAlerts = isPlainObject(saved.enabledAlertTypes) ? saved.enabledAlertTypes : {};
   return {
     ...DEFAULT_USER_SETTINGS,
     ...saved,
     enabledExchanges: {
       ...DEFAULT_USER_SETTINGS.enabledExchanges,
-      ...(saved.enabledExchanges ?? {}),
+      ...savedExchanges,
     },
     enabledAlertTypes: {
       ...DEFAULT_USER_SETTINGS.enabledAlertTypes,
-      ...(saved.enabledAlertTypes ?? {}),
+      ...savedAlerts,
     },
   };
 }
@@ -85,7 +97,7 @@ export function saveSettings(settings: UserSettings): void {
 }
 
 export function loadWatchlist(): WatchlistItem[] {
-  return readJson<WatchlistItem[]>(KEYS.watchlist, []);
+  return readArray<WatchlistItem>(KEYS.watchlist);
 }
 
 export function saveWatchlist(items: WatchlistItem[]): void {
@@ -93,7 +105,7 @@ export function saveWatchlist(items: WatchlistItem[]): void {
 }
 
 export function loadJournal(): ResearchJournalEntry[] {
-  return readJson<ResearchJournalEntry[]>(KEYS.journal, []);
+  return readArray<ResearchJournalEntry>(KEYS.journal);
 }
 
 export function saveJournal(entries: ResearchJournalEntry[]): void {
@@ -101,7 +113,7 @@ export function saveJournal(entries: ResearchJournalEntry[]): void {
 }
 
 export function loadPaperTrades(): PaperTrade[] {
-  return readJson<PaperTrade[]>(KEYS.paperTrades, []);
+  return readArray<PaperTrade>(KEYS.paperTrades);
 }
 
 export function savePaperTrades(trades: PaperTrade[]): void {
@@ -109,7 +121,7 @@ export function savePaperTrades(trades: PaperTrade[]): void {
 }
 
 export function loadScannerHistory(): ScannerRunResult[] {
-  return readJson<ScannerRunResult[]>(KEYS.scannerHistory, []);
+  return readArray<ScannerRunResult>(KEYS.scannerHistory);
 }
 
 export function saveScannerHistory(history: ScannerRunResult[]): void {
