@@ -9,6 +9,7 @@ import { AnalysisLabPage } from './pages/AnalysisLabPage.tsx';
 import { AlertsPage } from './pages/AlertsPage.tsx';
 import { AutomatedSignalCenterPage } from './pages/AutomatedSignalCenterPage.tsx';
 import { BacktestingPage } from './pages/BacktestingPage.tsx';
+import { CrowdFadePage } from './pages/CrowdFadePage.tsx';
 import { DiscoveryPage } from './pages/DiscoveryPage.tsx';
 import { FuturesUniversePage } from './pages/FuturesUniversePage.tsx';
 import { InstrumentMappingPage } from './pages/InstrumentMappingPage.tsx';
@@ -353,6 +354,8 @@ function TerminalShell() {
               onUpdateJournal={updatePaperTradeJournal}
             />
           )}
+
+          {activeSection === 'crowd-fade' && <CrowdFadePage settings={settings} />}
 
           {activeSection === 'backtesting' && (
             <BacktestingPage

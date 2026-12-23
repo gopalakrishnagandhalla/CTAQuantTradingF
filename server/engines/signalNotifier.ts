@@ -563,6 +563,11 @@ function getEffectiveTransport(): TelegramTransportFn {
   return customTransportForTests ?? defaultTelegramTransport;
 }
 
+/** Sends one plain HTML message; the caller decides whether Telegram is switched on. */
+export function deliverTelegramText(message: string): Promise<{ ok: boolean; error: string | null }> {
+  return getEffectiveTransport()(message, { parseMode: 'HTML' });
+}
+
 function isTelegramTransportReady(): boolean {
   return (
     customTransportForTests !== null ||
