@@ -197,7 +197,7 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
   const [closingSignalId, setClosingSignalId] = useState<string | null>(null);
 
   // Action loading flags
-  const [scanTimeframe, setScanTimeframe] = useState<PrimaryTimeframe>('15m');
+  const [scanTimeframe, setScanTimeframe] = useState<PrimaryTimeframe>('1h');
   const [scanRegimePolicy, setScanRegimePolicy] = useState<RegimePolicyMode>('BALANCED');
   const [inspectedCandidateAsset, setInspectedCandidateAsset] = useState<string | null>(null);
   const hasInitializedTfRef = useRef(false);
@@ -1349,7 +1349,11 @@ export const AutomatedSignalCenterPage: React.FC<AutomatedSignalCenterPageProps>
                                 </div>
                                 <div className="text-[10px] text-slate-400">
                                   Score {cand.earlySetup.setupQuality.score}/100 ({cand.earlySetup.setupQuality.grade})
-                                  {cand.earlySetup.lateEntry.isLateEntry ? ' · LATE BLOCKED' : ''}
+                                  {cand.earlySetup.lateEntry.isLateEntry
+                                    ? ' · LATE BLOCKED'
+                                    : cand.earlySetup.lateEntry.structurallyExtended
+                                      ? ' · LATE WARNING'
+                                      : ''}
                                 </div>
                               </div>
                             ) : (

@@ -51,7 +51,7 @@ export const DEFAULT_AUTO_SIGNAL_CONFIG: AutoSignalConfig = {
     minMarketCapUsd: 1_000_000,
     maxMarketCapUsd: 50_000_000,
     minExchangeListings: 4,
-    primaryTimeframe: '15m',
+    primaryTimeframe: '1h',
     maxAssetsPerScan: 18,
     profileQuotas: {
       major: 5,
@@ -88,6 +88,7 @@ export const DEFAULT_AUTO_SIGNAL_CONFIG: AutoSignalConfig = {
       minSetupQualityScore: 60,
       maxLateEntryChaseAtr: 1.5,
       earlySetupExpiryBars: 16,
+      structuralExtension: { mode: 'WARN', maxBreakoutAtr: 3, maxSwingAtr: 6 },
     },
   },
   executionQuality: {
@@ -506,6 +507,22 @@ export function validateAutoSignalConfig(raw: unknown): {
         errors.push('strategy.smc.earlySetupExpiryBars must be an integer between 4 and 48');
       } else {
         smcOut.earlySetupExpiryBars = v;
+      }
+    }
+    if (smcIn.structuralExtension !== undefined) {
+      const se = (smcIn.structuralExtension ?? {}) as Record<string, unknown>;
+      const cur = smcOut.structuralExtension ?? { mode: 'WARN' as const, maxBreakoutAtr: 3, maxSwingAtr: 6 };
+      const mode = se.mode ?? cur.mode;
+      const maxBreakoutAtr = asFiniteNumber(se.maxBreakoutAtr ?? cur.maxBreakoutAtr);
+      const maxSwingAtr = asFiniteNumber(se.maxSwingAtr ?? cur.maxSwingAtr);
+      if (mode !== 'WARN' && mode !== 'BLOCK') {
+        errors.push('strategy.smc.structuralExtension.mode must be WARN or BLOCK');
+      } else if (maxBreakoutAtr === null || maxBreakoutAtr < 0.5 || maxBreakoutAtr > 10) {
+        errors.push('strategy.smc.structuralExtension.maxBreakoutAtr must be between 0.5 and 10');
+      } else if (maxSwingAtr === null || maxSwingAtr < 1 || maxSwingAtr > 20) {
+        errors.push('strategy.smc.structuralExtension.maxSwingAtr must be between 1 and 20');
+      } else {
+        smcOut.structuralExtension = { mode, maxBreakoutAtr, maxSwingAtr };
       }
     }
   }

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   TIMEFRAME_MS,
@@ -19,7 +21,11 @@ import {
   synchronizeClosedCandles,
 } from '../server/engines/trendArchitecture.ts';
 import { evaluateMarketSnapshot } from '../server/engines/unifiedEvaluator.ts';
-import { DEFAULT_AUTO_SIGNAL_CONFIG } from '../server/storage/signalConfigStore.ts';
+import {
+  DEFAULT_AUTO_SIGNAL_CONFIG,
+  saveAutoSignalConfig,
+  setSignalConfigDataDirForTests,
+} from '../server/storage/signalConfigStore.ts';
 import type { VenueSnapshotInput } from '../server/engines/venueSelector.ts';
 
 function buildSeries(
@@ -484,7 +490,17 @@ test('Scenario 17: No hidden 4H gate in MTF Liquidity, MTF optionalHigherTimefra
   assert.equal(pipe.execution_enabled, false);
 });
 
-test('Scenario 18: Backtest parity (5 strategies evaluated cleanly, safety locks false, live config untouched)', () => {
+test('Scenario 18: Backtest parity (5 strategies evaluated cleanly, safety locks false, live config untouched)', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctaquant-scenario18-'));
+  setSignalConfigDataDirForTests(dir);
+  t.after(() => {
+    setSignalConfigDataDirForTests(null);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  assert.equal(saveAutoSignalConfig({ scanning: { intervalSec: 300 } }).ok, true);
+  const cfgPath = path.join(dir, 'auto-signal-config.json');
+  const rawBefore = fs.readFileSync(cfgPath, 'utf8');
+
   const nowMs = Date.UTC(2026, 8, 1, 12, 0, 0);
   const c15m = buildSeries(160, nowMs, '15m', 'UP');
   const c1h = buildSeries(160, nowMs, '1h', 'UP');
@@ -546,10 +562,10 @@ test('Scenario 18: Backtest parity (5 strategies evaluated cleanly, safety locks
   assert.equal(snap.signal_approved, false);
   assert.equal(snap.execution_enabled, false);
 
-  // Runtime config remains untouched with safety locks false
-  const rawCfg = JSON.parse(fs.readFileSync('data/auto-signal-config.json', 'utf8'));
-  assert.equal(rawCfg.configVersion, 5);
-  assert.equal(rawCfg.configHash, '46052535b2a1');
+  // Runtime config on disk remains untouched with safety locks false
+  const rawAfter = fs.readFileSync(cfgPath, 'utf8');
+  assert.equal(rawAfter, rawBefore);
+  const rawCfg = JSON.parse(rawAfter);
   assert.equal(rawCfg.executionEnabled, false);
   assert.equal(rawCfg.signalApprovedDefault, false);
 

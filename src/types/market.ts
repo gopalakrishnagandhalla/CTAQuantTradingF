@@ -739,6 +739,11 @@ export interface LateEntryDetectionResult {
   structureInvalidated: boolean;
   distanceFromZonePct: number | null;
   distanceFromZoneAtr: number | null;
+  /** ATRs travelled past the broken structure level. */
+  breakoutExtensionAtr?: number | null;
+  /** ATRs travelled from the protective swing. */
+  swingExtensionAtr?: number | null;
+  structurallyExtended?: boolean;
   projectedRiskReward: number | null;
   minRequiredRiskReward: number;
   reasons: string[];
@@ -1561,6 +1566,8 @@ export interface SmcConfig {
   minSetupQualityScore: number;
   maxLateEntryChaseAtr: number;
   earlySetupExpiryBars: number;
+  /** Late-entry limits measured from structure. WARN reports, BLOCK rejects the setup. */
+  structuralExtension?: { mode: 'WARN' | 'BLOCK'; maxBreakoutAtr: number; maxSwingAtr: number };
 }
 
 export interface AutoSignalStrategyConfig {
@@ -2265,6 +2272,10 @@ export interface PublishedSignalResearchMeta {
   bosConfirmed?: boolean;
   chochConfirmed?: boolean;
   lateEntryDetected?: boolean;
+  /** Structural extension at publication: distance already travelled from breakout level / protective swing. */
+  structurallyExtended?: boolean;
+  breakoutExtensionAtr?: number | null;
+  swingExtensionAtr?: number | null;
   failedBreakoutDetected?: boolean;
   failedRetestDetected?: boolean;
   opposingChochDetected?: boolean;
