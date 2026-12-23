@@ -32,8 +32,8 @@ const TIMEZONES = ['Asia/Kolkata', 'UTC', 'America/New_York', 'Europe/London', '
 const PRIMARY_TFS: PrimaryTimeframe[] = ['5m', '15m', '1h', '4h', '1d'];
 const MTF_STACK_LABELS: Record<PrimaryTimeframe, string> = {
   '5m': 'Lower 3m / Primary 5m / Higher 15m',
-  '15m': 'Lower 5m / Primary 15m / Higher 1h (Default)',
-  '1h': 'Lower 15m / Primary 1h / Higher 4h',
+  '15m': 'Lower 5m / Primary 15m / Higher 1h',
+  '1h': 'Lower 15m / Primary 1h / Higher 4h (Default)',
   '4h': 'Lower 1h / Primary 4h / Higher 1d',
   '1d': 'Lower 4h / Primary 1d / Higher 1w',
 };
@@ -824,12 +824,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
 
                   <div className="bg-[#080E1A] border border-[#1A2844] rounded p-3 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                      <span className="font-semibold text-slate-200">RSI (14) Pullback Trigger Rules</span>
-                      <span className="font-mono text-teal-300">LONG: RSI &lt; {signalDraft.strategy.rsiLongMaxExclusive} · SHORT: RSI &gt; {signalDraft.strategy.rsiShortMinExclusive}</span>
+                      <span className="font-semibold text-slate-200">RSI (14) Pullback & Recovery Rules</span>
+                      <span className="font-mono text-teal-300">LONG: dip &lt; {signalDraft.strategy.rsiLongMaxExclusive} then ≥ 50 · SHORT: rise &gt; {signalDraft.strategy.rsiShortMinExclusive} then ≤ 50</span>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <div>
-                        <label className="block text-slate-400 mb-1">LONG RSI Max (strict &lt;)</label>
+                        <label className="block text-slate-400 mb-1">LONG pullback level (RSI below)</label>
                         <input
                           type="number"
                           min={1}
@@ -843,10 +843,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
                           }
                           className="w-full px-2.5 py-1.5 bg-[#0C1425] border border-[#1E2E4A] rounded text-slate-100 tabular"
                         />
-                        <div className="text-[10px] text-slate-500 mt-1">Accepts all finite RSI &lt; {signalDraft.strategy.rsiLongMaxExclusive} (no lower limit; {signalDraft.strategy.rsiLongMaxExclusive}.00 fails).</div>
+                        <div className="text-[10px] text-slate-500 mt-1">RSI must dip below this within the last 16 candles, then be back at 50+ and rising.</div>
                       </div>
                       <div>
-                        <label className="block text-slate-400 mb-1">SHORT RSI Min (strict &gt;)</label>
+                        <label className="block text-slate-400 mb-1">SHORT pullback level (RSI above)</label>
                         <input
                           type="number"
                           min={1}
@@ -860,7 +860,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
                           }
                           className="w-full px-2.5 py-1.5 bg-[#0C1425] border border-[#1E2E4A] rounded text-slate-100 tabular"
                         />
-                        <div className="text-[10px] text-slate-500 mt-1">Accepts all finite RSI &gt; {signalDraft.strategy.rsiShortMinExclusive} (no upper limit; {signalDraft.strategy.rsiShortMinExclusive}.00 fails).</div>
+                        <div className="text-[10px] text-slate-500 mt-1">RSI must rise above this within the last 16 candles, then be back at 50 or lower and falling.</div>
                       </div>
                     </div>
                   </div>
@@ -942,6 +942,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
                       ))}
                     </select>
                   </div>
+
+                  {signalDraft.strategy.smc?.structuralExtension && (
+                    <div>
+                      <label className="block text-slate-400 mb-1">Late Signals (price already ran from structure)</label>
+                      <select
+                        value={signalDraft.strategy.smc.structuralExtension.mode}
+                        onChange={(e) => {
+                          const mode = e.target.value as 'WARN' | 'BLOCK';
+                          setSignalDraft((p) =>
+                            p?.strategy.smc?.structuralExtension
+                              ? {
+                                  ...p,
+                                  strategy: {
+                                    ...p.strategy,
+                                    smc: {
+                                      ...p.strategy.smc,
+                                      structuralExtension: { ...p.strategy.smc.structuralExtension, mode },
+                                    },
+                                  },
+                                }
+                              : p
+                          );
+                        }}
+                        className="w-full px-2.5 py-1.5 bg-[#080E1A] border border-[#1E2E4A] rounded text-slate-100"
+                      >
+                        <option value="WARN">Warn on the signal (Default)</option>
+                        <option value="BLOCK">Block the signal</option>
+                      </select>
+                      <div className="text-[10px] text-slate-500 mt-1">
+                        Late = more than {signalDraft.strategy.smc.structuralExtension.maxBreakoutAtr} ATR past the breakout level or{' '}
+                        {signalDraft.strategy.smc.structuralExtension.maxSwingAtr} ATR from the protective swing.
+                      </div>
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap gap-4 pt-1">
                     <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
@@ -1455,7 +1489,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings, onSave }) 
       <ConfirmDialog
         open={confirmSignalReset}
         title="Reset Automated Signal Engine Config"
-        message="Restore all server-persisted Scanning, Strategy, Execution-Quality, Risk, and Notification settings to Master Defaults (15m primary, 60s heartbeat, BTC/ETH/XRP/SOL/BNB, $1M-$50M, 1:3 R:R)?"
+        message="Restore all server-persisted Scanning, Strategy, Execution-Quality, Risk, and Notification settings to Master Defaults (1h primary, 60s heartbeat, BTC/ETH/XRP/SOL/BNB, $1M-$50M, 1:3 R:R)?"
         confirmLabel="Reset Signal Defaults"
         destructive
         onCancel={() => setConfirmSignalReset(false)}

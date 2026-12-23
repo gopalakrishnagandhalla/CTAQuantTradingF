@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   ALL_SIGNAL_LOSS_CAUSES,
@@ -7,6 +10,7 @@ import {
   evaluateSignalQualityAudit,
   getStoredSignalQualityAudit,
 } from '../server/engines/signalAuditEngine.ts';
+import { setSignalPublicationDataDirForTests } from '../server/storage/signalPublicationStore.ts';
 import type { PublishedResearchSignal } from '../src/types/market.ts';
 
 function makeFixtureSignal(
@@ -131,7 +135,21 @@ function makeFixtureSignal(
   };
 }
 
-test('Phase 3 Audit: inspects real persisted published-signals.json without fabrication or speculative SL guessing', () => {
+test('Phase 3 Audit: inspects persisted published-signals.json without fabrication or speculative SL guessing', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctaquant-signal-audit-'));
+  setSignalPublicationDataDirForTests(dir);
+  t.after(() => {
+    setSignalPublicationDataDirForTests(null);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const legacy = makeFixtureSignal({ signalId: 'SIG-LEGACY-SL' });
+  delete legacy.researchMeta;
+  const persisted = [makeFixtureSignal(), legacy];
+  fs.writeFileSync(
+    path.join(dir, 'published-signals.json'),
+    JSON.stringify({ version: 1, updatedAt: '2026-08-01T12:00:00.000Z', signals: persisted, auditLog: [] })
+  );
+
   const report = getStoredSignalQualityAudit();
 
   assert.equal(report.datasetType, 'HISTORICAL_SIGNAL_QUALITY_AUDIT');
@@ -139,7 +157,11 @@ test('Phase 3 Audit: inspects real persisted published-signals.json without fabr
   assert.equal(report.datasetValidation.sharedDatasetOptimizationBlocked, true);
   assert.equal(report.signal_approved, false);
   assert.equal(report.execution_enabled, false);
-  assert.ok(report.counts.totalPublished >= 1, 'Expected persisted signals on disk');
+  assert.equal(report.counts.totalPublished, persisted.length);
+  assert.ok(
+    report.records.some((r) => r.evidenceCompleteness === 'LEGACY_MINIMAL' && r.outcomeBucket === 'STOP_LOSS'),
+    'Legacy record must exercise the UNCLASSIFIED rule below'
+  );
   assert.equal(report.records.length, report.counts.totalPublished);
   assert.equal(report.lossCauseBreakdown.length, ALL_SIGNAL_LOSS_CAUSES.length);
 

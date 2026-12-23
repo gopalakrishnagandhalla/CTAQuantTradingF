@@ -6,6 +6,7 @@ import type {
   MarketStructureResult,
   TechnicalAnalysisResult,
 } from '../../src/types/market.ts';
+import { evaluateRsiPullback } from './rsiPullback.ts';
 
 function buildFactor(params: {
   id: ConfluenceFactor['id'];
@@ -56,7 +57,7 @@ export function evaluateConfluence(
       ? rsiThresholds.shortMinExclusive
       : 55;
   const note =
-    `Explainable 6-factor checklist count only (RSI 14 is evaluated as a direction-specific pullback trigger: LONG < ${longMax}, SHORT > ${shortMin}, rather than conventional directional momentum). Confluence count is NOT a probability, win rate, confidence score, or trade approval.`;
+    `Explainable 6-factor checklist count only (RSI 14 counts only after a completed pullback: LONG dipped < ${longMax} then recovered, SHORT rose > ${shortMin} then rolled over). Confluence count is NOT a probability, win rate, confidence score, or trade approval.`;
 
   if (!technical || !structure) {
     return {
@@ -95,28 +96,29 @@ export function evaluateConfluence(
     available: structure.swingPoints.length >= 2,
   });
 
-  // 3. RSI 14 Pullback Trigger (LONG: RSI < 45, SHORT: RSI > 55)
-  // Low RSI (< 45) confirms a LONG pullback entry rather than a bearish conflict.
-  // High RSI (> 55) confirms a SHORT pullback entry rather than a bullish conflict.
+  // 3. RSI 14 pullback & recovery. Neutral (never a conflict) when neither side has completed one;
+  // the strategy engine enforces the rule itself as a mandatory condition.
   const rsi = technical.momentum.rsi14;
-  const rsiValid = rsi !== null && Number.isFinite(rsi);
+  const rsiLong = evaluateRsiPullback(technical, 'LONG', longMax, shortMin);
+  const rsiShort = evaluateRsiPullback(technical, 'SHORT', longMax, shortMin);
+  const rsiValid = rsiLong.status !== 'BLOCKED';
   let rsiDir: DirectionalBias | 'UNAVAILABLE' = 'UNAVAILABLE';
   let rsiObserved = 'Unavailable';
-  if (rsiValid) {
-    if (rsi < longMax) {
+  if (rsiValid && rsi !== null) {
+    if (rsiLong.status === 'PASS') {
       rsiDir = 'BULLISH';
-      rsiObserved = `${rsi.toFixed(2)} (LONG pullback < ${longMax})`;
-    } else if (rsi > shortMin) {
+      rsiObserved = `${rsi.toFixed(2)} (LONG pullback recovered)`;
+    } else if (rsiShort.status === 'PASS') {
       rsiDir = 'BEARISH';
-      rsiObserved = `${rsi.toFixed(2)} (SHORT pullback > ${shortMin})`;
+      rsiObserved = `${rsi.toFixed(2)} (SHORT pullback recovered)`;
     } else {
       rsiDir = 'NEUTRAL';
-      rsiObserved = `${rsi.toFixed(2)} (Neutral; LONG < ${longMax}, SHORT > ${shortMin})`;
+      rsiObserved = `${rsi.toFixed(2)} (Neutral; no completed pullback)`;
     }
   }
   const rsiFactor = buildFactor({
     id: 'rsi',
-    label: `RSI (14) Pullback Trigger (L<${longMax} / S>${shortMin})`,
+    label: `RSI (14) Pullback & Recovery (L<${longMax} / S>${shortMin})`,
     observedValue: rsiObserved,
     direction: rsiDir,
     candidateDirection,

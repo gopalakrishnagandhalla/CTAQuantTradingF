@@ -20,6 +20,7 @@ import {
   Settings,
   Star,
   Target,
+  Users,
   Wallet,
   X,
 } from 'lucide-react';
@@ -38,6 +39,7 @@ export type NavSectionId =
   | 'watchlist'
   | 'journal'
   | 'paper-trading'
+  | 'crowd-fade'
   | 'backtesting'
   | 'telegram-scorecard'
   | 'performance'
@@ -66,6 +68,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'watchlist', label: 'Watchlist', group: 'Research Workflow', icon: Star },
   { id: 'journal', label: 'Research Journal', group: 'Research Workflow', icon: BookOpen },
   { id: 'paper-trading', label: 'Paper Trading', group: 'Evaluation', icon: Wallet },
+  { id: 'crowd-fade', label: 'Crowd Fade (Paper)', group: 'Evaluation', icon: Users },
   { id: 'backtesting', label: 'Backtesting', group: 'Evaluation', icon: LineChart },
   { id: 'telegram-scorecard', label: 'Telegram Scorecard', group: 'Evaluation', icon: Target },
   { id: 'performance', label: 'Performance Analytics', group: 'Evaluation', icon: BarChart3 },

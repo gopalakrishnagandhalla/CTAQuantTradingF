@@ -121,6 +121,17 @@ function makeTech(overrides?: Partial<TechnicalAnalysisResult>): TechnicalAnalys
   } as unknown as TechnicalAnalysisResult;
 }
 
+function withRsiHistory(
+  extreme: number,
+  previous: number,
+  overrides: Partial<TechnicalAnalysisResult>
+): TechnicalAnalysisResult {
+  const tech = makeTech(overrides);
+  const path = [...Array(8).fill(extreme), ...Array(8).fill(previous), tech.momentum.rsi14];
+  tech.series = path.map((rsi14) => ({ rsi14 })) as TechnicalAnalysisResult['series'];
+  return tech;
+}
+
 function makeStructure(overrides?: Partial<MarketStructureResult>): MarketStructureResult {
   return {
     structureBias: 'BULLISH',
@@ -198,13 +209,13 @@ test('Phase 3B Strategy Independence: Trend Continuation works with momentum RSI
   assert.equal(res.rsiPolicy?.mode, 'NOT_REQUIRED');
 });
 
-test('Phase 3B Pullback Strategy owns RSI pullback thresholds (rejects RSI 64 LONG, passes RSI 39 LONG)', () => {
+test('Phase 3B Pullback Strategy owns RSI pullback thresholds (rejects LONG without a prior dip, passes dip-and-recovery)', () => {
   const candles = makeClosedCandles(100, {
     lastCandle: { open: 116.5, high: 118.5, low: 116.0, close: 117.5, volume: 1200 },
   });
   const failRes = evaluatePullbackStrategy({
     closedCandles: candles,
-    technical: makeTech({ momentum: { rsi14: 64, macd: 0.4, macdSignal: 0.3, macdHistogram: 0.1, adx14: 25, plusDi14: 24, minusDi14: 14 } }),
+    technical: withRsiHistory(60, 62, { momentum: { rsi14: 64, macd: 0.4, macdSignal: 0.3, macdHistogram: 0.1, adx14: 25, plusDi14: 24, minusDi14: 14 } }),
     structure: makeStructure(),
     marketRegime: makeRegime('STRONG_BULLISH_TREND'),
   });
@@ -213,7 +224,7 @@ test('Phase 3B Pullback Strategy owns RSI pullback thresholds (rejects RSI 64 LO
 
   const passRes = evaluatePullbackStrategy({
     closedCandles: candles,
-    technical: makeTech({ momentum: { rsi14: 39, macd: 0.4, macdSignal: 0.3, macdHistogram: 0.1, adx14: 25, plusDi14: 24, minusDi14: 14 } }),
+    technical: withRsiHistory(39, 50, { momentum: { rsi14: 54, macd: 0.4, macdSignal: 0.3, macdHistogram: 0.1, adx14: 25, plusDi14: 24, minusDi14: 14 } }),
     structure: makeStructure(),
     marketRegime: makeRegime('STRONG_BULLISH_TREND'),
   });

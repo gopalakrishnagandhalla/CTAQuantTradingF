@@ -128,6 +128,7 @@ import {
   restoreSignalsFromCloudSnapshot,
   withSignalPublicationLock,
 } from '../storage/signalPublicationStore.ts';
+import { crowdFadeWorker } from '../worker/crowdFadeWorker.ts';
 import { scanWorker } from '../worker/scanWorker.ts';
 import {
   deleteHistoricalDataset,
@@ -2530,6 +2531,10 @@ export function createApiRouter(): Router {
   // Phase 3B: strictly read-only scanner configuration migration preview (never mutates saved config)
   router.get('/config/migration-preview', (_req: Request, res: Response) => {
     res.json(buildScannerConfigMigrationPreview());
+  });
+
+  router.get('/crowd-fade', (_req: Request, res: Response) => {
+    res.json(crowdFadeWorker.report());
   });
 
   // Phase 3B: read-only summary across OHLCV, funding, spread, order-book, metadata, and quality archives

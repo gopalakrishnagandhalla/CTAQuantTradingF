@@ -3,13 +3,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setRsiPath } from './rsiFixture.ts';
 import { evaluateConfluence } from '../server/engines/confluence.ts';
 import { validateMarketDataQuality } from '../server/engines/dataQuality.ts';
-import { evaluateEntryPrecision } from '../server/engines/entryPrecision.ts';
+import { detectLateEntry, evaluateEntryPrecision } from '../server/engines/entryPrecision.ts';
 import { DEFAULT_FUNDING_CONFIG, evaluateFundingConfirmation } from '../server/engines/funding.ts';
 import { runTechnicalAnalysis } from '../server/engines/indicators.ts';
 import { DEFAULT_LIQUIDITY_CONFIG, evaluateLiquidityAndSlippage } from '../server/engines/liquidity.ts';
 import { evaluateMtfConfirmation } from '../server/engines/mtf.ts';
+import { evaluateRsiPullback } from '../server/engines/rsiPullback.ts';
 import { buildResearchSetup } from '../server/engines/riskSetup.ts';
 import { evaluateCandidatePipelineFromSnapshot } from '../server/engines/signalPipeline.ts';
 import { evaluateSignalStrategy } from '../server/engines/signalStrategy.ts';
@@ -265,236 +267,217 @@ function makeCandidateDescriptor(base: string, mid: number, nowMs: number): Auto
   };
 }
 
-test('Defaults keep RSI < 45 (LONG), RSI > 55 (SHORT), RETEST_PREFERRED, and safety locks', () => {
+test('Defaults keep pullback levels 45 / 55, RETEST_PREFERRED, and 4 confluence factors', () => {
   assert.equal(DEFAULT_AUTO_SIGNAL_CONFIG.strategy.rsiLongMaxExclusive, 45);
   assert.equal(DEFAULT_AUTO_SIGNAL_CONFIG.strategy.rsiShortMinExclusive, 55);
   assert.equal(DEFAULT_AUTO_SIGNAL_CONFIG.strategy.structureConfirmationMode, 'RETEST_PREFERRED');
   assert.equal(DEFAULT_AUTO_SIGNAL_CONFIG.strategy.minConfluenceFactors, 4);
 });
 
-test('RSI pullback LONG boundary table (20, 30, 40, 44.99 PASS; 45, 50, 60 FAIL; null/NaN/non-finite BLOCKED)', () => {
+type RsiCase = {
+  why: string;
+  path: [number | null, number | null, number | null]; // extreme, previous, current
+  expected: 'PASS' | 'FAIL' | 'BLOCKED';
+};
+
+const LONG_CASES: RsiCase[] = [
+  { why: 'dipped then recovered', path: [44.99, 52, 55], expected: 'PASS' },
+  { why: 'recovery exactly at the midline', path: [30, 48, 50], expected: 'PASS' },
+  { why: 'dip only touched the level', path: [45, 52, 55], expected: 'FAIL' },
+  { why: 'never pulled back', path: [58, 62, 65], expected: 'FAIL' },
+  { why: 'still inside the dip', path: [35, 38, 42], expected: 'FAIL' },
+  { why: 'below the midline', path: [35, 47, 49.99], expected: 'FAIL' },
+  { why: 'recovered but turning down', path: [35, 58, 55], expected: 'FAIL' },
+  { why: 'missing current RSI', path: [35, 52, null], expected: 'BLOCKED' },
+  { why: 'NaN current RSI', path: [35, 52, Number.NaN], expected: 'BLOCKED' },
+  { why: 'infinite current RSI', path: [35, 52, Number.POSITIVE_INFINITY], expected: 'BLOCKED' },
+  { why: 'gap in RSI history', path: [null, 52, 55], expected: 'BLOCKED' },
+];
+const mirror = (v: number | null) => (v === null ? null : 100 - v);
+const SHORT_CASES: RsiCase[] = LONG_CASES.map((c) => ({
+  ...c,
+  path: [mirror(c.path[0]), mirror(c.path[1]), mirror(c.path[2])],
+}));
+
+for (const [side, trend, cases] of [
+  ['LONG', 'UP', LONG_CASES],
+  ['SHORT', 'DOWN', SHORT_CASES],
+] as const) {
+  test(`RSI pullback-then-recovery table for ${side}: Strategy Engine and Entry Precision agree`, () => {
+    const ctx = buildContext(trend);
+    for (const tc of cases) {
+      const label = `${side} ${tc.why}`;
+      const tech = setRsiPath(structuredClone(ctx.technical), ...tc.path);
+      const result = evaluateSignalStrategy({
+        closedCandles: ctx.primaryCandles,
+        technical: tech,
+        structure: ctx.structure,
+        mtf: ctx.mtf,
+        confluence: evaluateConfluence(tech, ctx.structure, side),
+        config: ctx.config,
+        nowMs: ctx.nowMs,
+      });
+      const evaluation = side === 'LONG' ? result.longEvaluation : result.shortEvaluation;
+      const rsiCheck = evaluation.conditions[5];
+      assert.equal(rsiCheck.id, 'rsi_momentum');
+      assert.equal(rsiCheck.status, tc.expected, `${label}: ${rsiCheck.rationale}`);
+      if (tc.expected === 'PASS') {
+        assert.equal(result.candidateDirection, side, label);
+        assert.equal(evaluation.passedCount, 10, label);
+        assert.equal(result.status, 'PASS', label);
+      } else {
+        assert.equal(result.candidateDirection, 'NONE', label);
+      }
+
+      const ep = evaluateEntryPrecision({
+        candidateDirection: side,
+        closedCandles: ctx.primaryCandles,
+        technical: tech,
+        structure: ctx.structure,
+        mtf: ctx.mtf,
+        timeframe: '15m',
+        config: ctx.config,
+        nowMs: ctx.nowMs,
+      });
+      const epCheck = ep.confirmations.find((c) => c.id === 'momentum');
+      assert.equal(epCheck?.status, tc.expected, `${label}: ${epCheck?.detail}`);
+      assert.equal(result.signal_approved, false);
+      assert.equal(result.execution_enabled, false);
+    }
+  });
+}
+
+test('RSI pullback older than the 16-bar lookback no longer counts', () => {
   const ctx = buildContext('UP');
-  const cases: Array<{ rsi: number | null; expected: 'PASS' | 'FAIL' | 'BLOCKED' }> = [
-    { rsi: 20, expected: 'PASS' },
-    { rsi: 30, expected: 'PASS' },
-    { rsi: 40, expected: 'PASS' },
-    { rsi: 44.99, expected: 'PASS' },
-    { rsi: 45, expected: 'FAIL' },
-    { rsi: 50, expected: 'FAIL' },
-    { rsi: 60, expected: 'FAIL' },
-    { rsi: null, expected: 'BLOCKED' },
-    { rsi: Number.NaN, expected: 'BLOCKED' },
-    { rsi: Number.POSITIVE_INFINITY, expected: 'BLOCKED' },
-  ];
-
-  for (const tc of cases) {
-    const tech = structuredClone(ctx.technical);
-    tech.momentum.rsi14 = tc.rsi;
-    const confluence = evaluateConfluence(tech, ctx.structure, 'LONG');
-    const result = evaluateSignalStrategy({
-      closedCandles: ctx.primaryCandles,
-      technical: tech,
-      structure: ctx.structure,
-      mtf: ctx.mtf,
-      confluence,
-      config: ctx.config,
-      nowMs: ctx.nowMs,
-    });
-    const rsiCheck = result.longEvaluation.conditions[5];
-    assert.equal(rsiCheck.id, 'rsi_momentum');
-    assert.equal(rsiCheck.name, 'RSI 14 Pullback Trigger');
-    assert.equal(rsiCheck.threshold, 'RSI < 45');
-    assert.equal(rsiCheck.status, tc.expected, `LONG rsi=${String(tc.rsi)} expected ${tc.expected}, got ${rsiCheck.status}`);
-
-    if (tc.expected === 'PASS') {
-      assert.equal(result.candidateDirection, 'LONG', `Expected LONG pass for rsi=${String(tc.rsi)}`);
-      assert.equal(result.longEvaluation.passedCount, 10);
-      assert.equal(result.status, 'PASS');
-    } else {
-      assert.equal(result.candidateDirection, 'NONE', `Expected rejection for LONG rsi=${String(tc.rsi)}`);
-    }
-    assert.equal(result.signal_approved, false);
-    assert.equal(result.execution_enabled, false);
-  }
+  const tech = setRsiPath(structuredClone(ctx.technical), 53, 53, 56);
+  const n = tech.series.length;
+  tech.series[n - 18] = { ...tech.series[n - 18], rsi14: 30 };
+  assert.equal(evaluateRsiPullback(tech, 'LONG', 45, 55).status, 'FAIL');
+  tech.series[n - 17] = { ...tech.series[n - 17], rsi14: 30 };
+  assert.equal(evaluateRsiPullback(tech, 'LONG', 45, 55).status, 'PASS');
 });
 
-test('RSI pullback SHORT boundary table (40, 50, 55 FAIL; 55.01, 60, 70, 80 PASS; null/NaN/non-finite BLOCKED)', () => {
-  const ctx = buildContext('DOWN');
-  const cases: Array<{ rsi: number | null; expected: 'PASS' | 'FAIL' | 'BLOCKED' }> = [
-    { rsi: 40, expected: 'FAIL' },
-    { rsi: 50, expected: 'FAIL' },
-    { rsi: 55, expected: 'FAIL' },
-    { rsi: 55.01, expected: 'PASS' },
-    { rsi: 60, expected: 'PASS' },
-    { rsi: 70, expected: 'PASS' },
-    { rsi: 80, expected: 'PASS' },
-    { rsi: null, expected: 'BLOCKED' },
-    { rsi: Number.NaN, expected: 'BLOCKED' },
-    { rsi: Number.NEGATIVE_INFINITY, expected: 'BLOCKED' },
-  ];
-
-  for (const tc of cases) {
-    const tech = structuredClone(ctx.technical);
-    tech.momentum.rsi14 = tc.rsi;
-    const confluence = evaluateConfluence(tech, ctx.structure, 'SHORT');
-    const result = evaluateSignalStrategy({
-      closedCandles: ctx.primaryCandles,
-      technical: tech,
-      structure: ctx.structure,
-      mtf: ctx.mtf,
-      confluence,
-      config: ctx.config,
-      nowMs: ctx.nowMs,
-    });
-    const rsiCheck = result.shortEvaluation.conditions[5];
-    assert.equal(rsiCheck.id, 'rsi_momentum');
-    assert.equal(rsiCheck.name, 'RSI 14 Pullback Trigger');
-    assert.equal(rsiCheck.threshold, 'RSI > 55');
-    assert.equal(rsiCheck.status, tc.expected, `SHORT rsi=${String(tc.rsi)} expected ${tc.expected}, got ${rsiCheck.status}`);
-
-    if (tc.expected === 'PASS') {
-      assert.equal(result.candidateDirection, 'SHORT', `Expected SHORT pass for rsi=${String(tc.rsi)}`);
-      assert.equal(result.shortEvaluation.passedCount, 10);
-      assert.equal(result.status, 'PASS');
-    } else {
-      assert.equal(result.candidateDirection, 'NONE', `Expected rejection for SHORT rsi=${String(tc.rsi)}`);
-    }
-    assert.equal(result.signal_approved, false);
-    assert.equal(result.execution_enabled, false);
-  }
+test('A real pullback inside an uptrend can satisfy the RSI rule together with the trend rules', () => {
+  // Regression: the previous rule needed RSI < 45 on the same bar as close > EMA20 > EMA50 and MACD > 0.
+  const nowMs = Date.UTC(2026, 6, 1, 12, 0, 0);
+  const tfMs = TIMEFRAME_MS['1h'];
+  const steps = [...Array(232).fill(0).map((_, i) => (i % 3 === 2 ? -0.5 : 0.6)), ...Array(6).fill(-1.1), ...Array(9).fill(1.3)];
+  let price = 100;
+  const candles: OhlcvCandle[] = steps.map((step, i) => {
+    const open = price;
+    price += step;
+    const openTime = nowMs - (steps.length - i) * tfMs;
+    return {
+      openTime,
+      closeTime: openTime + tfMs - 1,
+      open,
+      high: Math.max(open, price) + 0.2,
+      low: Math.min(open, price) - 0.2,
+      close: price,
+      volume: 1000,
+      quoteVolume: 1000 * price,
+      isClosed: true,
+    };
+  });
+  const tech = runTechnicalAnalysis(candles);
+  assert.ok(tech);
+  assert.equal(tech.trend.directionalBias, 'BULLISH');
+  assert.ok((tech.momentum.macdHistogram ?? 0) > 0);
+  assert.ok((tech.momentum.rsi14 ?? 0) > 45);
+  assert.equal(evaluateRsiPullback(tech, 'LONG', 45, 55).status, 'PASS');
 });
 
-test('Confluence treats RSI < 45 (LONG) / RSI > 55 (SHORT) as valid directional pullback confirmations', () => {
+test('Confluence counts RSI only after a completed pullback and never as a conflict', () => {
   const up = buildContext('UP');
   const down = buildContext('DOWN');
+  const rsiFactor = (ctx: typeof up, side: 'LONG' | 'SHORT', path: RsiCase['path']) => {
+    const conf = evaluateConfluence(setRsiPath(structuredClone(ctx.technical), ...path), ctx.structure, side);
+    return { conf, factor: conf.factors.find((f) => f.id === 'rsi')! };
+  };
 
-  // LONG with RSI 44.99 -> bullish pullback confirmation, zero conflicts
-  const longOkTech = structuredClone(up.technical);
-  longOkTech.momentum.rsi14 = 44.99;
-  const longOkConf = evaluateConfluence(longOkTech, up.structure, 'LONG');
-  const longRsiFactor = longOkConf.factors.find((f) => f.id === 'rsi')!;
-  assert.equal(longRsiFactor.direction, 'BULLISH');
-  assert.equal(longRsiFactor.bullishAligned, true);
-  assert.equal(longRsiFactor.conflict, false);
-  assert.equal(longOkConf.conflictingFactors, 0);
-  assert.equal(longOkConf.status, 'ALIGNED');
-  assert.ok(longOkConf.note.includes('LONG < 45, SHORT > 55'));
+  const longOk = rsiFactor(up, 'LONG', [40, 52, 55]);
+  assert.equal(longOk.factor.bullishAligned, true);
+  assert.equal(longOk.conf.conflictingFactors, 0);
+  assert.equal(longOk.conf.status, 'ALIGNED');
 
-  // SHORT with RSI 55.01 -> bearish pullback confirmation, zero conflicts
-  const shortOkTech = structuredClone(down.technical);
-  shortOkTech.momentum.rsi14 = 55.01;
-  const shortOkConf = evaluateConfluence(shortOkTech, down.structure, 'SHORT');
-  const shortRsiFactor = shortOkConf.factors.find((f) => f.id === 'rsi')!;
-  assert.equal(shortRsiFactor.direction, 'BEARISH');
-  assert.equal(shortRsiFactor.bearishAligned, true);
-  assert.equal(shortRsiFactor.conflict, false);
-  assert.equal(shortOkConf.conflictingFactors, 0);
-  assert.equal(shortOkConf.status, 'ALIGNED');
+  const shortOk = rsiFactor(down, 'SHORT', [60, 48, 45]);
+  assert.equal(shortOk.factor.bearishAligned, true);
+  assert.equal(shortOk.conf.conflictingFactors, 0);
+  assert.equal(shortOk.conf.status, 'ALIGNED');
 
-  // Cross-side RSI conflicts: LONG with RSI 60 conflicts; SHORT with RSI 40 conflicts
-  const longConflictTech = structuredClone(up.technical);
-  longConflictTech.momentum.rsi14 = 60;
-  const longConflictConf = evaluateConfluence(longConflictTech, up.structure, 'LONG');
-  assert.equal(longConflictConf.factors.find((f) => f.id === 'rsi')!.conflict, true);
-  assert.equal(longConflictConf.status, 'CONFLICTING');
+  // Strong trend RSI without a pullback is neutral, neither aligned nor a conflict
+  const strong = rsiFactor(up, 'LONG', [60, 62, 65]);
+  assert.equal(strong.factor.direction, 'NEUTRAL');
+  assert.equal(strong.factor.bullishAligned, false);
+  assert.equal(strong.factor.conflict, false);
 
-  const shortConflictTech = structuredClone(down.technical);
-  shortConflictTech.momentum.rsi14 = 40;
-  const shortConflictConf = evaluateConfluence(shortConflictTech, down.structure, 'SHORT');
-  assert.equal(shortConflictConf.factors.find((f) => f.id === 'rsi')!.conflict, true);
-  assert.equal(shortConflictConf.status, 'CONFLICTING');
+  // Opposite-side completed pullback is a real conflict
+  assert.equal(rsiFactor(up, 'LONG', [60, 48, 45]).factor.conflict, true);
 
-  // Neutral band (45, 50, 55): NEUTRAL, neither aligned nor conflicting
-  for (const neutralRsi of [45, 50, 55]) {
-    const t = structuredClone(up.technical);
-    t.momentum.rsi14 = neutralRsi;
-    const c = evaluateConfluence(t, up.structure, 'LONG');
-    const f = c.factors.find((item) => item.id === 'rsi')!;
-    assert.equal(f.direction, 'NEUTRAL');
-    assert.equal(f.bullishAligned, false);
-    assert.equal(f.bearishAligned, false);
-    assert.equal(f.conflict, false);
-  }
+  // Real non-RSI conflict (opposing MACD histogram) still forces CONFLICTING
+  const macdTech = setRsiPath(structuredClone(up.technical), 40, 52, 55);
+  macdTech.momentum.macdHistogram = -0.5;
+  const macdConf = evaluateConfluence(macdTech, up.structure, 'LONG');
+  assert.equal(macdConf.factors.find((f) => f.id === 'macd')!.conflict, true);
+  assert.equal(macdConf.status, 'CONFLICTING');
 
-  // Real non-RSI conflict (opposing MACD histogram) still forces CONFLICTING even when RSI pullback passes
-  const macdConflictTech = structuredClone(up.technical);
-  macdConflictTech.momentum.rsi14 = 42;
-  macdConflictTech.momentum.macdHistogram = -0.5;
-  const macdConflictConf = evaluateConfluence(macdConflictTech, up.structure, 'LONG');
-  assert.equal(macdConflictConf.factors.find((f) => f.id === 'rsi')!.conflict, false);
-  assert.equal(macdConflictConf.factors.find((f) => f.id === 'macd')!.conflict, true);
-  assert.equal(macdConflictConf.status, 'CONFLICTING');
-
-  // Missing / NaN RSI is UNAVAILABLE and never counted as aligned
-  for (const invalidRsi of [null, Number.NaN]) {
-    const t = structuredClone(up.technical);
-    t.momentum.rsi14 = invalidRsi;
-    const c = evaluateConfluence(t, up.structure, 'LONG');
-    const f = c.factors.find((item) => item.id === 'rsi')!;
-    assert.equal(f.available, false);
-    assert.equal(f.bullishAligned, false);
-    assert.equal(f.bearishAligned, false);
-    assert.equal(c.availableFactors, 5);
+  for (const invalid of [null, Number.NaN]) {
+    const missing = rsiFactor(up, 'LONG', [40, 52, invalid]);
+    assert.equal(missing.factor.available, false);
+    assert.equal(missing.factor.bullishAligned, false);
+    assert.equal(missing.conf.availableFactors, 5);
   }
 });
 
-test('Entry Precision agrees with Strategy Engine on RSI < 45 / > 55 PASS, FAIL, and BLOCKED', () => {
-  const up = buildContext('UP');
-  const down = buildContext('DOWN');
+test('Late entry is measured from the breakout level and swing: WARN reports, BLOCK rejects', () => {
+  const base = {
+    referenceEntry: 110,
+    currentMarketPrice: 110, // price equals the latest close, so the entry-zone checks see nothing
+    entryZoneLow: 109.75,
+    entryZoneHigh: 110.25,
+    stopLossReference: null,
+    targetReference: null,
+    atr14: 1,
+    maxEntryDeviationPct: 0.75,
+    maxLateEntryChaseAtr: 1.5,
+    minRiskReward: 3,
+    structuralInvalidated: false,
+  };
+  const limits = { maxBreakoutAtr: 3, maxSwingAtr: 6 };
+  const run = (direction: 'LONG' | 'SHORT', breakoutLevel: number, swingAnchorPrice: number, mode: 'WARN' | 'BLOCK') =>
+    detectLateEntry({ ...base, direction, breakoutLevel, swingAnchorPrice, structuralExtension: { mode, ...limits } });
 
-  const scenarios: Array<{
-    ctx: ReturnType<typeof buildContext>;
-    direction: 'LONG' | 'SHORT';
-    rsi: number | null;
-    expected: 'PASS' | 'FAIL' | 'BLOCKED';
-  }> = [
-    { ctx: up, direction: 'LONG', rsi: 44.99, expected: 'PASS' },
-    { ctx: up, direction: 'LONG', rsi: 45, expected: 'FAIL' },
-    { ctx: up, direction: 'LONG', rsi: 60, expected: 'FAIL' },
-    { ctx: up, direction: 'LONG', rsi: null, expected: 'BLOCKED' },
-    { ctx: down, direction: 'SHORT', rsi: 55.01, expected: 'PASS' },
-    { ctx: down, direction: 'SHORT', rsi: 55, expected: 'FAIL' },
-    { ctx: down, direction: 'SHORT', rsi: 40, expected: 'FAIL' },
-    { ctx: down, direction: 'SHORT', rsi: Number.NaN, expected: 'BLOCKED' },
-  ];
+  const warned = run('LONG', 106, 103, 'WARN');
+  assert.equal(warned.breakoutExtensionAtr, 4);
+  assert.equal(warned.swingExtensionAtr, 7);
+  assert.equal(warned.structurallyExtended, true);
+  assert.equal(warned.isLateEntry, false);
 
-  for (const s of scenarios) {
-    const tech = structuredClone(s.ctx.technical);
-    tech.momentum.rsi14 = s.rsi;
-    const confluence = evaluateConfluence(tech, s.ctx.structure, s.direction);
-    const strat = evaluateSignalStrategy({
-      closedCandles: s.ctx.primaryCandles,
-      technical: tech,
-      structure: s.ctx.structure,
-      mtf: s.ctx.mtf,
-      confluence,
-      config: s.ctx.config,
-      nowMs: s.ctx.nowMs,
-    });
-    const ep = evaluateEntryPrecision({
-      candidateDirection: s.direction,
-      closedCandles: s.ctx.primaryCandles,
-      technical: tech,
-      structure: s.ctx.structure,
-      mtf: s.ctx.mtf,
-      timeframe: '15m',
-      config: s.ctx.config,
-      nowMs: s.ctx.nowMs,
-    });
+  const blocked = run('LONG', 106, 103, 'BLOCK');
+  assert.equal(blocked.isLateEntry, true);
+  assert.ok(blocked.reasons[0].includes('4 ATR from breakout'));
 
-    const stratCheck =
-      s.direction === 'LONG' ? strat.longEvaluation.conditions[5] : strat.shortEvaluation.conditions[5];
-    const epCheck = ep.confirmations.find((c) => c.id === 'momentum');
-    assert.ok(epCheck);
-    assert.equal(stratCheck.status, s.expected);
-    assert.equal(epCheck.status, s.expected, `Entry Precision mismatch for ${s.direction} rsi=${String(s.rsi)}: ${epCheck.detail}`);
-    assert.equal(strat.signal_approved, false);
-    assert.equal(strat.execution_enabled, false);
+  assert.equal(run('SHORT', 114, 117, 'BLOCK').isLateEntry, true);
+  assert.equal(run('LONG', 108, 105, 'BLOCK').isLateEntry, false);
+  assert.equal(run('SHORT', 112, 115, 'BLOCK').isLateEntry, false);
+});
+
+test('Structural late-entry setting validates, persists partial updates, and defaults to WARN', () => {
+  assert.deepEqual(DEFAULT_AUTO_SIGNAL_CONFIG.strategy.smc?.structuralExtension, {
+    mode: 'WARN',
+    maxBreakoutAtr: 3,
+    maxSwingAtr: 6,
+  });
+  const ok = validateAutoSignalConfig({ strategy: { smc: { structuralExtension: { mode: 'BLOCK' } } } });
+  assert.equal(ok.valid, true);
+  assert.deepEqual(ok.config.strategy.smc?.structuralExtension, { mode: 'BLOCK', maxBreakoutAtr: 3, maxSwingAtr: 6 });
+  for (const bad of [{ mode: 'OFF' }, { maxBreakoutAtr: 0 }, { maxSwingAtr: Number.NaN }]) {
+    assert.equal(validateAutoSignalConfig({ strategy: { smc: { structuralExtension: bad } } }).valid, false);
   }
 });
 
-test('Integration: Strategy, Confluence, Pipeline, and Verifier enforce RSI < 45 / > 55 for BOTH LONG and SHORT', () => {
-  // 1. Default config (45/55) rejects synthetic trend candles whose real RSI violates the pullback threshold
+test('Integration: Strategy, Confluence, Pipeline, and Verifier enforce the RSI pullback for BOTH LONG and SHORT', () => {
+  // 1. Default config (45/55) rejects a synthetic trend that has not completed an RSI pullback
   const up = buildContext('UP');
   const down = buildContext('DOWN');
   assert.ok(up.technical.momentum.rsi14 !== null && up.technical.momentum.rsi14 >= 45);
@@ -517,7 +500,7 @@ test('Integration: Strategy, Confluence, Pipeline, and Verifier enforce RSI < 45
     nowMs: up.nowMs,
   });
   assert.equal(rejectedLongPipe.overallOutcome, 'REJECTED');
-  assert.ok(rejectedLongPipe.rejectionReasons.some((r) => r.includes('required RSI < 45')));
+  assert.ok(rejectedLongPipe.rejectionReasons.some((r) => r.includes('required RSI < 45 within 16 bars')));
   assert.notEqual(rejectedLongPipe.verifierStatus, 'PASS');
   assert.equal(rejectedLongPipe.signal_approved, false);
   assert.equal(rejectedLongPipe.execution_enabled, false);
@@ -536,16 +519,17 @@ test('Integration: Strategy, Confluence, Pipeline, and Verifier enforce RSI < 45
     nowMs: down.nowMs,
   });
   assert.equal(rejectedShortPipe.overallOutcome, 'REJECTED');
-  assert.ok(rejectedShortPipe.rejectionReasons.some((r) => r.includes('required RSI > 55')));
+  assert.ok(rejectedShortPipe.rejectionReasons.some((r) => r.includes('required RSI > 55 within 16 bars')));
   assert.notEqual(rejectedShortPipe.verifierStatus, 'PASS');
   assert.equal(rejectedShortPipe.signal_approved, false);
   assert.equal(rejectedShortPipe.execution_enabled, false);
 
-  // 2. Direct Strategy + Confluence + Verifier PASS & tamper-detection for BOTH LONG (44.99) and SHORT (55.01)
+  // 2. Direct Strategy + Confluence + Verifier PASS & tamper-detection for BOTH LONG and SHORT
   for (const side of ['LONG', 'SHORT'] as const) {
     const ctx = side === 'LONG' ? up : down;
     const tech = structuredClone(ctx.technical);
-    tech.momentum.rsi14 = side === 'LONG' ? 44.99 : 55.01;
+    if (side === 'LONG') setRsiPath(tech, 44.99, 52, 55);
+    else setRsiPath(tech, 55.01, 48, 45);
     const confluence = evaluateConfluence(tech, ctx.structure, side);
     const strat = evaluateSignalStrategy({
       closedCandles: ctx.primaryCandles,
@@ -625,7 +609,7 @@ test('Integration: Strategy, Confluence, Pipeline, and Verifier enforce RSI < 45
 test('Failed mandatory condition alongside valid RSI pullback still rejects candidate fail-closed', () => {
   const ctx = buildContext('UP');
   const tech = structuredClone(ctx.technical);
-  tech.momentum.rsi14 = 42; // valid LONG pullback (< 45)
+  setRsiPath(tech, 42, 52, 55); // valid LONG pullback and recovery
   tech.momentum.adx14 = 14.5; // fails mandatory ADX >= 20
   const confluence = evaluateConfluence(tech, ctx.structure, 'LONG');
   const result = evaluateSignalStrategy({

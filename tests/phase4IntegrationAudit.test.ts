@@ -20,6 +20,13 @@ import { selectMetaStrategy } from '../server/engines/strategies/metaStrategySel
 import { coordinateStrategies } from '../server/engines/strategies/strategyCoordinator.ts';
 import { evaluateMarketSnapshot } from '../server/engines/unifiedEvaluator.ts';
 import {
+  computeAutoSignalConfigHash,
+  inspectAutoSignalConfigConsistency,
+  loadAutoSignalConfig,
+  saveAutoSignalConfig,
+  setSignalConfigDataDirForTests,
+} from '../server/storage/signalConfigStore.ts';
+import {
   saveHistoricalCandles,
   setHistoricalDataDirForTests,
 } from '../server/storage/historicalStore.ts';
@@ -501,21 +508,28 @@ test('Phase 4 Scanner Fairness: skewed queues, 2 empty queues, < max, and zero-q
 });
 
 test('Phase 4 Saved Runtime Config Safety: auto-signal-config remains unmutated with execution disabled', () => {
-  const cfgPath = path.resolve(process.cwd(), 'data', 'auto-signal-config.json');
-  assert.ok(fs.existsSync(cfgPath), 'Saved config must exist');
-  const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as {
-    configVersion: number;
-    configHash: string;
-    executionEnabled: boolean;
-    signalApprovedDefault: boolean;
-    config: {
-      scanning: { profile: string; maxAssetsPerScan: number };
-    };
-  };
-  assert.equal(parsed.config.scanning.profile, 'BOTH');
-  assert.equal(parsed.config.scanning.maxAssetsPerScan, 12);
-  assert.equal(parsed.executionEnabled, false);
-  assert.equal(parsed.signalApprovedDefault, false);
-  assert.equal(parsed.configVersion, 5);
-  assert.equal(parsed.configHash, '46052535b2a1');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctaquant-phase4-cfg-'));
+  setSignalConfigDataDirForTests(dir);
+  try {
+    const saved = saveAutoSignalConfig({ scanning: { profile: 'BOTH', maxAssetsPerScan: 12 } });
+    assert.equal(saved.ok, true);
+    const cfgPath = path.join(dir, 'auto-signal-config.json');
+    const before = fs.readFileSync(cfgPath, 'utf-8');
+
+    const loaded = loadAutoSignalConfig();
+    inspectAutoSignalConfigConsistency(loaded.config);
+    assert.equal(saveAutoSignalConfig({ scanning: { intervalSec: 1 } }).ok, false);
+    assert.equal(fs.readFileSync(cfgPath, 'utf-8'), before, 'Reads and rejected saves must not touch the saved config');
+
+    const parsed = JSON.parse(before) as typeof loaded;
+    assert.equal(parsed.config.scanning.profile, 'BOTH');
+    assert.equal(parsed.config.scanning.maxAssetsPerScan, 12);
+    assert.equal(parsed.executionEnabled, false);
+    assert.equal(parsed.signalApprovedDefault, false);
+    assert.equal(parsed.configVersion, loaded.configVersion);
+    assert.equal(parsed.configHash, computeAutoSignalConfigHash(loaded.config));
+  } finally {
+    setSignalConfigDataDirForTests(null);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

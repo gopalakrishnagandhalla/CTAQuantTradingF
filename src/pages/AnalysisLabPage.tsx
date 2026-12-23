@@ -414,13 +414,16 @@ export const AnalysisLabPage: React.FC<AnalysisLabPageProps> = ({
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
                 <div className="bg-[#0A1120] border border-[#1A2844] rounded p-2.5 space-y-1">
                   <div className="text-slate-400">Anti-Chasing / Late Entry Guard</div>
-                  <div className={report.earlySetup.lateEntry.isLateEntry ? 'text-rose-300 font-semibold' : 'text-emerald-300 font-semibold'}>
-                    {report.earlySetup.lateEntry.isLateEntry ? 'LATE ENTRY BLOCKED' : 'IN ENTRY WINDOW'}
+                  <div className={report.earlySetup.lateEntry.isLateEntry ? 'text-rose-300 font-semibold' : report.earlySetup.lateEntry.structurallyExtended ? 'text-amber-300 font-semibold' : 'text-emerald-300 font-semibold'}>
+                    {report.earlySetup.lateEntry.isLateEntry ? 'LATE ENTRY BLOCKED' : report.earlySetup.lateEntry.structurallyExtended ? 'LATE WARNING' : 'IN ENTRY WINDOW'}
                   </div>
                   <div className="text-[11px] text-slate-400 tabular">
                     {report.earlySetup.lateEntry.distanceFromZonePct !== null
                       ? `Zone dist: ${report.earlySetup.lateEntry.distanceFromZonePct.toFixed(2)}% (${report.earlySetup.lateEntry.distanceFromZoneAtr ?? '—'} ATR)`
                       : 'No zone extension'}
+                    {report.earlySetup.lateEntry.swingExtensionAtr != null
+                      ? ` · ${report.earlySetup.lateEntry.swingExtensionAtr} ATR from swing`
+                      : ''}
                     {report.earlySetup.lateEntry.projectedRiskReward !== null
                       ? ` · Live R:R 1:${report.earlySetup.lateEntry.projectedRiskReward.toFixed(2)}`
                       : ''}

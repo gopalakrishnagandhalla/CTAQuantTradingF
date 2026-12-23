@@ -22,6 +22,7 @@ import type {
   Timeframe,
 } from '../../src/types/market.ts';
 import { TIMEFRAME_MS } from '../../src/types/market.ts';
+import { evaluateRsiPullback } from './rsiPullback.ts';
 import { DEFAULT_AUTO_SIGNAL_CONFIG } from '../storage/signalConfigStore.ts';
 import {
   evaluateMarketRegime,
@@ -77,6 +78,7 @@ export function resolveSmcConfig(cfg?: AutoSignalConfig): SmcConfig {
     minSetupQualityScore: incoming?.minSetupQualityScore ?? d.minSetupQualityScore,
     maxLateEntryChaseAtr: incoming?.maxLateEntryChaseAtr ?? d.maxLateEntryChaseAtr,
     earlySetupExpiryBars: incoming?.earlySetupExpiryBars ?? d.earlySetupExpiryBars,
+    structuralExtension: incoming?.structuralExtension ?? d.structuralExtension,
   };
 }
 
@@ -86,6 +88,9 @@ export function resolveSmcConfig(cfg?: AutoSignalConfig): SmcConfig {
  *  2. Entry deviation exceeds configured limit
  *  3. Reward/risk from current price vs stop-loss / target is no longer valid
  *  4. Market structure becomes invalid
+ *  5. Price already ran too far from the breakout level or the protective swing. The entry zone is
+ *     centred on the latest close, so checks 1-2 cannot see a rally that finished before this bar.
+ *     In WARN mode this is reported without rejecting the setup.
  */
 export function detectLateEntry(params: {
   direction: CandidateDirection;
@@ -100,6 +105,9 @@ export function detectLateEntry(params: {
   maxLateEntryChaseAtr: number;
   minRiskReward: number;
   structuralInvalidated: boolean;
+  breakoutLevel?: number | null;
+  swingAnchorPrice?: number | null;
+  structuralExtension?: SmcConfig['structuralExtension'];
 }): LateEntryDetectionResult {
   const reasons: string[] = [];
   const dir = params.direction;
@@ -201,7 +209,27 @@ export function detectLateEntry(params: {
     reasons.push('Market structure became invalid against setup direction');
   }
 
+  const extensionAtr = (level: number | null | undefined): number | null =>
+    price !== null && Number.isFinite(price) && level != null && Number.isFinite(level) && params.atr14 !== null && params.atr14 > 0
+      ? Number(((dir === 'LONG' ? price - level : level - price) / params.atr14).toFixed(2))
+      : null;
+  const breakoutExtensionAtr = extensionAtr(params.breakoutLevel);
+  const swingExtensionAtr = extensionAtr(params.swingAnchorPrice);
+  const ext = params.structuralExtension;
+  const structurallyExtended = Boolean(
+    ext &&
+      ((breakoutExtensionAtr !== null && breakoutExtensionAtr > ext.maxBreakoutAtr) ||
+        (swingExtensionAtr !== null && swingExtensionAtr > ext.maxSwingAtr))
+  );
+  const extensionBlocks = structurallyExtended && ext?.mode === 'BLOCK';
+  if (extensionBlocks) {
+    reasons.push(
+      `Price already extended ${breakoutExtensionAtr ?? 'n/a'} ATR from breakout / ${swingExtensionAtr ?? 'n/a'} ATR from swing (max ${ext?.maxBreakoutAtr} / ${ext?.maxSwingAtr})`
+    );
+  }
+
   const isLateEntry =
+    extensionBlocks ||
     priceMovedTooFarFromZone || entryDeviationExceeded || rewardRiskInvalid || structureInvalidated;
 
   return {
@@ -212,6 +240,9 @@ export function detectLateEntry(params: {
     structureInvalidated,
     distanceFromZonePct,
     distanceFromZoneAtr,
+    breakoutExtensionAtr,
+    swingExtensionAtr,
+    structurallyExtended,
     projectedRiskReward,
     minRequiredRiskReward: params.minRiskReward,
     reasons,
@@ -220,6 +251,7 @@ export function detectLateEntry(params: {
 
 export interface DirectionalStructureEvaluation {
   anchorSwingPrice: number | null;
+  alignedEventLevel: number | null;
   structuralBreached: boolean;
   opposingChoch: boolean;
   bosConfirmed: boolean;
@@ -400,6 +432,7 @@ export function inspectDirectionalStructureAndSmc(params: {
 
   return {
     anchorSwingPrice,
+    alignedEventLevel: latestAlignedEvent?.level ?? null,
     structuralBreached: structuralBreached || orderBlockInvalidated,
     opposingChoch,
     bosConfirmed,
@@ -555,15 +588,15 @@ export function evaluateEntryPrecision(input: EntryPrecisionInput): EntryPrecisi
   const volumeConfirmed =
     rvol !== null && Number.isFinite(rvol) && rvol >= cfg.strategy.minRelativeVolume;
 
-  // Momentum confirmation (RSI pullback trigger + MACD + ADX/DI)
-  const rsi = technical.momentum.rsi14;
-  const rsiLongMax = cfg.strategy.rsiLongMaxExclusive;
-  const rsiShortMin = cfg.strategy.rsiShortMinExclusive;
+  // Momentum confirmation (RSI pullback & recovery + MACD + ADX/DI)
+  const rsiCheck = evaluateRsiPullback(
+    technical,
+    direction,
+    cfg.strategy.rsiLongMaxExclusive,
+    cfg.strategy.rsiShortMinExclusive
+  );
+  const rsiOk = rsiCheck.status === 'PASS';
   const { macd, macdSignal, macdHistogram, adx14, plusDi14, minusDi14 } = technical.momentum;
-  const rsiValid = rsi !== null && Number.isFinite(rsi);
-  const longRsiPassed = rsiValid && rsi < rsiLongMax;
-  const shortRsiPassed = rsiValid && rsi > rsiShortMin;
-  const rsiOk = isLong ? longRsiPassed : shortRsiPassed;
   const macdOk =
     !cfg.strategy.requireMacdAlignment ||
     (macd !== null &&
@@ -630,6 +663,9 @@ export function evaluateEntryPrecision(input: EntryPrecisionInput): EntryPrecisi
   const stopForRrCheck = input.riskPlan?.stopLossReference ?? smcEval.anchorSwingPrice;
 
   const lateEntry = detectLateEntry({
+    breakoutLevel: smcEval.alignedEventLevel,
+    swingAnchorPrice: smcEval.anchorSwingPrice,
+    structuralExtension: smc.structuralExtension,
     direction,
     currentMarketPrice,
     referenceEntry,
@@ -655,6 +691,7 @@ export function evaluateEntryPrecision(input: EntryPrecisionInput): EntryPrecisi
     (entryDeviationPct !== null && entryDeviationPct > cfg.risk.maxEntryDeviationPct * 1.5) ||
     lateEntry.priceMovedTooFarFromZone ||
     lateEntry.entryDeviationExceeded ||
+    (lateEntry.structurallyExtended && lateEntry.isLateEntry) ||
     lateEntry.rewardRiskInvalid;
 
   const retestRequired = cfg.strategy.structureConfirmationMode === 'RETEST_REQUIRED';
@@ -735,8 +772,8 @@ export function evaluateEntryPrecision(input: EntryPrecisionInput): EntryPrecisi
       id: 'momentum',
       label: 'Momentum & RSI Pullback Confirmation',
       passed: momentumConfirmed,
-      status: !rsiValid || adx14 === null || !Number.isFinite(adx14) ? 'BLOCKED' : momentumConfirmed ? 'PASS' : 'FAIL',
-      detail: `RSI=${rsiValid ? rsi.toFixed(2) : 'n/a'} (req ${isLong ? `< ${rsiLongMax}` : `> ${rsiShortMin}`}: ${!rsiValid ? 'BLOCKED' : rsiOk ? 'PASS' : 'FAIL'}), ADX=${adx14 !== null && Number.isFinite(adx14) ? adx14.toFixed(1) : 'n/a'}, MACD hist=${macdHistogram !== null && Number.isFinite(macdHistogram) ? macdHistogram.toFixed(5) : 'n/a'}.`,
+      status: rsiCheck.status === 'BLOCKED' || adx14 === null || !Number.isFinite(adx14) ? 'BLOCKED' : momentumConfirmed ? 'PASS' : 'FAIL',
+      detail: `${rsiCheck.detail} [${rsiCheck.status}], ADX=${adx14 !== null && Number.isFinite(adx14) ? adx14.toFixed(1) : 'n/a'}, MACD hist=${macdHistogram !== null && Number.isFinite(macdHistogram) ? macdHistogram.toFixed(5) : 'n/a'}.`,
     },
     {
       id: 'entry_zone',
@@ -779,7 +816,7 @@ export function evaluateEntryPrecision(input: EntryPrecisionInput): EntryPrecisi
       status: lateEntry.isLateEntry ? 'FAIL' : 'PASS',
       detail: lateEntry.isLateEntry
         ? lateEntry.reasons.join('; ')
-        : 'Price within entry window and valid risk-reward bounds.',
+        : `${lateEntry.structurallyExtended ? 'WARNING: extended move — ' : 'Within entry window — '}${lateEntry.breakoutExtensionAtr ?? 'n/a'} ATR from breakout, ${lateEntry.swingExtensionAtr ?? 'n/a'} ATR from swing.`,
     },
   ];
 

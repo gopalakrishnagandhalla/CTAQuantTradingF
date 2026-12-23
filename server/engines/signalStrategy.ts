@@ -22,6 +22,7 @@ import type {
   TechnicalAnalysisResult,
 } from '../../src/types/market.ts';
 import { computeAutoSignalConfigHash, DEFAULT_AUTO_SIGNAL_CONFIG } from '../storage/signalConfigStore.ts';
+import { evaluateRsiPullback } from './rsiPullback.ts';
 import {
   detectLateEntry,
   inspectDirectionalStructureAndSmc,
@@ -192,7 +193,7 @@ function evaluateDirection(
       `EMA ${st.emaFast} Slope Direction`,
       'Confirmed Market Structure Event',
       isLong ? 'Breakout Retest & Bullish Reclaim' : 'Breakdown Retest & Bearish Rejection',
-      'RSI 14 Pullback Trigger',
+      'RSI 14 Pullback & Recovery',
       'MACD Directional Alignment',
       'ADX Trend Strength & Directional (+DI/-DI)',
       'Relative Volume Confirmation',
@@ -386,38 +387,17 @@ function evaluateDirection(
     rationale: c5Rationale,
   });
 
-  // Condition 6: RSI 14 one-sided pullback trigger (LONG: RSI < 45, SHORT: RSI > 55)
+  // Condition 6: RSI 14 pulled back on recent bars and has now recovered in the trend direction
   const rsi = technical.momentum.rsi14;
-  const rsiLongMax = st.rsiLongMaxExclusive;
-  const rsiShortMin = st.rsiShortMinExclusive;
-  const rsiValid = rsi !== null && Number.isFinite(rsi);
-  const longRsiPassed = rsiValid && rsi < rsiLongMax;
-  const shortRsiPassed = rsiValid && rsi > rsiShortMin;
-  const rsiPassed = isLong ? longRsiPassed : shortRsiPassed;
-  let c6Status: CheckStatus = 'FAIL';
-  let c6Rationale = '';
-  if (!rsiValid) {
-    c6Status = 'BLOCKED';
-    c6Rationale = 'RSI 14 unavailable or invalid';
-  } else if (rsiPassed) {
-    c6Status = 'PASS';
-    c6Rationale = isLong
-      ? `RSI 14 (${rsi.toFixed(2)}) confirms LONG pullback strictly below ${rsiLongMax}`
-      : `RSI 14 (${rsi.toFixed(2)}) confirms SHORT pullback strictly above ${rsiShortMin}`;
-  } else {
-    c6Status = 'FAIL';
-    c6Rationale = isLong
-      ? `RSI 14 (${rsi.toFixed(2)}) failed LONG pullback condition (required RSI < ${rsiLongMax})`
-      : `RSI 14 (${rsi.toFixed(2)}) failed SHORT pullback condition (required RSI > ${rsiShortMin})`;
-  }
+  const rsiCheck = evaluateRsiPullback(technical, direction, st.rsiLongMaxExclusive, st.rsiShortMinExclusive);
   conditions.push({
     index: 6,
     id: 'rsi_momentum',
-    name: 'RSI 14 Pullback Trigger',
-    status: c6Status,
-    observedValue: rsiValid ? rsi.toFixed(2) : 'Unavailable',
-    threshold: isLong ? `RSI < ${rsiLongMax}` : `RSI > ${rsiShortMin}`,
-    rationale: c6Rationale,
+    name: 'RSI 14 Pullback & Recovery',
+    status: rsiCheck.status,
+    observedValue: rsi !== null && Number.isFinite(rsi) ? rsi.toFixed(2) : 'Unavailable',
+    threshold: rsiCheck.threshold,
+    rationale: rsiCheck.detail,
   });
 
   // Condition 7: MACD directional support
@@ -957,6 +937,9 @@ export function detectEarlySetupLayer(input: EarlySetupLayerInput): EarlySetupDe
   const lateEntry =
     entryPrecision?.lateEntry ??
     detectLateEntry({
+      breakoutLevel: smcEval.alignedEventLevel,
+      swingAnchorPrice: smcEval.anchorSwingPrice,
+      structuralExtension: smc.structuralExtension,
       direction: evalDir,
       currentMarketPrice: livePrice,
       referenceEntry: refEntry,

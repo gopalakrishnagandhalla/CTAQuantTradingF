@@ -11,6 +11,7 @@ import { marketStreamManager } from './server/providers/streamManager.ts';
 import { attachRealtimeWsHub } from './server/realtime/wsHub.ts';
 import { createApiRouter } from './server/routes/api.ts';
 import { listPublishedSignals } from './server/storage/signalPublicationStore.ts';
+import { crowdFadeWorker } from './server/worker/crowdFadeWorker.ts';
 import { scanWorker } from './server/worker/scanWorker.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -219,6 +220,9 @@ async function startServer(): Promise<void> {
   }, 60_000);
   digestTimer.unref();
 
+  // Crowd Fade paper test: records simulated trades only, never places orders
+  if (process.env.DISABLE_CROWD_FADE_PAPER !== 'true') crowdFadeWorker.start();
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(
       `CTAQuantTrading server listening on http://0.0.0.0:${PORT} + ws://0.0.0.0:${PORT}/ws (${IS_PROD ? 'production' : 'development'})`
@@ -229,6 +233,7 @@ async function startServer(): Promise<void> {
     clearInterval(digestTimer);
     wsHub.close();
     scanWorker.shutdown();
+    crowdFadeWorker.stop();
     httpServer.close(() => process.exit(0));
   };
   process.once('SIGTERM', gracefulShutdown);

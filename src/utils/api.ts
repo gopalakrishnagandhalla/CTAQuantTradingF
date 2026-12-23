@@ -61,6 +61,7 @@ import type {
   WorkerStatusSnapshot,
 } from '../types/market.ts';
 
+import type { CrowdFadeReport } from '../types/crowdFade.ts';
 import { auth } from '../lib/firebase.ts';
 
 function normalizeBaseUrl(rawBase: string): string {
@@ -952,6 +953,8 @@ export const api = {
       baseUrl,
       '/system/feed-health'
     ),
+
+  getCrowdFade: (baseUrl: string) => apiRequest<CrowdFadeReport>(baseUrl, '/crowd-fade'),
 
   getSlFailureAnalysis: (baseUrl: string) =>
     apiRequest<SlFailureAnalysisReport>(baseUrl, '/signals/sl-failure-analysis'),

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setRsiPath } from './rsiFixture.ts';
 import { evaluateConfluence } from '../server/engines/confluence.ts';
 import { runTechnicalAnalysis } from '../server/engines/indicators.ts';
 import { evaluateMtfConfirmation } from '../server/engines/mtf.ts';
@@ -149,7 +150,7 @@ function cloneDefaultConfig(): AutoSignalConfig {
 
 test('Phase B: Default AutoSignalConfig matches specification & safety locks', () => {
   const cfg = DEFAULT_AUTO_SIGNAL_CONFIG;
-  assert.equal(cfg.scanning.primaryTimeframe, '15m');
+  assert.equal(cfg.scanning.primaryTimeframe, '1h');
   assert.equal(cfg.scanning.intervalSec, 60);
   assert.deepEqual(cfg.scanning.majorWatchlist, ['BTC', 'ETH', 'XRP', 'SOL', 'BNB']);
   assert.equal(cfg.scanning.minMarketCapUsd, 1_000_000);
@@ -245,7 +246,7 @@ test('Phase B: Server-side config persistence, versioning, hash tracking, and re
     assert.equal(reloaded.config.strategy.minAdx, 24);
     assert.equal(reloaded.config.strategy.structureConfirmationMode, 'RETEST_REQUIRED');
     assert.equal(reloaded.config.risk.minRiskReward, 3.5);
-    assert.equal(reloaded.config.scanning.primaryTimeframe, '15m');
+    assert.equal(reloaded.config.scanning.primaryTimeframe, '1h');
 
     // Reset restores defaults and increments version
     const reset = resetAutoSignalConfig();
@@ -276,7 +277,7 @@ test('Phase B: Valid LONG setup passes all 10 explainable conditions with breako
   const technical = runTechnicalAnalysis(primaryCandles);
   assert.ok(technical);
   // Apply deterministic pullback RSI so all 10 conditions are tested with LONG RSI < 45
-  technical.momentum.rsi14 = 40.5;
+  setRsiPath(technical, 40.5, 53, 56);
   const structure = analyzeMarketStructure(primaryCandles);
   const mtf = evaluateMtfConfirmation({
     primaryTimeframe: '15m',
@@ -330,8 +331,8 @@ test('Phase B: Valid SHORT setup passes all 10 explainable conditions with break
 
   const technical = runTechnicalAnalysis(primaryCandles);
   assert.ok(technical);
-  // Apply deterministic pullback RSI so all 10 conditions are tested with SHORT RSI > 55
-  technical.momentum.rsi14 = 59.5;
+  // Apply deterministic pullback RSI so all 10 conditions are tested with a SHORT RSI pullback above 55 that rolled over
+  setRsiPath(technical, 59.5, 47, 44);
   const structure = analyzeMarketStructure(primaryCandles);
   const mtf = evaluateMtfConfirmation({
     primaryTimeframe: '15m',
@@ -383,7 +384,7 @@ test('Phase B: Individual condition failures reject candidate fail-closed (RSI, 
 
   const baseTechnical = runTechnicalAnalysis(primaryCandles);
   assert.ok(baseTechnical);
-  baseTechnical.momentum.rsi14 = 35.5;
+  setRsiPath(baseTechnical, 35.5, 53, 56);
   const baseStructure = analyzeMarketStructure(primaryCandles);
   const baseMtf = evaluateMtfConfirmation({
     primaryTimeframe: '15m',
@@ -395,9 +396,9 @@ test('Phase B: Individual condition failures reject candidate fail-closed (RSI, 
   });
   const baseConfluence = evaluateConfluence(baseTechnical, baseStructure, 'LONG');
 
-  // 1. RSI pullback threshold violation (strict < 45 boundary)
+  // 1. RSI pullback threshold violation (dip must go strictly below 45)
   const failedRsiTech = structuredClone(baseTechnical);
-  failedRsiTech.momentum.rsi14 = 45;
+  setRsiPath(failedRsiTech, 45, 53, 56);
   const rsiFail = evaluateSignalStrategy({
     closedCandles: primaryCandles,
     technical: failedRsiTech,
@@ -565,7 +566,7 @@ test('Phase B: RETEST_REQUIRED rejects un-retested breakout while BOS_OR_CHOCH a
     nowMs,
   });
   // Keep RSI inside LONG pullback bounds deterministically for this specific retest-mode comparison
-  technical.momentum.rsi14 = 35.5;
+  setRsiPath(technical, 35.5, 53, 56);
   const confluence = evaluateConfluence(technical, structure, 'LONG');
 
   const requireRetestCfg = cloneDefaultConfig();

@@ -290,6 +290,9 @@ export function formatProfessionalSignalPost(
     `📍 <b>Entry Zone:</b> <code>${formatChartPrice(sig.entryZoneLow)} – ${formatChartPrice(sig.entryZoneHigh)}</code>`,
     `📌 <b>Ref Entry:</b> <code>${formatChartPrice(sig.referenceEntry)}</code>`,
     `🛑 <b>Stop-Loss:</b> <code>${formatChartPrice(sig.stopLossReference)}</code> (-${sig.stopDistancePct.toFixed(2)}%)`,
+    ...(sig.researchMeta?.structurallyExtended
+      ? [`⚠️ <b>Late:</b> price already ${sig.researchMeta.swingExtensionAtr ?? 'n/a'} ATR from swing`]
+      : []),
     ``,
     `🎯 <b>Research Targets</b> (R:R <b>1:${sig.riskRewardRatio.toFixed(2)}</b>)`,
     `• <b>T1 (${t1 ? `${t1.rrMultiple.toFixed(1)}R` : '1.0R'}):</b> <code>${t1 ? formatChartPrice(t1.price) : 'n/a'}</code>${t1 ? ` (+${t1.distancePct.toFixed(2)}%)` : ''}`,
@@ -558,6 +561,11 @@ async function defaultTelegramTransport(
 
 function getEffectiveTransport(): TelegramTransportFn {
   return customTransportForTests ?? defaultTelegramTransport;
+}
+
+/** Sends one plain HTML message; the caller decides whether Telegram is switched on. */
+export function deliverTelegramText(message: string): Promise<{ ok: boolean; error: string | null }> {
+  return getEffectiveTransport()(message, { parseMode: 'HTML' });
 }
 
 function isTelegramTransportReady(): boolean {

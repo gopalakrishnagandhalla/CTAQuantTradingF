@@ -7,6 +7,7 @@ import type {
   SnapshotDataCompleteness,
   TechnicalAnalysisResult,
 } from '../../../src/types/market.ts';
+import { evaluateRsiPullback } from '../rsiPullback.ts';
 
 function roundPrice(v: number): number {
   return Number(v.toFixed(6));
@@ -16,8 +17,7 @@ function roundPrice(v: number): number {
  * Strategy C — Pullback (Countertrend Retracement inside an Established Trend).
  *
  * This strategy EXPLICITLY OWNS the pullback RSI thresholds previously applied
- * universally in signalStrategy.ts (LONG: RSI < 45, SHORT: RSI > 55 by default).
- * - Preserves configured RSI thresholds without loosening them.
+ * universally in signalStrategy.ts, using the shared pullback-then-recovery rule in rsiPullback.ts.
  * - Requires established trend direction, EMA value-area retracement, RSI pullback,
  *   stabilization / rejection candle, structure integrity, and HTF alignment when available.
  */
@@ -55,7 +55,7 @@ export function evaluatePullbackStrategy(input: {
     dataCompleteness,
     rsiPolicy: {
       mode: 'PULLBACK_COUNTERTREND' as const,
-      threshold: `LONG < ${rsiLongMax} | SHORT > ${rsiShortMin}`,
+      threshold: `LONG dip < ${rsiLongMax} | SHORT pop > ${rsiShortMin}, then recovery`,
       observedRsi: technical?.momentum.rsi14 ?? null,
     },
     signal_approved: false as const,
@@ -142,20 +142,8 @@ export function evaluatePullbackStrategy(input: {
   }
 
   // 2. RSI pullback threshold (owned exclusively by Strategy C)
-  const rsiPullbackOk = isLong ? rsi < rsiLongMax : rsi > rsiShortMin;
-  if (!rsiPullbackOk) {
-    failedConditions.push(
-      isLong
-        ? `RSI 14 (${rsi.toFixed(2)}) failed LONG pullback condition (required RSI < ${rsiLongMax})`
-        : `RSI 14 (${rsi.toFixed(2)}) failed SHORT pullback condition (required RSI > ${rsiShortMin})`
-    );
-  } else {
-    passedConditions.push(
-      isLong
-        ? `RSI 14 (${rsi.toFixed(2)}) confirmed LONG pullback (< ${rsiLongMax})`
-        : `RSI 14 (${rsi.toFixed(2)}) confirmed SHORT pullback (> ${rsiShortMin})`
-    );
-  }
+  const rsiCheck = evaluateRsiPullback(technical, dir, rsiLongMax, rsiShortMin);
+  (rsiCheck.status === 'PASS' ? passedConditions : failedConditions).push(rsiCheck.detail);
 
   // 3. Pullback depth into EMA20-EMA50 value area (must not break deep past EMA50 invalidation)
   const inValueArea = isLong

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setRsiPath } from './rsiFixture.ts';
 import { evaluateEntryPrecision } from '../server/engines/entryPrecision.ts';
 import { runTechnicalAnalysis } from '../server/engines/indicators.ts';
 import { analyzeLiquidityIntelligence } from '../server/engines/liquidity.ts';
@@ -98,8 +99,8 @@ test('Phase 4 Entry Precision: returns ENTRY_READY when Breakout, Retest, BOS, V
 
   const technical = runTechnicalAnalysis(primaryCandles);
   assert.ok(technical);
-  // Apply deterministic LONG pullback RSI (< 40) to test ENTRY_READY under default rules
-  technical.momentum.rsi14 = 35.5;
+  // Apply a deterministic LONG pullback-and-recovery RSI path to test ENTRY_READY under default rules
+  setRsiPath(technical, 35.5, 53, 56);
   const structure = analyzeMarketStructure(primaryCandles);
   const mtf = evaluateMtfConfirmation({
     primaryTimeframe: '1h',
