@@ -16,10 +16,13 @@ You are upgrading my existing app (React 19 + TypeScript + Tailwind frontend, Ex
 - This stays a signals and paper-tracking app. Keep `signal_approved: false` and `execution_enabled: false`. Do not add order placement or exchange API keys.
 - Update a test only when it checks behaviour this prompt changes. Do not skip or delete tests to make them pass.
 - Keep the Crowd Fade page and its paper test unchanged.
+- **Check first, before changing anything:** confirm these files exist: `server/engines/crowdFade.ts`, `server/worker/crowdFadeWorker.ts`, `src/pages/CrowdFadePage.tsx`, `server/engines/rsiPullback.ts`, `tests/crowdFade.test.ts`. If any is missing, STOP, tell me which, and change nothing. It means this project is older than my GitHub `main` branch.
 
 ## PHASE 1: New signal engine `SMC_15M`
 
 Create `server/engines/smcEngine.ts` as pure functions (candles in, decision out). Reuse the swing, BOS, CHOCH, sweep, order block and FVG code in `structure.ts` and `liquidity.ts`. Make `SMC_15M` the default engine in `signalPipeline.ts` and `scanWorker.ts`. Keep the old 10-rule engine in the code as `LEGACY`, switched off.
+
+If the "Balanced" experimental paper profile from the earlier upgrade exists, switch it off for new signals too, and hide its tab when it has no signals. Keep its saved history. Keep the chart upgrades, the scanner health banner, "Why no signals?" and the Near-Miss list, but make them read the new engine's conditions instead of the old 10 rules.
 
 The new engine must NOT pass through the old gates. In particular it must not use:
 
